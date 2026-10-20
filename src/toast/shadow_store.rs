@@ -176,7 +176,7 @@ impl ShadowToastStore {
                     last = Some(at);
                     poll = poll.min(self.replay_poll);
                 }
-                Err(BridgeError::Io(e)) => {
+                Err(BridgeError::Io(e) | BridgeError::Lost(e)) => {
                     if !unreachable {
                         since = Instant::now();
                         tracing::warn!(
@@ -291,7 +291,7 @@ impl ShadowToastStore {
         let mut waits = 0;
         loop {
             match read_values(bridge, toast_relid, values, floor).await {
-                Err(BridgeError::Remote(_) | BridgeError::Io(_))
+                Err(BridgeError::Remote(_) | BridgeError::Io(_) | BridgeError::Lost(_))
                     if floor != 0 && waits < max_waits =>
                 {
                     waits += 1;

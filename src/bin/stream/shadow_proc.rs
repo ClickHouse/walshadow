@@ -3,6 +3,7 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
@@ -113,6 +114,7 @@ pub(crate) struct ShadowOwner {
     keep_running: bool,
     closing: CancellationToken,
     worker: Option<Worker>,
+    restart_failures: Arc<AtomicU64>,
 }
 
 struct Worker {
@@ -125,10 +127,12 @@ impl ShadowOwner {
         let shadow = Arc::new(shadow);
         let closing = CancellationToken::new();
         let (cmds, rx) = mpsc::channel();
+        let restart_failures = Arc::new(AtomicU64::new(0));
         let mut run = Run {
             shadow: shadow.clone(),
             closing: closing.clone(),
             supervision: None,
+            restart_failures: restart_failures.clone(),
         };
         let dispatch = tracing::dispatcher::get_default(Clone::clone);
         let thread = std::thread::Builder::new()
@@ -140,12 +144,18 @@ impl ShadowOwner {
             keep_running,
             closing,
             worker: Some(Worker { cmds, thread }),
+            restart_failures,
         }
     }
 
     /// For read-only probes. Lifecycle changes go through owner
     pub(crate) fn shadow(&self) -> &Arc<Shadow> {
         &self.shadow
+    }
+
+    /// Failed attempts to restart shadow PostgreSQL
+    pub(crate) fn restart_failures(&self) -> &Arc<AtomicU64> {
+        &self.restart_failures
     }
 
     /// Start shadow using archived WAL, writing `standby.signal` first
@@ -242,6 +252,7 @@ struct Run {
     shadow: Arc<Shadow>,
     closing: CancellationToken,
     supervision: Option<Supervision>,
+    restart_failures: Arc<AtomicU64>,
 }
 
 impl Run {
@@ -273,7 +284,11 @@ impl Run {
                     if let Err(e) = self.shadow.point_at_walsender(&conninfo) {
                         tracing::warn!(target: "walshadow::shadow", error = %e, "point shadow at walsender");
                     }
-                    self.supervision = Some(Supervision::new(conninfo, pace));
+                    self.supervision = Some(Supervision::new(
+                        conninfo,
+                        pace,
+                        self.restart_failures.clone(),
+                    ));
                     let _ = done.send(());
                 }
                 // Only supervision times out, and close precedes disconnect
@@ -344,16 +359,18 @@ struct Supervision {
     /// Edge-trigger foreign-pause log so a held operator pause does not
     /// spam once per tick
     foreign_logged: bool,
+    failures: Arc<AtomicU64>,
 }
 
 impl Supervision {
-    fn new(conninfo: String, pace: SupervisePace) -> Self {
+    fn new(conninfo: String, pace: SupervisePace, failures: Arc<AtomicU64>) -> Self {
         Self {
             conninfo,
             pace,
             backoff: pace.restart,
             restart_at: Instant::now(),
             foreign_logged: false,
+            failures,
         }
     }
 
@@ -415,6 +432,7 @@ impl Supervision {
             Err(ShadowError::Cancelled) => {}
             Err(e) => {
                 tracing::warn!(target: "walshadow::shadow", error = %e, "shadow restart failed");
+                self.failures.fetch_add(1, Ordering::Relaxed);
                 self.restart_at = Instant::now() + self.backoff;
                 self.backoff = (self.backoff * 2).min(self.pace.restart_max);
             }
@@ -665,6 +683,7 @@ mod tests {
         fake.set("status", "3");
         fake.called(" start", 2).await;
         messages.wait("shadow restart failed", 2).await;
+        assert_eq!(owner.restart_failures().load(Ordering::Relaxed), 2);
         fake.set("start", "0");
         messages.wait("shadow restarted", 1).await;
         // Status probe that cannot run is skipped

@@ -29,7 +29,6 @@ use std::collections::hash_map::Entry;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use backon::Retryable;
 use clickhouse_c::{Allocator, BlockBuilder, TypeAst};
 use tokio::sync::watch;
 use tokio_util::task::AbortOnDropHandle;
@@ -42,10 +41,9 @@ use crate::emit::pipeline::batcher::{BatchMeta, BlockSlabs, InsertBatch, NATIVE_
 use crate::emit::pipeline::fatal::Fatal;
 use crate::emit::pipeline::sealed::SealedBlock;
 use crate::emit::stats::EmitterStats;
-use crate::emitter_config::RetryConfig;
 use crate::mimalloc;
 use crate::ops::oracle::{
-    ORACLE_BATCH_SEAL_BYTES, Oracle, OracleBlock, OracleError, OracleRequestColumn,
+    ORACLE_BATCH_SEAL_BYTES, Oracle, OracleBlock, OracleError, OracleRequestColumn, OracleStop,
 };
 use crate::schema::TableKey;
 use crate::task_scope;
@@ -69,13 +67,12 @@ pub(crate) struct ResolvedBatch {
 #[derive(Clone)]
 pub(crate) struct ResolverOptions {
     pub oracle: Option<Arc<Oracle>>,
-    /// Boot budget for oracle transport retries, re-read from `config_rx`
-    pub retry: RetryConfig,
     /// Boot compression of prepared blocks, re-read from `config_rx`
     pub codec: CompressionChoice,
     pub stats: Arc<EmitterStats>,
     pub fatal: Fatal,
     pub config_rx: Option<watch::Receiver<Arc<ResolvedConfig>>>,
+    pub stop_retries: OracleStop,
     /// Tail's output pool, see [`output_pool`]
     pub budget: MemoryBudget,
 }
@@ -226,20 +223,18 @@ async fn resolve_batches(
 ) -> Result<(), String> {
     let ResolverOptions {
         oracle,
-        mut retry,
         codec,
         stats,
         config_rx,
         budget,
+        stop_retries,
         ..
     } = opts;
     let alloc = Allocator::global(&mimalloc::MiMalloc);
     let mut sealer = Sealer::new(codec).map_err(|e| format!("seal codec: {e}"))?;
     while let Ok(batch) = rx.recv().await {
         if let Some(rx) = config_rx.as_ref() {
-            let rc = rx.borrow().clone();
-            retry.max_attempts = rc.retry_max_attempts;
-            sealer.set_compression(rc.compression);
+            sealer.set_compression(rx.borrow().compression);
         }
         let InsertBatch {
             meta,
@@ -253,7 +248,7 @@ async fn resolve_batches(
             resolve_local_columns(&mut block, &stats);
             let _workspace = budget.acquire(workspace_bytes(&block)).await;
             let started = std::time::Instant::now();
-            let resolved = resolve_oracle_with_retry(&oracle, alloc, &meta, &block, &retry, &stats)
+            let resolved = resolve_oracle_with_retry(&oracle, alloc, &meta, &block, &stop_retries)
                 .await
                 .map_err(|e| format!("oracle resolve: {e}"))?;
             stats
@@ -313,31 +308,14 @@ fn resolve_local_columns(block: &mut BlockSlabs, stats: &EmitterStats) {
     }
 }
 
-/// Retry transport failures only
+/// Ask shadow to convert columns that need PostgreSQL
 async fn resolve_oracle_with_retry(
     oracle: &Option<Arc<Oracle>>,
     alloc: Allocator,
     meta: &BatchMeta,
     block: &BlockSlabs,
-    retry: &RetryConfig,
-    stats: &EmitterStats,
+    stop: &OracleStop,
 ) -> Result<Option<OracleBlock>, EmitterError> {
-    (|| resolve_oracle(oracle, alloc, meta, block))
-        .retry(retry.backoff())
-        .when(OracleError::retryable)
-        .notify(|_, _| {
-            stats.retries_attempted.fetch_add(1, Ordering::Relaxed);
-        })
-        .await
-        .map_err(|e| EmitterError::Type(e.to_string()))
-}
-
-async fn resolve_oracle(
-    oracle: &Option<Arc<Oracle>>,
-    alloc: Allocator,
-    meta: &BatchMeta,
-    block: &BlockSlabs,
-) -> Result<Option<OracleBlock>, OracleError> {
     let columns: Vec<OracleRequestColumn<'_>> = block
         .buffers
         .iter()
@@ -355,16 +333,20 @@ async fn resolve_oracle(
     if columns.is_empty() {
         return Ok(None);
     }
-    let oracle = oracle.as_ref().ok_or_else(|| {
-        OracleError::Absent(format!(
+    let Some(oracle) = oracle else {
+        let e = OracleError::Absent(format!(
             "{} needs the shadow oracle, which this pipeline has none of",
             meta.table_key
-        ))
-    })?;
+        ));
+        return Err(EmitterError::Type(e.to_string()));
+    };
     oracle
-        .encode_batch(meta.table_key.db_oid, &columns, block.n_rows, alloc)
+        .retrying(stop, || {
+            oracle.encode_batch(meta.table_key.db_oid, &columns, block.n_rows, alloc)
+        })
         .await
         .map(Some)
+        .map_err(|e| EmitterError::Type(e.to_string()))
 }
 
 #[cfg(test)]
@@ -376,7 +358,11 @@ pub(crate) mod tests {
     use crate::emit::pipeline::batcher::{BatcherConfig, BatcherMsg, PlacedSegment, RowTable};
     use crate::emit::route::RouteSnapshot;
     use crate::mapping::{ColumnMapping, TableMapping, TableTarget};
+    use crate::ops::bridge::tests::{fake_worker, frame, hello_body, remote_body, spawn_worker};
+    use crate::ops::bridge::{Bridge, Op, PROJECTION_VERSION, PROTO_VERSION};
+    use crate::ops::oracle::{OracleStats, STOP_GRACE};
     use crate::schema::{RelAttr, RelDescriptor, RelName, ReplIdent};
+    use std::sync::atomic::AtomicU32;
     use std::time::Duration;
     use tokio::sync::{mpsc, oneshot};
     use walrus::pg::walparser::RelFileNode;
@@ -519,11 +505,7 @@ pub(crate) mod tests {
             "premise: an uncovered source type routes to the oracle",
         );
 
-        let alloc = Allocator::global(&mimalloc::MiMalloc);
-        assert!(matches!(
-            resolve_oracle(&None, alloc, &batch.meta, &batch.blocks[0]).await,
-            Err(OracleError::Absent(_)),
-        ));
+        assert_absent(&batch).await;
         let stats = EmitterStats::default();
         resolve_local_columns(&mut batch.blocks[0], &stats);
         assert_eq!(stats.oracle_local_columns.load(Ordering::Relaxed), 1);
@@ -537,8 +519,13 @@ pub(crate) mod tests {
             }
         );
 
+        // Locally converted columns still work after the deadline
+        tokio::time::pause();
+        let stop = OracleStop::default();
+        stop.cancel();
+        tokio::time::advance(STOP_GRACE).await;
         assert!(
-            resolve_oracle(&None, alloc, &batch.meta, &batch.blocks[0])
+            resolve_first(&None, &batch, &stop)
                 .await
                 .expect("no request to make")
                 .is_none(),
@@ -563,12 +550,12 @@ pub(crate) mod tests {
             resolved_tx,
             ResolverOptions {
                 oracle: None,
-                retry: RetryConfig::default(),
                 codec: CompressionChoice::Lz4,
                 stats: Arc::default(),
                 fatal: fatal.clone(),
                 config_rx: None,
                 budget: budget.clone(),
+                stop_retries: OracleStop::default(),
             },
         ));
         batch_tx.send(batch).await.unwrap();
@@ -590,6 +577,285 @@ pub(crate) mod tests {
         assert_eq!(gauge.load(Ordering::Relaxed), 0);
     }
 
+    fn hello() -> Option<Vec<u8>> {
+        Some(hello_body(PROTO_VERSION, PROJECTION_VERSION))
+    }
+
+    async fn oracle_at(path: &std::path::Path, supervised: bool) -> Option<Arc<Oracle>> {
+        let oracle = Oracle::new(Arc::new(Bridge::connect(path).await.unwrap()));
+        Some(Arc::new(if supervised {
+            oracle.supervised()
+        } else {
+            oracle
+        }))
+    }
+
+    async fn resolve_first(
+        oracle: &Option<Arc<Oracle>>,
+        batch: &InsertBatch,
+        stop: &OracleStop,
+    ) -> Result<Option<OracleBlock>, EmitterError> {
+        let alloc = Allocator::global(&mimalloc::MiMalloc);
+        resolve_oracle_with_retry(oracle, alloc, &batch.meta, &batch.blocks[0], stop).await
+    }
+
+    async fn assert_absent(batch: &InsertBatch) {
+        let e = resolve_first(&None, batch, &OracleStop::default())
+            .await
+            .expect_err("conversion requires shadow");
+        assert!(e.to_string().contains("oracle absent"), "{e}");
+    }
+
+    fn stats(oracle: &Option<Arc<Oracle>>) -> &OracleStats {
+        &oracle.as_ref().expect("oracle").stats
+    }
+
+    /// `ENCODE_NATIVE` answer for one `Nullable(String)` geom row
+    fn point_answer() -> Vec<u8> {
+        let mut b = vec![0, 1, 1];
+        for s in ["geom", "Nullable(String)"] {
+            b.push(s.len() as u8);
+            b.extend_from_slice(s.as_bytes());
+        }
+        // Not null, then the 10-byte string
+        b.extend_from_slice(&[0, 10]);
+        b.extend_from_slice(b"POINT(1 2)");
+        b
+    }
+
+    /// Drop the first conversion request when `crash` fires or closes,
+    /// then answer later requests
+    fn spawn_held_worker() -> (
+        tempfile::TempDir,
+        std::path::PathBuf,
+        Arc<AtomicU32>,
+        oneshot::Sender<()>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("bridge.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let requests = Arc::new(AtomicU32::new(0));
+        let seen = requests.clone();
+        let (crash_tx, crash) = oneshot::channel();
+        task_scope::detach(async move {
+            let mut crash = Some(crash);
+            loop {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut hdr = [0u8; 4];
+                while sock.read_exact(&mut hdr).await.is_ok() {
+                    let mut body = vec![0u8; u32::from_be_bytes(hdr) as usize];
+                    sock.read_exact(&mut body).await.unwrap();
+                    if body[0] == Op::Hello as u8 {
+                        sock.write_all(&frame(hello().unwrap())).await.unwrap();
+                        continue;
+                    }
+                    seen.fetch_add(1, Ordering::Relaxed);
+                    if let Some(crash) = crash.take() {
+                        let _ = crash.await;
+                        break;
+                    }
+                    sock.write_all(&frame(point_answer())).await.unwrap();
+                }
+            }
+        });
+        (tmp, path, requests, crash_tx)
+    }
+
+    /// Connect to shadow, then take it offline
+    async fn oracle_outliving_postmaster(
+        supervised: bool,
+    ) -> (tempfile::TempDir, std::path::PathBuf, Option<Arc<Oracle>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("bridge.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let worker = async {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut hello_req = [0u8; 5];
+            sock.read_exact(&mut hello_req).await.unwrap();
+            sock.write_all(&frame(hello().unwrap())).await.unwrap();
+        };
+        let (oracle, ()) = tokio::join!(oracle_at(&path, supervised), worker);
+        drop(listener);
+        std::fs::remove_file(&path).unwrap();
+        (tmp, path, oracle)
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn supervised_oracle_waits_out_refused_connects() {
+        let (_tmp, path, oracle) = oracle_outliving_postmaster(true).await;
+        let batch = seal(vec![wkt_row(0, Some((1.0, 2.0)))]).await;
+        let stop = OracleStop::default();
+        let resolve = resolve_first(&oracle, &batch, &stop);
+        tokio::pin!(resolve);
+        while stats(&oracle).retries.load(Ordering::Relaxed) <= 3 {
+            let waited = tokio::time::timeout(Duration::from_secs(60), &mut resolve).await;
+            assert!(waited.is_err(), "conversion ended while shadow was down");
+        }
+        assert!(stats(&oracle).waits.oldest() >= Duration::from_secs(60));
+
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        task_scope::detach(fake_worker(listener, vec![hello(), Some(point_answer())]));
+        let block = tokio::time::timeout(Duration::from_secs(60), resolve)
+            .await
+            .expect("conversion finishes after shadow restarts")
+            .expect("conversion succeeds")
+            .expect("oracle column");
+        let col = block.column(0).and_then(|c| c.nullable_inner());
+        assert_eq!(col.and_then(|c| c.string()).unwrap().1, b"POINT(1 2)");
+        assert_eq!(stats(&oracle).waits.oldest(), Duration::ZERO);
+    }
+
+    /// Fail the initial load when shadow stays down past the reconnect timeout
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn unsupervised_oracle_fails_once_postmaster_is_gone() {
+        let (_tmp, _path, oracle) = oracle_outliving_postmaster(false).await;
+        let batch = seal(vec![wkt_row(0, Some((1.0, 2.0)))]).await;
+        let e = tokio::time::timeout(
+            Duration::from_secs(60),
+            resolve_first(&oracle, &batch, &OracleStop::default()),
+        )
+        .await
+        .expect("conversion returns within 60 seconds")
+        .expect_err("shadow stayed down");
+        assert!(e.to_string().contains("bridge io"), "{e}");
+        assert_eq!(stats(&oracle).retries.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn request_lost_twice_fails() {
+        let script = std::iter::repeat_n([hello(), None], 2).flatten().collect();
+        let (_tmp, path) = spawn_worker(script);
+        let oracle = oracle_at(&path, true).await;
+        let batch = seal(vec![wkt_row(0, Some((1.0, 2.0)))]).await;
+        let e = resolve_first(&oracle, &batch, &OracleStop::default())
+            .await
+            .expect_err("worker dropped the same request twice");
+        assert!(e.to_string().contains("bridge lost request"), "{e}");
+        assert_eq!(stats(&oracle).retries.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn request_lost_once_retries() {
+        let (_tmp, path) = spawn_worker(vec![hello(), None, hello(), Some(point_answer())]);
+        let oracle = oracle_at(&path, false).await;
+        let batch = seal(vec![wkt_row(0, Some((1.0, 2.0)))]).await;
+        let resolved = resolve_first(&oracle, &batch, &OracleStop::default())
+            .await
+            .expect("conversion succeeds after shadow restarts");
+        assert!(resolved.is_some());
+        assert_eq!(stats(&oracle).retries.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn stop_during_request_sends_no_replay() {
+        let (_tmp, path, requests, crash) = spawn_held_worker();
+        let oracle = oracle_at(&path, true).await;
+        let batch = seal(vec![wkt_row(0, Some((1.0, 2.0)))]).await;
+        let stop = OracleStop::default();
+        let resolve = resolve_first(&oracle, &batch, &stop);
+        tokio::pin!(resolve);
+        while requests.load(Ordering::Relaxed) == 0 {
+            let waited = tokio::time::timeout(Duration::from_secs(1), &mut resolve).await;
+            assert!(waited.is_err(), "request finished while worker held it");
+        }
+        stop.cancel();
+        crash.send(()).unwrap();
+        let e = resolve.await.expect_err("lost request is not resent");
+        assert!(e.to_string().contains("bridge lost request"), "{e}");
+        assert_eq!(requests.load(Ordering::Relaxed), 1);
+        assert_eq!(stats(&oracle).retries.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn stop_ends_backoff_at_once() {
+        let (_tmp, path) = spawn_worker(vec![hello()]);
+        let oracle = oracle_at(&path, true).await;
+        let batch = seal(vec![wkt_row(0, Some((1.0, 2.0)))]).await;
+        let stop = OracleStop::default();
+        let resolve = resolve_first(&oracle, &batch, &stop);
+        tokio::pin!(resolve);
+        // Long enough for backoff to reach its cap
+        let waited = tokio::time::timeout(Duration::from_secs(60), &mut resolve).await;
+        assert!(waited.is_err(), "conversion ended while shadow was down");
+        stop.cancel();
+        let e = tokio::time::timeout(Duration::from_secs(1), resolve)
+            .await
+            .expect("shutdown interrupts the wait between retries")
+            .expect_err("conversion fails when retries stop");
+        assert!(
+            e.to_string().contains("oracle retry stopped after: "),
+            "{e}"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn stop_fails_an_unanswered_call_at_the_deadline() {
+        let (_tmp, path, requests, _crash) = spawn_held_worker();
+        let oracle = oracle_at(&path, true).await;
+        let batch = seal(vec![wkt_row(0, Some((1.0, 2.0)))]).await;
+        let stop = OracleStop::default();
+        let resolve = resolve_first(&oracle, &batch, &stop);
+        tokio::pin!(resolve);
+        let waited = tokio::time::timeout(Duration::from_secs(3600), &mut resolve).await;
+        assert!(waited.is_err(), "silent worker answered");
+        assert_eq!(requests.load(Ordering::Relaxed), 1);
+        stop.cancel();
+        let waited = tokio::time::timeout(STOP_GRACE - Duration::from_secs(1), &mut resolve).await;
+        assert!(waited.is_err(), "conversion ended before the deadline");
+        let e = resolve.await.expect_err("deadline ends request");
+        assert!(e.to_string().contains("shadow conversion timed out"), "{e}");
+    }
+
+    /// Requests queued after shutdown starts share the time left
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn queued_calls_share_one_deadline() {
+        let (_tmp, path, requests, _crash) = spawn_held_worker();
+        let oracle = oracle_at(&path, true).await;
+        let batch = seal(vec![wkt_row(0, Some((1.0, 2.0)))]).await;
+        let stop = OracleStop::default();
+        stop.cancel();
+        tokio::time::advance(Duration::from_secs(10)).await;
+        let first = resolve_first(&oracle, &batch, &stop);
+        tokio::pin!(first);
+        let left = STOP_GRACE - Duration::from_secs(10);
+        let waited = tokio::time::timeout(left - Duration::from_secs(1), &mut first).await;
+        assert!(waited.is_err(), "conversion ended before the deadline");
+        let e = tokio::time::timeout(Duration::from_secs(2), first)
+            .await
+            .expect("first call ends at the shared deadline")
+            .expect_err("no answer");
+        assert!(e.to_string().contains("shadow conversion timed out"), "{e}");
+        assert_eq!(requests.load(Ordering::Relaxed), 1);
+
+        let at = tokio::time::Instant::now();
+        let e = resolve_first(&oracle, &batch, &stop)
+            .await
+            .expect_err("past deadline");
+        assert!(e.to_string().contains("shadow conversion timed out"), "{e}");
+        assert_eq!(tokio::time::Instant::now(), at);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(
+            requests.load(Ordering::Relaxed),
+            1,
+            "request sent past deadline"
+        );
+    }
+
+    /// Return conversion errors and malformed replies immediately
+    #[tokio::test]
+    async fn worker_answer_fails_without_retry() {
+        for answer in [remote_body("conversion failed"), vec![7]] {
+            let (_tmp, path) = spawn_worker(vec![hello(), Some(answer)]);
+            let oracle = oracle_at(&path, true).await;
+            let batch = seal(vec![wkt_row(0, Some((1.0, 2.0)))]).await;
+            let res = resolve_first(&oracle, &batch, &OracleStop::default()).await;
+            assert!(res.is_err());
+            assert_eq!(stats(&oracle).retries.load(Ordering::Relaxed), 0);
+        }
+    }
+
     /// A cell PG must convert keeps the whole column in the request, even
     /// when its neighbours are rendered
     #[tokio::test]
@@ -604,45 +870,19 @@ pub(crate) mod tests {
         resolve_local_columns(&mut batch.blocks[0], &stats);
         assert!(matches!(batch.blocks[0].buffers[0], ColumnBuf::Oracle(_)));
         assert_eq!(stats.oracle_local_columns.load(Ordering::Relaxed), 0);
-        assert!(matches!(
-            resolve_oracle(
-                &None,
-                Allocator::global(&mimalloc::MiMalloc),
-                &batch.meta,
-                &batch.blocks[0],
-            )
-            .await,
-            Err(OracleError::Absent(_)),
-        ));
+        assert_absent(&batch).await;
     }
 
     async fn run_one(batch: InsertBatch, output_open: bool) -> Fatal {
-        run_with(
-            batch,
-            output_open,
-            None,
-            RetryConfig::default(),
-            Arc::default(),
-        )
-        .await
-    }
-
-    async fn run_with(
-        batch: InsertBatch,
-        output_open: bool,
-        oracle: Option<Arc<Oracle>>,
-        retry: RetryConfig,
-        stats: Arc<EmitterStats>,
-    ) -> Fatal {
         let fatal = Fatal::new();
         let opts = ResolverOptions {
-            oracle,
-            retry,
+            oracle: None,
             codec: CompressionChoice::None,
-            stats,
+            stats: Arc::default(),
             fatal: fatal.clone(),
             config_rx: None,
             budget: MemoryBudget::new(1 << 30),
+            stop_retries: OracleStop::default(),
         };
         let (in_tx, in_rx) = async_channel::bounded(1);
         let (out_tx, out_rx) = async_channel::bounded(1);
@@ -664,39 +904,6 @@ pub(crate) mod tests {
         assert!(msg.starts_with("oracle resolve: "), "{msg}");
         let fatal = run_one(seal(vec![wkt_row(0, Some((1.0, 2.0)))]).await, false).await;
         assert!(fatal.message().is_none());
-    }
-
-    /// Dead bridge socket is a transport failure, so the resolver retries it
-    #[tokio::test]
-    async fn transport_failure_counts_a_retry() {
-        use crate::ops::bridge::{self, Bridge};
-        let (_tmp, path) = bridge::tests::spawn_worker(vec![
-            Some(bridge::tests::hello_body(
-                bridge::PROTO_VERSION,
-                bridge::PROJECTION_VERSION,
-            )),
-            None,
-        ]);
-        let oracle = Arc::new(Oracle::new(Arc::new(Bridge::connect(&path).await.unwrap())));
-        let mut raw = wkt_row(0, None);
-        raw.1.decoded.new.as_mut().unwrap().columns[0] = Some(build::bytes([1]));
-        let retry = RetryConfig {
-            max_attempts: 1,
-            initial_backoff: Duration::from_millis(1),
-            max_backoff: Duration::from_millis(1),
-        };
-        let stats = Arc::new(EmitterStats::default());
-        let fatal = run_with(
-            seal(vec![raw]).await,
-            true,
-            Some(oracle),
-            retry,
-            stats.clone(),
-        )
-        .await;
-        let msg = fatal.message().expect("dead bridge trips fatal");
-        assert!(msg.starts_with("oracle resolve: "), "{msg}");
-        assert_eq!(stats.retries_attempted.load(Ordering::Relaxed), 1);
     }
 
     #[tokio::test]

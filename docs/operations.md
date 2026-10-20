@@ -265,6 +265,28 @@ Walshadow's shadow-facing sender trusts its client and lacks TLS/SCRAM
 Keep that listener on loopback or an otherwise isolated local deployment
 Source PostgreSQL and ClickHouse connection security are separate settings
 
+During streaming, batches that need shadow to convert values wait while it
+restarts. `emitter_ack` stays behind the first unfinished batch, even if
+later batches finish. If the connection drops while walshadow waits for a reply,
+it resends the request once. If it cannot connect to the managed shadow, it
+keeps trying until shadow returns or shutdown begins. If initial load uses a
+temporary shadow for conversions, a failed reconnect stops the load.
+
+When `ADD COLUMN` needs shadow to convert the default for existing rows, it
+uses the same retry rules. If conversion fails, walshadow stops before changing
+the ClickHouse table.
+
+If you configure a physical replication slot, it keeps the source WAL needed
+to resume while a batch waits. `walshadow_oracle_wait_oldest_seconds` shows how
+long the oldest conversion has waited. Set an alert based on how fast the
+source generates WAL and how much it can keep. A rising
+`walshadow_shadow_restart_failures_total` shows failed attempts to restart
+shadow. `walshadow_oracle_retries_total` counts conversion retries.
+
+At shutdown, walshadow stops retrying and gives pending conversions up to
+30 seconds to finish. If a conversion fails, walshadow exits with an error.
+On restart it replays from the last saved position.
+
 Avoid long-running diagnostic queries on shadow. Sender ignores hot-standby
 feedback, so query conflicts can still be canceled by recovery. Type conversion
 pins output settings, but matching extension and timezone-data versions remains

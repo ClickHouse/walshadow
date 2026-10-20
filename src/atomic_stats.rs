@@ -77,6 +77,52 @@ impl<const FIRST: u64, const N: usize> Histogram<FIRST, N> {
     }
 }
 
+/// Track when each unfinished task started
+#[derive(Debug, Default)]
+pub struct Waits(std::sync::Mutex<std::collections::BTreeMap<tokio::time::Instant, usize>>);
+
+impl Waits {
+    pub fn enter(&self) -> Waiting<'_> {
+        let at = tokio::time::Instant::now();
+        *self.lock().entry(at).or_default() += 1;
+        Waiting { waits: self, at }
+    }
+
+    /// Time since the first unfinished task started, or zero if all finished
+    pub fn oldest(&self) -> std::time::Duration {
+        self.lock()
+            .keys()
+            .next()
+            .map_or(std::time::Duration::ZERO, |at| at.elapsed())
+    }
+
+    fn lock(
+        &self,
+    ) -> std::sync::MutexGuard<'_, std::collections::BTreeMap<tokio::time::Instant, usize>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// Remove this task from [`Waits`] when dropped
+#[derive(Debug)]
+pub struct Waiting<'a> {
+    waits: &'a Waits,
+    at: tokio::time::Instant,
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        let mut map = self.waits.lock();
+        let n = map.get_mut(&self.at).expect("start time is still tracked");
+        *n -= 1;
+        if *n == 0 {
+            map.remove(&self.at);
+        }
+    }
+}
+
 /// A [`Histogram`] read at scrape time: per-bucket counts under finite upper
 /// bounds, closed by an `f64::INFINITY` bucket that renders as `+Inf`. Empty until
 /// something publishes one
@@ -111,5 +157,33 @@ impl HistogramSnapshot {
         }
         self.sum += other.sum;
         self.count += other.count;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn waits_report_oldest_until_last_leaves() {
+        let waits = Waits::default();
+        assert_eq!(waits.oldest(), Duration::ZERO);
+        let first = waits.enter();
+        let twin = waits.enter();
+        tokio::time::advance(Duration::from_secs(5)).await;
+        let late = waits.enter();
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(waits.oldest(), Duration::from_secs(6));
+        drop(first);
+        assert_eq!(
+            waits.oldest(),
+            Duration::from_secs(6),
+            "another task started at the same time"
+        );
+        drop(twin);
+        assert_eq!(waits.oldest(), Duration::from_secs(1));
+        drop(late);
+        assert_eq!(waits.oldest(), Duration::ZERO);
     }
 }

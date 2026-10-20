@@ -34,6 +34,7 @@ pub(crate) struct ShadowMetricsView {
     pub(crate) socket_events: [u64; walshadow::shadow_stream::SocketEvent::COUNT],
     pub(crate) backfill_bytes_total: u64,
     pub(crate) send_queue_bytes: u64,
+    pub(crate) restart_failures: u64,
 }
 
 /// Apply lag against the source head. A zero `shadow_replay` means no walreceiver
@@ -330,6 +331,7 @@ pub(crate) async fn populate_metrics(
         shadow_apply_lag_bytes: apply_lag_bytes,
         shadow_apply_lag_seconds: apply_lag_seconds,
         shadow_stream_active_connections: shadow_view.active_connections,
+        shadow_restart_failures_total: shadow_view.restart_failures,
         shadow_stream_sockets_by_event: shadow_view.socket_events,
         wal_bytes: [shadow_view.backfill_bytes_total],
         buffer_bytes: [shadow_view.send_queue_bytes, 0, 0],
@@ -492,6 +494,17 @@ pub(crate) fn emitter_counts<const N: usize>(
     picks: [fn(&EmitterStats) -> &AtomicU64; N],
 ) -> [u64; N] {
     picks.map(|pick| stats.map_or(0, |s| pick(s).load(Ordering::Relaxed)))
+}
+
+/// Longest time any conversion has waited, across initial load and streaming
+pub(crate) fn oracle_wait_oldest(oracles: [Option<&walshadow::oracle::OracleStats>; 2]) -> f64 {
+    oracles
+        .iter()
+        .flatten()
+        .map(|s| s.waits.oldest())
+        .max()
+        .unwrap_or_default()
+        .as_secs_f64()
 }
 
 /// Stop conditions beyond the crossing and shadow views
@@ -702,6 +715,8 @@ pub(crate) fn stage_gauges_on(v: &StageCounters<'_>, base: MetricsSnapshot) -> M
         oracle_cells_total: oracle(|s| &s.cells),
         oracle_conversion_errors_total: oracle(|s| &s.conversion_errors),
         oracle_errors_total: oracle(|s| &s.errors),
+        oracle_retries_total: oracle(|s| &s.retries),
+        oracle_wait_oldest_seconds: oracle_wait_oldest(v.oracle),
         uptime_seconds: v.uptime_secs,
         bootstrap_attempt: v.bootstrap_attempt,
         ..bootstrap_gauges(v.bootstrap, v.emitter, base)

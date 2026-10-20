@@ -1,14 +1,17 @@
 //! Encode sealed-batch columns through shadow PG
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
+use backon::Retryable;
 use clickhouse_c::{Allocator, Block, BlockOpts, BlockReader, Column, Kind, SliceIo, TypeRef};
 
 use crate::ch::types;
 use crate::mimalloc;
 use crate::ops::bridge::{Bridge, BridgeError, MAX_REQUEST_BYTES, request_frame};
 use tokio_postgres::types::Oid;
+use tokio_util::sync::CancellationToken;
 
 /// Cell tags, matching `WS_CELL_*` in `pgext/walshadow.h`
 const CELL_DEFAULT: u8 = 0x00;
@@ -24,6 +27,10 @@ crate::atomic_stats! {
         pub cells,
         pub conversion_errors,
         pub errors,
+        /// Retries scheduled after a connection to shadow fails
+        pub retries,
+        /// Pending conversions, including time spent waiting to retry
+        pub waits: crate::atomic_stats::Waits,
     }
 }
 
@@ -35,12 +42,23 @@ pub enum OracleError {
     Absent(String),
     #[error("oracle response: {0}")]
     Response(String),
+    /// Pipeline stopped while waiting for shadow
+    #[error("oracle retry stopped after: {0}")]
+    Stopped(String),
 }
 
 impl OracleError {
-    /// Retry only unusable sockets
+    /// Retry connection failures and lost replies
     pub fn retryable(&self) -> bool {
-        matches!(self, Self::Bridge(e) if e.is_transport())
+        matches!(
+            self,
+            Self::Bridge(BridgeError::Io(_) | BridgeError::Lost(_))
+        )
+    }
+
+    /// Connection failed while reading the reply
+    pub fn lost_request(&self) -> bool {
+        matches!(self, Self::Bridge(BridgeError::Lost(_)))
     }
 }
 
@@ -305,6 +323,77 @@ impl OracleBlock {
     }
 }
 
+/// Time for pending conversions to finish, leaving room in systemd's
+/// default 90-second stop timeout to stop backfills and PostgreSQL
+pub(crate) const STOP_GRACE: Duration = Duration::from_secs(30);
+
+/// Initial and maximum delay between retries
+pub(crate) const RETRY_BACKOFF: (Duration, Duration) =
+    (Duration::from_millis(250), Duration::from_secs(10));
+
+/// Retry limit for requests sent without a reply
+const LOST_RETRIES: u32 = 1;
+
+/// Share a deadline for conversions when a pipeline stops.
+/// [`cancel`](Self::cancel) sets it immediately. Cancellation through the
+/// parent token sets it when a conversion first sees the signal
+#[derive(Clone, Debug, Default)]
+pub struct OracleStop {
+    token: CancellationToken,
+    deadline: Arc<OnceLock<tokio::time::Instant>>,
+    /// Session stop, which can shorten this pipeline's deadline
+    parent: Option<Arc<OracleStop>>,
+}
+
+impl OracleStop {
+    pub fn new(token: CancellationToken) -> Self {
+        Self {
+            token,
+            deadline: Arc::default(),
+            parent: None,
+        }
+    }
+
+    /// Let one pipeline stop on its own or when the session stops
+    pub fn child(&self) -> Self {
+        Self {
+            token: self.token.child_token(),
+            deadline: Arc::default(),
+            parent: Some(Arc::new(self.clone())),
+        }
+    }
+
+    pub(crate) fn token(&self) -> &CancellationToken {
+        &self.token
+    }
+
+    /// Stop retries now and let pending conversions finish by the deadline
+    pub fn cancel(&self) {
+        self.deadline();
+        self.token.cancel();
+    }
+
+    fn deadline(&self) -> tokio::time::Instant {
+        let drain = self
+            .parent
+            .as_ref()
+            .filter(|p| p.token.is_cancelled())
+            .map(|p| p.deadline());
+        match (self.deadline.get(), drain) {
+            (Some(own), Some(drain)) => (*own).min(drain),
+            (None, Some(drain)) => drain,
+            _ => *self
+                .deadline
+                .get_or_init(|| tokio::time::Instant::now() + STOP_GRACE),
+        }
+    }
+
+    pub(crate) async fn expired(&self) {
+        self.token.cancelled().await;
+        tokio::time::sleep_until(self.deadline()).await;
+    }
+}
+
 pub struct Oracle {
     /// One bridge per followed database: `typoutput` is not a pure function
     /// of the bytes, so a value converts against its own database's catalog.
@@ -313,6 +402,9 @@ pub struct Oracle {
     bridges: Vec<(Oid, Arc<Bridge>)>,
     xid_ceiling: Arc<crate::toast::xid_ceiling::XidCeiling>,
     replay_wake: Option<crate::pos::Gate<crate::pos::AppliedWake>>,
+    stop: OracleStop,
+    /// Walshadow restarts this shadow automatically
+    supervised: bool,
     pub stats: Arc<OracleStats>,
 }
 
@@ -330,6 +422,8 @@ impl Oracle {
             bridges,
             xid_ceiling: Arc::default(),
             replay_wake: None,
+            stop: OracleStop::default(),
+            supervised: false,
             stats: Arc::new(OracleStats::default()),
         }
     }
@@ -351,6 +445,83 @@ impl Oracle {
 
     pub fn replay_wake(&self) -> Option<crate::pos::Gate<crate::pos::AppliedWake>> {
         self.replay_wake.clone()
+    }
+
+    pub fn with_stop(mut self, stop: OracleStop) -> Self {
+        self.stop = stop;
+        self
+    }
+
+    pub fn stop(&self) -> &OracleStop {
+        &self.stop
+    }
+
+    /// Keep trying to connect while walshadow restarts shadow
+    pub fn supervised(mut self) -> Self {
+        self.supervised = true;
+        self
+    }
+
+    /// Retry a lost request at most once because it may have crashed the
+    /// worker. After the bridge's reconnect timeout, keep trying to connect
+    /// only if walshadow manages restarts. Stop retrying on `stop` and give
+    /// pending conversions until its deadline
+    pub async fn retrying<T, Fut>(
+        &self,
+        stop: &OracleStop,
+        op: impl Fn() -> Fut,
+    ) -> Result<T, OracleError>
+    where
+        Fut: Future<Output = Result<T, OracleError>>,
+    {
+        let _waiting = self.stats.waits.enter();
+        let failed = &std::sync::Mutex::new(None);
+        let lost = &AtomicU32::new(0);
+        let op = &op;
+        let retrying = (move || async move {
+            // Backon would retry when cancellation ends the sleep
+            if stop.token().is_cancelled()
+                && let Some(e) = failed.lock().unwrap().take()
+            {
+                return Err(OracleError::Stopped(e));
+            }
+            op().await
+        })
+        .retry(
+            backon::ExponentialBuilder::default()
+                .with_min_delay(RETRY_BACKOFF.0)
+                .with_max_delay(RETRY_BACKOFF.1)
+                .without_max_times(),
+        )
+        .when(|e: &OracleError| {
+            let budget = if e.lost_request() {
+                lost.load(Ordering::Relaxed) < LOST_RETRIES
+            } else {
+                self.supervised
+            };
+            e.retryable() && budget && !stop.token().is_cancelled()
+        })
+        .sleep({
+            let token = stop.token().clone();
+            move |delay| {
+                token
+                    .clone()
+                    .run_until_cancelled_owned(tokio::time::sleep(delay))
+            }
+        })
+        .notify(|e, _| {
+            *failed.lock().unwrap() = Some(e.to_string());
+            if e.lost_request() {
+                lost.fetch_add(1, Ordering::Relaxed);
+            }
+            self.stats.retries.fetch_add(1, Ordering::Relaxed);
+        });
+        // Check the deadline before sending a request
+        tokio::select! {
+            biased;
+            () = stop.expired() => Err(OracleError::Stopped("shadow conversion timed out".into())),
+            res = retrying => res,
+        }
     }
 
     fn bridge(&self, db: Oid) -> Result<&Arc<Bridge>, OracleError> {
@@ -626,7 +797,7 @@ impl OracleStats {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ops::bridge::FRAME_PREFIX_BYTES;
+    use crate::ops::bridge::{FRAME_PREFIX_BYTES, Hello};
     use crate::schema::RelAttr;
     use clickhouse_c::TypeAst;
 
@@ -791,8 +962,38 @@ mod tests {
         assert_eq!(point_wkt(&raw), None);
     }
 
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn child_stops_alone_and_drain_bounds_all() {
+        let root = OracleStop::default();
+        let (leg, live) = (root.child(), root.child());
+        leg.cancel();
+        assert!(!live.token().is_cancelled() && !root.token().is_cancelled());
+        tokio::time::advance(Duration::from_secs(10)).await;
+        root.cancel();
+        assert!(live.token().is_cancelled());
+        let t0 = tokio::time::Instant::now() - Duration::from_secs(10);
+        leg.expired().await;
+        assert_eq!(tokio::time::Instant::now(), t0 + STOP_GRACE);
+        live.expired().await;
+        assert_eq!(
+            tokio::time::Instant::now(),
+            t0 + Duration::from_secs(10) + STOP_GRACE
+        );
+    }
+
     #[test]
     fn only_broken_sockets_retry() {
+        let eof = || std::io::Error::from(std::io::ErrorKind::UnexpectedEof);
+        let lost = OracleError::Bridge(BridgeError::Lost(eof()));
+        assert!(lost.retryable() && lost.lost_request());
+        assert!(!OracleError::Bridge(BridgeError::Io(eof())).lost_request());
+        let hello = Hello {
+            proto: 1,
+            projection: 1,
+            pg_version_num: 170000,
+            in_recovery: true,
+            datid: 1,
+        };
         let cases = [
             (
                 OracleError::Bridge(BridgeError::Io(std::io::Error::new(
@@ -803,7 +1004,7 @@ mod tests {
             ),
             (
                 OracleError::Bridge(BridgeError::Protocol("short frame".into())),
-                true,
+                false,
             ),
             (
                 OracleError::Bridge(BridgeError::RequestTooLarge { len: 2, cap: 1 }),
@@ -820,6 +1021,13 @@ mod tests {
             ),
             (
                 OracleError::Bridge(BridgeError::Remote("row 1: bad datum".into())),
+                false,
+            ),
+            (
+                OracleError::Bridge(BridgeError::IdentityChanged {
+                    was: hello,
+                    now: Hello { datid: 2, ..hello },
+                }),
                 false,
             ),
             (OracleError::Response("wrong column".into()), false),

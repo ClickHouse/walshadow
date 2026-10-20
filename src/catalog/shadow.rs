@@ -767,6 +767,9 @@ impl Shadow {
                 "-c",
                 sql,
             ])
+            // WAL replay can block this read. Set timeouts to bound shutdown
+            .env("PGCONNECT_TIMEOUT", "10")
+            .env("PGOPTIONS", "-c statement_timeout=10s")
             .output()?;
         let out = self.check("psql -c", out)?;
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())

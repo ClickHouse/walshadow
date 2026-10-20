@@ -606,7 +606,11 @@ fn worker_cannot_answer(err: &CatalogError) -> bool {
     matches!(
         err,
         CatalogError::Bridge(
-            BridgeError::ReplayMismatch { .. } | BridgeError::Io(_) | BridgeError::Protocol(_)
+            BridgeError::ReplayMismatch { .. }
+                | BridgeError::Io(_)
+                | BridgeError::Lost(_)
+                | BridgeError::Protocol(_)
+                | BridgeError::IdentityChanged { .. }
         )
     )
 }
