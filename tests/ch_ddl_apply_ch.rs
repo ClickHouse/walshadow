@@ -39,6 +39,7 @@ fn attr(attnum: i16, name: &str, type_oid: u32, not_null: bool) -> RelAttr {
         type_align: b'i',
         type_storage: if type_oid == TEXTOID { b'x' } else { b'p' },
         missing_default: None,
+        domain_elem: None,
     }
 }
 

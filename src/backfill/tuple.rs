@@ -520,6 +520,7 @@ mod tests {
                 type_align: b'd',
                 type_storage: b'p',
                 missing_default: missing_from_send(type_oid, &hex(send)).map(MissingDefault::Raw),
+                domain_elem: None,
             };
             assert_eq!(
                 resolve(&att, DatumRef::Missing),

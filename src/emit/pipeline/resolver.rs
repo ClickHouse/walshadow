@@ -412,6 +412,7 @@ pub(crate) mod tests {
                 type_align: b'i',
                 type_storage: b'x',
                 missing_default: None,
+                domain_elem: None,
             }],
         });
         let route = RouteSnapshot::freeze(

@@ -66,6 +66,7 @@ fn rel_descriptor() -> Arc<RelDescriptor> {
                 type_align: b'i',
                 type_storage: b'p',
                 missing_default: None,
+                domain_elem: None,
             },
             RelAttr {
                 attnum: 2,
@@ -80,6 +81,7 @@ fn rel_descriptor() -> Arc<RelDescriptor> {
                 type_align: b'i',
                 type_storage: b'x',
                 missing_default: None,
+                domain_elem: None,
             },
         ],
     })

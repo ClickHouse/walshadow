@@ -204,6 +204,7 @@ pub fn replident_key_attnums(desc: &RelDescriptor) -> &[i16] {
 pub struct RelAttr {
     pub attnum: i16,
     pub name: String,
+    /// Domain base type and typmod, as PG `getBaseTypeAndTypmod`
     pub type_oid: Oid,
     pub typmod: i32,
     pub not_null: bool,
@@ -214,6 +215,17 @@ pub struct RelAttr {
     pub type_align: u8,
     pub type_storage: u8,
     pub missing_default: Option<MissingDefault>,
+    pub domain_elem: Option<DomainElem>,
+}
+
+/// Element of an array over a domain. Array headers carry `oid`, values
+/// convert as `base_oid`
+#[derive(Debug, Clone, PartialEq)]
+pub struct DomainElem {
+    pub oid: Oid,
+    pub base_oid: Oid,
+    pub base_typmod: i32,
+    pub base_name: String,
 }
 
 /// Fast default (`attmissingval`), read by `missing_datum`. Shadow catalog
@@ -343,6 +355,7 @@ pub(crate) fn int4_rel(oid: Oid, name: &str, kind: u8, columns: &[(i16, &str)]) 
                 type_align: b'i',
                 type_storage: b'p',
                 missing_default: None,
+                domain_elem: None,
             })
             .collect(),
         ancestors: Vec::new(),
@@ -381,6 +394,7 @@ mod tests {
             type_align: b'i',
             type_storage: b'p',
             missing_default: None,
+            domain_elem: None,
         }
     }
 

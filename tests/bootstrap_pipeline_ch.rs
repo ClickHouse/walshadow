@@ -71,6 +71,7 @@ fn rel(rel_node: u32, name: &str) -> Arc<RelDescriptor> {
             type_align: b'i',
             type_storage: b'p',
             missing_default: None,
+            domain_elem: None,
         }],
     }
     .into()
