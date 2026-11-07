@@ -2,10 +2,12 @@
 
 use std::error::Error;
 
+use foldhash::HashMap;
 use tokio_postgres::types::{FromSql, Oid, PgLsn, Type, accepts};
 use tokio_postgres::{Client, Row};
 
-use crate::schema::{MissingDefault, RelAttr};
+use crate::ops::bridge::TypeRow;
+use crate::schema::{DomainElem, MissingDefault, RelAttr};
 
 pub use walrus::pg::backup::parse_pg_lsn;
 
@@ -31,8 +33,8 @@ pub fn parse_array_one_element(raw: &str) -> Option<String> {
 /// Attribute rows shared by catalog fetchers. Physical layout comes straight
 /// off pg_attribute: DROP COLUMN zeroes atttypid but preserves
 /// attlen/attalign/attbyval/attstorage (PG `src/backend/catalog/heap.c`
-/// `RemoveAttributeById`), so pg_type joins LEFT and supplies typname only —
-/// an INNER join loses dropped slots and misaligns attnum-1 indexed decode.
+/// `RemoveAttributeById`). Type names come from [`TYPE_SQL`] rows at
+/// [`RawAttr::build`]
 pub const ATTR_SQL: &str = "SELECT \
         a.attnum::int2, \
         a.attname::text, \
@@ -40,7 +42,6 @@ pub const ATTR_SQL: &str = "SELECT \
         a.atttypmod::int4, \
         a.attnotnull::bool, \
         a.attisdropped::bool, \
-        t.typname::text, \
         a.attbyval::bool, \
         a.attlen::int2, \
         a.attalign, \
@@ -52,16 +53,34 @@ pub const ATTR_SQL: &str = "SELECT \
      WHERE a.attrelid = $1 AND a.attnum >= 1 \
      ORDER BY a.attnum";
 
-/// One [`ATTR_SQL`] row before missing-default decoding
+pub const TYPE_SQL: &str =
+    "SELECT oid, typname::text, typbasetype, typtypmod, typelem FROM pg_type";
+
+/// Key [`TYPE_SQL`] shaped rows by oid
+pub fn type_rows(rows: &[Row]) -> HashMap<Oid, TypeRow> {
+    rows.iter()
+        .map(|r| {
+            let row = TypeRow {
+                oid: r.get(0),
+                typname: r.get(1),
+                typbasetype: r.get(2),
+                typtypmod: r.get(3),
+                typelem: r.get(4),
+            };
+            (row.oid, row)
+        })
+        .collect()
+}
+
+/// One [`ATTR_SQL`] row before type resolution and missing-default decoding
 pub struct RawAttr {
     pub attnum: i16,
     pub name: String,
+    /// atttypid, 0 for dropped slots
     pub type_oid: Oid,
     pub typmod: i32,
     pub not_null: bool,
     pub dropped: bool,
-    /// `None` for dropped slots (atttypid = 0)
-    pub type_name: Option<String>,
     pub type_byval: bool,
     pub type_len: i16,
     pub type_align: u8,
@@ -82,21 +101,37 @@ impl RawAttr {
             typmod: row.get(3),
             not_null: row.get(4),
             dropped: row.get(5),
-            type_name: row.get(6),
-            type_byval: row.get(7),
-            type_len: row.get(8),
-            type_align: char_at(row, 9),
-            type_storage: char_at(row, 10),
-            missing: row.get(11),
-            missing_send: row.get(12),
+            type_byval: row.get(6),
+            type_len: row.get(7),
+            type_align: char_at(row, 8),
+            type_storage: char_at(row, 9),
+            missing: row.get(10),
+            missing_send: row.get(11),
         }
     }
 
-    pub fn build(self) -> RelAttr {
-        let missing_default = self
+    /// `types` as [`resolve_type`] requires
+    pub fn build(self, types: &HashMap<Oid, TypeRow>) -> Result<RelAttr, String> {
+        let mut attr = RelAttr {
+            attnum: self.attnum,
+            name: self.name,
+            type_oid: self.type_oid,
+            typmod: self.typmod,
+            not_null: self.not_null,
+            dropped: self.dropped,
+            type_name: String::new(),
+            type_byval: self.type_byval,
+            type_len: self.type_len,
+            type_align: self.type_align,
+            type_storage: self.type_storage,
+            missing_default: None,
+            domain_elem: None,
+        };
+        resolve_type(&mut attr, types)?;
+        attr.missing_default = self
             .missing_send
             .as_deref()
-            .and_then(|send| crate::backfill::tuple::missing_from_send(self.type_oid, send))
+            .and_then(|send| crate::backfill::tuple::missing_from_send(attr.type_oid, send))
             .map(MissingDefault::Raw)
             .or_else(|| {
                 self.missing
@@ -104,20 +139,49 @@ impl RawAttr {
                     .and_then(parse_array_one_element)
                     .map(MissingDefault::Text)
             });
-        RelAttr {
-            attnum: self.attnum,
-            name: self.name,
-            type_oid: self.type_oid,
-            typmod: self.typmod,
-            not_null: self.not_null,
-            dropped: self.dropped,
-            type_name: self.type_name.unwrap_or_default(),
-            type_byval: self.type_byval,
-            type_len: self.type_len,
-            type_align: self.type_align,
-            type_storage: self.type_storage,
-            missing_default,
+        Ok(attr)
+    }
+}
+
+/// Replace atttypid and atttypmod in `attr` with domain base type, name and
+/// array element. `types` must hold atttypid and its domain bases, and for
+/// arrays the element and its domain bases
+pub fn resolve_type(attr: &mut RelAttr, types: &HashMap<Oid, TypeRow>) -> Result<(), String> {
+    if attr.type_oid == 0 {
+        return Ok(());
+    }
+    let (typ, typmod) = base_type(types, attr.type_oid, attr.typmod)?;
+    attr.domain_elem = None;
+    if typ.typelem != 0 {
+        let (base, base_typmod) = base_type(types, typ.typelem, -1)?;
+        attr.domain_elem = (base.oid != typ.typelem).then(|| DomainElem {
+            oid: typ.typelem,
+            base_oid: base.oid,
+            base_typmod,
+            base_name: base.typname.clone(),
+        });
+    }
+    attr.type_oid = typ.oid;
+    attr.typmod = typmod;
+    attr.type_name.clone_from(&typ.typname);
+    Ok(())
+}
+
+/// Domain to base type and typmod, as PG `getBaseTypeAndTypmod`
+fn base_type(
+    types: &HashMap<Oid, TypeRow>,
+    mut oid: Oid,
+    mut typmod: i32,
+) -> Result<(&TypeRow, i32), String> {
+    loop {
+        let typ = types
+            .get(&oid)
+            .ok_or_else(|| format!("no pg_type row for type {oid}"))?;
+        if typ.typbasetype == 0 {
+            return Ok((typ, typmod));
         }
+        oid = typ.typbasetype;
+        typmod = typ.typtypmod;
     }
 }
 
@@ -259,7 +323,6 @@ mod tests {
             typmod: -1,
             not_null: false,
             dropped: true,
-            type_name: None,
             type_byval: false,
             type_len: -1,
             type_align: b'i',
@@ -267,7 +330,7 @@ mod tests {
             missing: None,
             missing_send: None,
         };
-        let attr = raw.build();
+        let attr = raw.build(&HashMap::default()).unwrap();
         assert!(attr.dropped);
         assert_eq!(attr.type_name, "");
         assert_eq!(attr.type_len, -1);
@@ -314,5 +377,98 @@ mod tests {
         assert!(is_system_namespace("walshadow", Some("walshadow")));
         assert!(!is_system_namespace("walshadow", Some("")));
         assert!(!is_system_namespace("public", Some("walshadow")));
+    }
+
+    #[test]
+    fn raw_attr_build_rejects_unknown_type() {
+        let raw = RawAttr {
+            attnum: 1,
+            name: "id".into(),
+            type_oid: 23,
+            typmod: -1,
+            not_null: true,
+            dropped: false,
+            type_byval: true,
+            type_len: 4,
+            type_align: b'i',
+            type_storage: b'p',
+            missing: None,
+            missing_send: None,
+        };
+        assert!(raw.build(&HashMap::default()).is_err());
+    }
+
+    /// (oid, typname, typbasetype, typtypmod, typelem)
+    fn types(rows: &[(Oid, &str, Oid, i32, Oid)]) -> HashMap<Oid, TypeRow> {
+        rows.iter()
+            .map(|&(oid, typname, typbasetype, typtypmod, typelem)| {
+                let row = TypeRow {
+                    oid,
+                    typname: typname.into(),
+                    typbasetype,
+                    typtypmod,
+                    typelem,
+                };
+                (oid, row)
+            })
+            .collect()
+    }
+
+    const NUMERIC_10_2: i32 = (10 << 16) + 2 + 4;
+
+    /// `cents` over `price` over numeric(10,2), `numbers` over int4[], and
+    /// `cents_array` over cents[]
+    fn domain_types() -> HashMap<Oid, TypeRow> {
+        types(&[
+            (23, "int4", 0, -1, 0),
+            (1007, "_int4", 0, -1, 23),
+            (1700, "numeric", 0, -1, 0),
+            (16400, "price", 1700, NUMERIC_10_2, 0),
+            (16402, "cents", 16400, -1, 0),
+            (16403, "_cents", 0, -1, 16402),
+            (16404, "numbers", 1007, -1, 0),
+            (16406, "cents_array", 16403, -1, 0),
+        ])
+    }
+
+    fn resolve(type_oid: Oid) -> RelAttr {
+        let raw = RawAttr {
+            attnum: 1,
+            name: "c".into(),
+            type_oid,
+            typmod: -1,
+            not_null: false,
+            dropped: false,
+            type_byval: false,
+            type_len: -1,
+            type_align: b'i',
+            type_storage: b'x',
+            missing: None,
+            missing_send: None,
+        };
+        raw.build(&domain_types()).unwrap()
+    }
+
+    #[test]
+    fn raw_attr_build_resolves_domains() {
+        let ty = |a: RelAttr| (a.type_oid, a.typmod, a.type_name, a.domain_elem);
+        let cents = Some(DomainElem {
+            oid: 16402,
+            base_oid: 1700,
+            base_typmod: NUMERIC_10_2,
+            base_name: "numeric".into(),
+        });
+        let cents_array = (16403, -1, "_cents".into(), cents);
+        assert_eq!(
+            ty(resolve(16402)),
+            (1700, NUMERIC_10_2, "numeric".into(), None)
+        );
+        assert_eq!(ty(resolve(16404)), (1007, -1, "_int4".into(), None));
+        assert_eq!(ty(resolve(16403)), cents_array, "array of domain");
+        assert_eq!(
+            ty(resolve(16406)),
+            cents_array,
+            "domain over array of domain"
+        );
     }
 }

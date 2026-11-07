@@ -124,6 +124,7 @@ fn descriptor(filenode: u32, shape: Shape) -> Arc<RelDescriptor> {
             type_align: b'i',
             type_storage: b'p',
             missing_default: None,
+            domain_elem: None,
         })
         .collect();
     if shape.text > 0 {

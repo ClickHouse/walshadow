@@ -1366,6 +1366,7 @@ mod tests {
                 type_align: b'i',
                 type_storage: b'p',
                 missing_default: None,
+                domain_elem: None,
             }],
         })
     }

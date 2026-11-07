@@ -53,6 +53,7 @@ fn attr(attnum: i16, oid: u32, len: i16, align: u8, type_name: &str) -> RelAttr 
         type_align: align,
         type_storage: if len == -1 { b'x' } else { b'p' },
         missing_default: None,
+        domain_elem: None,
     }
 }
 

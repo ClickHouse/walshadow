@@ -904,6 +904,7 @@ pub(crate) fn toast_chunk_rel() -> RelDescriptor {
         type_align: b'i',
         type_storage: b'p',
         missing_default: None,
+        domain_elem: None,
     };
     let mut rel = make_rel();
     rel.oid = 16401;
@@ -981,6 +982,7 @@ pub(crate) fn make_rel() -> RelDescriptor {
             type_align: b'i',
             type_storage: b'p',
             missing_default: None,
+            domain_elem: None,
         }],
     }
 }

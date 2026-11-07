@@ -290,6 +290,7 @@ fn attr(attnum: i16, name: &str, type_oid: u32, type_len: i16) -> RelAttr {
         },
         type_storage: if type_len < 0 { b'x' } else { b'p' },
         missing_default: None,
+        domain_elem: None,
     }
 }
 

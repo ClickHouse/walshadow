@@ -1533,6 +1533,7 @@ mod tests {
             type_align,
             type_storage: b'p',
             missing_default: None,
+            domain_elem: None,
         }
     }
 

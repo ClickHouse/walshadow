@@ -492,6 +492,7 @@ mod tests {
                 type_align: b'i',
                 type_storage: if type_oid == INT4OID { b'p' } else { b'x' },
                 missing_default: None,
+                domain_elem: None,
             }],
         })
     }

@@ -138,6 +138,7 @@ mod tests {
             type_align: b'i',
             type_storage: if type_len > 0 { b'p' } else { b'x' },
             missing_default: None,
+            domain_elem: None,
         }
     }
 

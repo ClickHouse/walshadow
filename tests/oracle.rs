@@ -1217,6 +1217,7 @@ async fn copied_arrays_store_as_postgres_reads_them() {
         type_align: align,
         type_storage: b'x',
         missing_default: None,
+        domain_elem: None,
     };
     let mut attributes = vec![RelAttr {
         type_byval: true,

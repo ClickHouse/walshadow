@@ -828,6 +828,7 @@ mod tests {
                     type_align: b'i',
                     type_storage: b'p',
                     missing_default: None,
+                    domain_elem: None,
                 },
                 RelAttr {
                     attnum: 2,
@@ -842,6 +843,7 @@ mod tests {
                     type_align: b'i',
                     type_storage: b'x',
                     missing_default: None,
+                    domain_elem: None,
                 },
             ],
         }

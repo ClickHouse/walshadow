@@ -947,6 +947,7 @@ mod tests {
             type_align: b'd',
             type_storage: b'm',
             missing_default: None,
+            domain_elem: None,
         };
         use crate::emit::column::Codec;
         for (type_name, wkt) in [("geometry", true), ("geography", true), ("bytea", false)] {

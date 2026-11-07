@@ -78,8 +78,9 @@ use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tokio_postgres::types::Oid;
 use walrus::pg::walparser::RelFileNode;
 
+use crate::ops::bridge::TypeRow;
 use crate::pos::{Floor, Pos};
-use crate::schema::{MissingDefault, RelAttr, RelDescriptor, RelName, ReplIdent};
+use crate::schema::{DomainElem, MissingDefault, RelAttr, RelDescriptor, RelName, ReplIdent};
 use foldhash::{HashMap, HashSet, HashSetExt};
 
 pub const CKPT_FILE: &str = "desc_log.ckpt";
@@ -92,9 +93,13 @@ const MAGIC: &[u8; 2] = b"WL";
 /// rows v2 decoded fine — reject the log instead
 /// 4: descriptors carry partition ancestors. A v3 log decodes with none and
 /// is rewritten at open
-const VERSION: u16 = 4;
+/// 5: descriptors hold domain base types and end with array-of-domain
+/// elements. A v4 log holds domains as captured, resolved at open from given
+/// pg_type rows
+const VERSION: u16 = 5;
 const MIN_VERSION: u16 = 3;
-const ANCESTRY_VERSION: u16 = 4;
+pub const ANCESTRY_VERSION: u16 = 4;
+pub const DOMAIN_ELEM_VERSION: u16 = 5;
 /// Reject frames past this before allocating: no realistic batch (thousands
 /// of descriptors) approaches it, garbage lengths do
 const MAX_FRAME: u32 = 256 * 1024 * 1024;
@@ -424,17 +429,19 @@ impl DescriptorLog {
     /// tail. Creates an empty tail (header only) when absent. Never creates
     /// the ckpt — [`Self::seed`] and GC own it.
     pub async fn open(dir: &Path, identity: DescLogIdentity) -> Result<Self> {
-        Self::open_on_branch(dir, identity, &[]).await
+        Self::open_on_branch(dir, identity, &[], None).await
     }
 
     /// [`open`](Self::open) with the branches a stored header may name: every
     /// timeline the live chain places between the log's origin and
     /// `identity.timeline`. A crossing moves the resume branch without moving
     /// the log, so the header lags until the next GC rewrites it.
+    /// `types` resolves domains in logs before [`DOMAIN_ELEM_VERSION`]
     pub async fn open_on_branch(
         dir: &Path,
         identity: DescLogIdentity,
         lineage: &[u32],
+        types: Option<&HashMap<Oid, TypeRow>>,
     ) -> Result<Self> {
         let mut index = Index::default();
         let mut legacy = false;
@@ -442,8 +449,9 @@ impl DescriptorLog {
         if let Ok(bytes) = tokio::fs::read(&ckpt_path).await {
             // write_atomic guarantees complete-or-absent: any parse failure
             // here is corruption, never a torn write
-            let (_, version) =
-                load_frames(&bytes, CKPT_FILE, &identity, lineage, &mut index, false)?;
+            let (_, version) = load_frames(
+                &bytes, CKPT_FILE, &identity, lineage, &mut index, false, types,
+            )?;
             legacy |= version < VERSION;
         }
 
@@ -451,8 +459,9 @@ impl DescriptorLog {
         let header = encode_header(&identity);
         let (tail, tail_len) = match tokio::fs::read(&tail_path).await {
             Ok(bytes) => {
-                let (good_len, version) =
-                    load_frames(&bytes, TAIL_FILE, &identity, lineage, &mut index, true)?;
+                let (good_len, version) = load_frames(
+                    &bytes, TAIL_FILE, &identity, lineage, &mut index, true, types,
+                )?;
                 legacy |= version < VERSION;
                 let mut f = OpenOptions::new().write(true).open(&tail_path).await?;
                 if good_len < bytes.len() as u64 {
@@ -506,9 +515,9 @@ impl DescriptorLog {
         })
     }
 
-    /// Whether a log under `dir` predates partition ancestry, which
-    /// [`open`](Self::open) rewrites without inventing ancestors
-    pub async fn predates_partitions(dir: &Path) -> Result<bool> {
+    /// Whether a log under `dir` is older than `version`. Open rewrites
+    /// it without inventing partition ancestors
+    pub async fn predates(dir: &Path, version: u16) -> Result<bool> {
         for file in [CKPT_FILE, TAIL_FILE] {
             let mut header = [0u8; 4];
             let read = match File::open(dir.join(file)).await {
@@ -517,7 +526,7 @@ impl DescriptorLog {
             };
             if read.is_ok()
                 && &header[..2] == MAGIC
-                && u16::from_le_bytes([header[2], header[3]]) < ANCESTRY_VERSION
+                && u16::from_le_bytes([header[2], header[3]]) < version
             {
                 return Ok(true);
             }
@@ -1294,6 +1303,7 @@ fn encode_descriptor(out: &mut Vec<u8>, d: &RelDescriptor) {
             type_align,
             type_storage,
             missing_default,
+            domain_elem: _,
         } = a;
         push_i16(out, *attnum);
         push_str(out, name);
@@ -1311,6 +1321,19 @@ fn encode_descriptor(out: &mut Vec<u8>, d: &RelDescriptor) {
     push_u32(out, ancestors.len() as u32);
     for a in ancestors {
         encode_descriptor(out, a);
+    }
+    let elems: Vec<_> = attributes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, a)| Some((i, a.domain_elem.as_ref()?)))
+        .collect();
+    push_u32(out, elems.len() as u32);
+    for (i, e) in elems {
+        push_u32(out, i as u32);
+        push_u32(out, e.oid);
+        push_u32(out, e.base_oid);
+        push_i32(out, e.base_typmod);
+        push_str(out, &e.base_name);
     }
 }
 
@@ -1443,6 +1466,7 @@ fn load_frames(
     lineage: &[u32],
     index: &mut Index,
     repairable: bool,
+    types: Option<&HashMap<Oid, TypeRow>>,
 ) -> Result<(u64, u16)> {
     let mut cur = Cur::new(bytes, file, 0);
     let magic = cur.need(2)?;
@@ -1512,7 +1536,12 @@ fn load_frames(
                 index.floor_at_write = Pos::new(body_cur.u64()?);
             }
             TAG_BATCH => {
-                let batch = decode_batch(&mut body_cur, version)?;
+                let mut batch = decode_batch(&mut body_cur, version)?;
+                if version < DOMAIN_ELEM_VERSION
+                    && let Some(types) = types
+                {
+                    resolve_domains(&mut batch, types);
+                }
                 match index.batches.get(&batch.captured_at) {
                     // ckpt/tail overlap from a crash between GC's ckpt
                     // write and tail truncate
@@ -1591,6 +1620,25 @@ fn check_identity(cur: &mut Cur<'_>, ours: &DescLogIdentity, lineage: &[u32]) ->
         );
     }
     Ok(())
+}
+
+/// ALTER DOMAIN cannot change a base type, so current pg_type resolves
+/// every logged domain. Types dropped since capture keep their logged form,
+/// their columns are dropped too
+fn resolve_domains(batch: &mut BatchRecord, types: &HashMap<Oid, TypeRow>) {
+    fn resolve(d: &mut RelDescriptor, types: &HashMap<Oid, TypeRow>) {
+        for attr in &mut d.attributes {
+            let _ = crate::pg::resolve_type(attr, types);
+        }
+        for a in &mut d.ancestors {
+            resolve(Arc::make_mut(a), types);
+        }
+    }
+    for entry in &mut batch.entries {
+        if let LogValue::Present(d) = &mut Arc::make_mut(entry).value {
+            resolve(Arc::make_mut(d), types);
+        }
+    }
 }
 
 fn decode_batch(cur: &mut Cur<'_>, version: u16) -> Result<BatchRecord> {
@@ -1746,6 +1794,7 @@ fn decode_descriptor(cur: &mut Cur<'_>, version: u16) -> Result<RelDescriptor> {
             type_align: cur.u8()?,
             type_storage: cur.u8()?,
             missing_default: cur.opt_missing()?,
+            domain_elem: None,
         };
         raw_numeric_default(&mut attr);
         attributes.push(attr);
@@ -1762,6 +1811,24 @@ fn decode_descriptor(cur: &mut Cur<'_>, version: u16) -> Result<RelDescriptor> {
             return Err(cur.corrupt("ancestor carries ancestors of its own"));
         }
         ancestors.push(Arc::new(ancestor));
+    }
+    let n = if version < DOMAIN_ELEM_VERSION {
+        0
+    } else {
+        cur.u32()?
+    };
+    for _ in 0..n {
+        let i = cur.u32()? as usize;
+        let elem = DomainElem {
+            oid: cur.u32()?,
+            base_oid: cur.u32()?,
+            base_typmod: cur.i32()?,
+            base_name: cur.string()?,
+        };
+        let Some(attr) = attributes.get_mut(i) else {
+            return Err(cur.corrupt(format!("domain element for attribute {i}")));
+        };
+        attr.domain_elem = Some(elem);
     }
     Ok(RelDescriptor {
         rfn,
@@ -1871,6 +1938,7 @@ mod tests {
                 type_align: b'd',
                 type_storage: b'p',
                 missing_default: None,
+                domain_elem: None,
             },
             // Dropped slot: physical layout retained, type link severed
             RelAttr {
@@ -1886,6 +1954,7 @@ mod tests {
                 type_align: b'i',
                 type_storage: b'x',
                 missing_default: None,
+                domain_elem: None,
             },
         ];
         if extra_col {
@@ -1902,6 +1971,7 @@ mod tests {
                 type_align: b'i',
                 type_storage: b'p',
                 missing_default: Some("42".into()),
+                domain_elem: None,
             });
         }
         Arc::new(RelDescriptor {
@@ -2005,6 +2075,28 @@ mod tests {
         );
         let err = decode_descriptor_bytes(&out).unwrap_err();
         assert!(err.contains("ancestors of its own"), "{err}");
+    }
+
+    #[test]
+    fn domain_elements_round_trip() {
+        let mut d = (*desc(92, 6092, true)).clone();
+        d.attributes[2].domain_elem = Some(DomainElem {
+            oid: 16386,
+            base_oid: 23,
+            base_typmod: -1,
+            base_name: "int4".into(),
+        });
+        let mut out = Vec::new();
+        encode_descriptor_bytes(&mut out, &d);
+        let (decoded, used) = decode_descriptor_bytes(&out).unwrap();
+        assert_eq!(used, out.len());
+        assert_eq!(decoded, d);
+
+        // Index, oid, base oid, typmod, name length, "int4"
+        let at = out.len() - 24;
+        out[at..at + 4].copy_from_slice(&9u32.to_le_bytes());
+        let err = decode_descriptor_bytes(&out).unwrap_err();
+        assert!(err.contains("domain element for attribute 9"), "{err}");
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -2319,10 +2411,10 @@ mod tests {
             ),
             "without a chain the number alone must refuse: {err:?}",
         );
-        DescriptorLog::open_on_branch(tmp.path(), crossed.clone(), &[ident().timeline])
+        DescriptorLog::open_on_branch(tmp.path(), crossed.clone(), &[ident().timeline], None)
             .await
             .expect("chain places the log's own branch below the resume branch");
-        let err = DescriptorLog::open_on_branch(tmp.path(), crossed, &[99])
+        let err = DescriptorLog::open_on_branch(tmp.path(), crossed, &[99], None)
             .await
             .unwrap_err();
         assert!(
@@ -2929,7 +3021,7 @@ mod tests {
         assert!(!log.is_empty());
     }
 
-    /// v3 frame: descriptors end before ancestor count
+    /// v3 frame: descriptors end before ancestor and domain element counts
     fn v3_frame(b: &BatchRecord) -> Vec<u8> {
         let mut body = encode_batch(b);
         for entry in b.entries.iter().rev() {
@@ -2937,7 +3029,7 @@ mod tests {
                 let mut enc = Vec::new();
                 encode_descriptor(&mut enc, d);
                 let at = body.windows(enc.len()).rposition(|w| w == enc).unwrap();
-                body.drain(at + enc.len() - 4..at + enc.len());
+                body.drain(at + enc.len() - 8..at + enc.len());
             }
         }
         body
@@ -2965,14 +3057,14 @@ mod tests {
         );
         std::fs::write(tmp.path().join(TAIL_FILE), &tail).unwrap();
         assert!(
-            DescriptorLog::predates_partitions(tmp.path())
+            DescriptorLog::predates(tmp.path(), ANCESTRY_VERSION)
                 .await
                 .unwrap()
         );
 
         let log = open(tmp.path()).await;
         assert!(
-            !DescriptorLog::predates_partitions(tmp.path())
+            !DescriptorLog::predates(tmp.path(), ANCESTRY_VERSION)
                 .await
                 .unwrap()
         );
@@ -2991,6 +3083,93 @@ mod tests {
             );
         }
         assert_eq!(log.descriptor_at(d0.rfn, 196), LookupResult::Dropped);
+    }
+
+    /// v4 frame: descriptors and their ancestors end before domain element
+    /// counts
+    fn v4_frame(b: &BatchRecord) -> Vec<u8> {
+        let mut body = encode_batch(b);
+        for entry in b.entries.iter().rev() {
+            if let LogValue::Present(d) = &entry.value {
+                for d in std::iter::once(d).chain(&d.ancestors) {
+                    let mut enc = Vec::new();
+                    encode_descriptor(&mut enc, d);
+                    let at = body.windows(enc.len()).rposition(|w| w == enc).unwrap();
+                    body.drain(at + enc.len() - 4..at + enc.len());
+                }
+            }
+        }
+        body
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn v4_log_resolves_domains_at_open() {
+        let with_ancestor = |d: RelDescriptor, a: RelDescriptor| {
+            Arc::new(RelDescriptor {
+                ancestors: vec![Arc::new(a)],
+                ..d
+            })
+        };
+        let counter = |d: Arc<RelDescriptor>| {
+            let mut d = (*d).clone();
+            d.attributes[2].type_oid = 16386;
+            d.attributes[2].type_name = "counter".into();
+            d
+        };
+        let logged = with_ancestor(counter(desc(98, 9980, true)), counter(desc(99, 9990, true)));
+        let want = with_ancestor(
+            (*desc(98, 9980, true)).clone(),
+            (*desc(99, 9990, true)).clone(),
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        let mut tail = encode_header(&ident());
+        tail[2] = 4;
+        push_frame(
+            &mut tail,
+            &v4_frame(&batch(
+                100,
+                vec![
+                    present(90, &logged),
+                    tombstone(90, 97, 9970, LogValue::Dropped),
+                ],
+            )),
+        );
+        std::fs::write(tmp.path().join(TAIL_FILE), &tail).unwrap();
+        assert!(
+            DescriptorLog::predates(tmp.path(), DOMAIN_ELEM_VERSION)
+                .await
+                .unwrap()
+        );
+
+        let types = [(20, "int8", 0), (23, "int4", 0), (16386, "counter", 23)]
+            .into_iter()
+            .map(|(oid, typname, typbasetype)| {
+                let row = TypeRow {
+                    oid,
+                    typname: typname.into(),
+                    typbasetype,
+                    typtypmod: -1,
+                    typelem: 0,
+                };
+                (oid, row)
+            })
+            .collect();
+        let log = DescriptorLog::open_on_branch(tmp.path(), ident(), &[], Some(&types))
+            .await
+            .unwrap();
+        assert_eq!(
+            log.descriptor_at(want.rfn, 95),
+            LookupResult::Present(want.clone())
+        );
+        drop(log);
+        assert!(
+            !DescriptorLog::predates(tmp.path(), DOMAIN_ELEM_VERSION)
+                .await
+                .unwrap()
+        );
+        let log = open(tmp.path()).await;
+        assert_eq!(log.descriptor_at(want.rfn, 95), LookupResult::Present(want));
+        assert_eq!(log.descriptor_at(rfn(9970), 95), LookupResult::Dropped);
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -3045,6 +3224,7 @@ mod tests {
             &[],
             &mut Index::default(),
             repairable,
+            None,
         )
     }
 

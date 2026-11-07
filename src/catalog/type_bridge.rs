@@ -123,7 +123,7 @@ pub fn base_type_for(att: &RelAttr) -> String {
                 "Map(String, Nullable(String))".into()
             } else if att.type_name == "vector" || att.type_name == "halfvec" {
                 "Array(Float32)".into()
-            } else if let Some(arr) = array_ch_type(&att.type_name) {
+            } else if let Some(arr) = array_ch_type(att) {
                 arr
             } else {
                 "String".into()
@@ -132,11 +132,15 @@ pub fn base_type_for(att: &RelAttr) -> String {
     }
 }
 
-/// PG array type name (`_int4`, `_text`, …) → `Array(Nullable(<elem>))` for
-/// supported element types; `None` (→ String fallback) for anything else,
-/// including multi-dim-only element names walshadow can't render natively.
-fn array_ch_type(type_name: &str) -> Option<String> {
-    let elem = type_name.strip_prefix('_')?;
+/// PG array type name (`_int4`, `_text`, …) or domain element base →
+/// `Array(Nullable(<elem>))` for supported element types; `None` (→ String
+/// fallback) for anything else, including multi-dim-only element names
+/// walshadow can't render natively.
+fn array_ch_type(att: &RelAttr) -> Option<String> {
+    let elem = match &att.domain_elem {
+        Some(elem) => &elem.base_name,
+        None => att.type_name.strip_prefix('_')?,
+    };
     let inner = match elem {
         "int2" => "Int16",
         "int4" => "Int32",
@@ -475,6 +479,7 @@ mod tests {
             type_align: b'i',
             type_storage: b'p',
             missing_default: missing.map(|s| crate::schema::MissingDefault::Text(s.into())),
+            domain_elem: None,
         }
     }
 
@@ -558,6 +563,14 @@ mod tests {
             base_type_for(&named_attr(1231, "_numeric", true)),
             "Array(Nullable(String))"
         );
+        let mut counters = named_attr(16387, "_counter", true);
+        counters.domain_elem = Some(crate::schema::DomainElem {
+            oid: 16386,
+            base_oid: INT4OID,
+            base_typmod: -1,
+            base_name: "int4".into(),
+        });
+        assert_eq!(base_type_for(&counters), "Array(Nullable(Int32))");
     }
 
     #[test]

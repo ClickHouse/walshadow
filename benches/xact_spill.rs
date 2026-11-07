@@ -100,6 +100,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
             type_align: b'i',
             type_storage: b'x',
             missing_default: None,
+            domain_elem: None,
         }],
     });
     let mut routes = Mapped(RouteSnapshot::freeze(
