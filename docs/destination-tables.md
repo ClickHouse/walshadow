@@ -339,13 +339,13 @@ Common mappings include:
 | `json`, `jsonb` | `String` |
 | `hstore` | `Map(String, Nullable(String))` |
 | `vector`, `halfvec` (pgvector) | `Array(Float32)` |
-| `geography`, `geometry` (PostGIS) | `String`, WKT for 2-D points, PostgreSQL's own hex form otherwise |
+| `geography`, `geometry` (PostGIS) | 2-D `Point`, `LineString`, `Polygon`, `MultiLineString`, `MultiPolygon` subtypes map to the same CH type, as does `MultiPoint` when every ClickHouse server is 26.8+, SRID dropped; NULL is empty except for `Point`, which stays `String` when nullable and some ClickHouse server is older than 26.9. Other subtypes, Z/M and unconstrained columns map to `String` holding `ST_AsText` WKT |
 | `<elem>[]` arrays | `Array(Nullable(<elem>))`; unknown elem → `Array(Nullable(String))`. One layer, so a multidimensional value needs an explicit nested override |
 | `inet`, `cidr`, `interval`, unknown types | `String` |
 
 These apply when walshadow creates a table or adds a column. Existing
-ClickHouse columns keep their types, so an upgrade adding `Decimal512` leaves
-wide `numeric` columns created as `String` unchanged
+ClickHouse columns keep their types, so an upgrade adding `Decimal512` or `MultiPoint`
+leaves columns created as `String` unchanged
 
 Nullable source columns become `Nullable(...)` unless used as ClickHouse sort
 keys or mapped to arrays or maps. Default array and map mappings turn NULL into

@@ -29,7 +29,7 @@ pub fn map_column(
     pk_member: bool,
     rules: &ColumnRules,
 ) -> ColumnMapping {
-    let resolved = type_bridge::map(attr, pk_member, rules.decimal512());
+    let resolved = type_bridge::map(attr, pk_member, rules.server_version());
     let (target_name, resolved) =
         apply_column_rule(&attr.name, resolved, rules.settings(rel, &attr.name));
     ColumnMapping {
@@ -59,7 +59,10 @@ pub fn retyped_target(
 ) -> Option<String> {
     let mut ty = map_column(rel, new, key, rules).target_type;
     // ClickHouse cannot cast retained NULLs after PostgreSQL SET NOT NULL
-    if types::is_nullable(&column.target_type) && !types::is_nullable(&ty) {
+    if types::is_nullable(&column.target_type)
+        && !types::is_nullable(&ty)
+        && !types::nullable_forbidden(&ty, rules.server_version())
+    {
         ty = format!("Nullable({ty})");
     }
     (ty != column.target_type).then_some(ty)

@@ -675,7 +675,7 @@ mod tests {
     use crate::column_rules::{ColumnRule, Substitute};
     use crate::decode::datum::{Datum, build};
     use crate::emit::column::tests::buf;
-    use crate::emit::column::{literal_column, timestamp_ticks};
+    use crate::emit::column::timestamp_ticks;
     use crate::mapping::ColumnMapping;
     use crate::mimalloc;
     use crate::runtime_config::MatchKind;
@@ -898,62 +898,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn literal_string_cells_stay_off_the_oracle_batch_estimate() {
-        let alloc = Allocator::global(&mimalloc::MiMalloc);
-        let mut rel = mk_rel();
-        // Source type the local matrix misses, so `name` plans as an oracle
-        // column while its String target still renders points in-daemon
-        rel.attributes[1].type_oid = 17_000;
-        rel.attributes[1].type_name = "geometry".into();
-        let m = mk_mapping();
-        let plan = TablePlan::build(
-            alloc,
-            &rel,
-            &m,
-            &ColumnRules::default(),
-            &SystemColumns::default(),
-        )
-        .unwrap();
-        assert!(matches!(
-            plan.columns[1].encoding,
-            ColumnEncoding::Oracle { .. }
-        ));
-        let mut enc = TableEncoder::new(plan).unwrap();
-        let overhead = enc.oracle_bytes;
-        let row = |id: i32, body: Vec<u8>| {
-            let mut row = committed(id, None);
-            row.decoded.new.as_mut().expect("insert tuple").columns[1] = Some(build::bytes(body));
-            row
-        };
-        for id in 1..=2 {
-            let point = crate::ops::oracle::point_body(f64::from(id), 2.0);
-            assert_eq!(
-                enc.append_row(&row(id, point), &m, OP_INSERT).unwrap(),
-                Append::Done,
-            );
-        }
-        assert_eq!(
-            enc.oracle_bytes, overhead,
-            "literals owe the request nothing"
-        );
-        let literal = |enc: &TableEncoder, want: bool| {
-            matches!(&enc.buffers[1], ColumnBuf::Oracle(o)
-                if literal_column(o, enc.rows).is_some() == want)
-        };
-        assert!(literal(&enc, true));
-        // A cell needing conversion sends the column whole, stranding the
-        // literals onto the request
-        let raw = OracleCell::DiskRaw(vec![1, 2, 3]).wire_bytes();
-        assert_eq!(
-            enc.append_row(&row(3, vec![1, 2, 3]), &m, OP_INSERT)
-                .unwrap(),
-            Append::Done
-        );
-        assert!(enc.oracle_bytes > overhead + raw, "literals stranded");
-        assert!(literal(&enc, false));
-    }
-
     fn stamp() -> RowStamp {
         RowStamp {
             source_lsn: 0xCAFE,
@@ -1106,27 +1050,29 @@ mod tests {
 
     #[test]
     fn predeclared_composite_column_plans_oracle_without_source_type() {
-        let mut m = mk_mapping();
-        m.columns.push(ColumnMapping {
-            src_attnum: 3,
-            target_name: "tags".into(),
-            target_type: "Array(String)".into(),
-            type_pinned: false,
-        });
-        let alloc = Allocator::global(&mimalloc::MiMalloc);
-        let plan = TablePlan::build(
-            alloc,
-            &mk_rel(),
-            &m,
-            &ColumnRules::default(),
-            &SystemColumns::default(),
-        )
-        .unwrap();
         let oracle = ColumnEncoding::Oracle {
             source_type_oid: 0,
             source_typmod: -1,
         };
-        assert_eq!(plan.columns[2].encoding, oracle);
+        for target_type in ["Array(String)", "Nullable(Point)", "LineString"] {
+            let mut m = mk_mapping();
+            m.columns.push(ColumnMapping {
+                src_attnum: 3,
+                target_name: "tags".into(),
+                target_type: target_type.into(),
+                type_pinned: false,
+            });
+            let alloc = Allocator::global(&mimalloc::MiMalloc);
+            let plan = TablePlan::build(
+                alloc,
+                &mk_rel(),
+                &m,
+                &ColumnRules::default(),
+                &SystemColumns::default(),
+            )
+            .unwrap();
+            assert_eq!(plan.columns[2].encoding, oracle, "{target_type}");
+        }
     }
 
     #[test]

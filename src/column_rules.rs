@@ -2,6 +2,7 @@
 
 use foldhash::HashMap;
 
+use crate::ch::types::ServerVersion;
 use crate::mapping::set_if;
 use crate::runtime_config::MatchKind;
 use crate::schema::RelName;
@@ -123,17 +124,19 @@ pub struct ColumnRules {
     rules: Vec<(ColumnMatcher, ColumnRule)>,
     /// Last valid type for each runtime config row
     accepted: HashMap<RelName, HashMap<String, String>>,
-    /// Every destination server accepts `Decimal512`
-    decimal512: bool,
+    server_version: ServerVersion,
 }
 
 impl ColumnRules {
-    pub fn with_decimal512(self, decimal512: bool) -> Self {
-        Self { decimal512, ..self }
+    pub fn with_server_version(self, server_version: ServerVersion) -> Self {
+        Self {
+            server_version,
+            ..self
+        }
     }
 
-    pub fn decimal512(&self) -> bool {
-        self.decimal512
+    pub fn server_version(&self) -> ServerVersion {
+        self.server_version
     }
 
     pub fn settings(&self, rel: &RelName, attname: &str) -> ColumnRule {
@@ -210,7 +213,7 @@ impl ColumnRulesBuilder {
             ColumnRules {
                 rules: self.rules.into_iter().map(|(_, m, r)| (m, r)).collect(),
                 accepted: self.accepted,
-                decimal512: false,
+                server_version: ServerVersion::default(),
             },
             self.rejections,
         )

@@ -542,32 +542,6 @@ fn decode_block(
     Ok(block)
 }
 
-/// GSERIALIZED 2-D point, as [`point_wkt`] reads it
-#[cfg(test)]
-pub(crate) fn point_body(x: f64, y: f64) -> Vec<u8> {
-    let mut raw = vec![0u8, 0, 0, 0, 1, 0, 0, 0];
-    raw.extend_from_slice(&x.to_le_bytes());
-    raw.extend_from_slice(&y.to_le_bytes());
-    raw
-}
-
-/// PostGIS on-disk GSERIALIZED → `POINT(x y)` for 2-D points. Layout:
-/// `[srid(3) + gflags(1)][geomtype u32-le][…]`; POINT has geomtype 1 and its
-/// two `f64`-LE coordinates are the trailing 16 bytes. `None` for non-points.
-pub(crate) fn point_wkt(raw: &[u8]) -> Option<String> {
-    if raw.len() < 16 {
-        return None;
-    }
-    let geomtype = u32::from_le_bytes(raw[4..8].try_into().ok()?);
-    if geomtype != 1 {
-        return None;
-    }
-    let n = raw.len();
-    let x = f64::from_le_bytes(raw[n - 16..n - 8].try_into().ok()?);
-    let y = f64::from_le_bytes(raw[n - 8..n].try_into().ok()?);
-    Some(format!("POINT({x} {y})"))
-}
-
 impl OracleStats {
     pub fn summary(&self) -> String {
         use std::fmt::Write as _;
@@ -594,7 +568,6 @@ impl OracleStats {
 mod tests {
     use super::*;
     use crate::ops::bridge::FRAME_PREFIX_BYTES;
-    use crate::schema::RelAttr;
     use clickhouse_c::TypeAst;
 
     fn col<'a>(
@@ -747,18 +720,6 @@ mod tests {
     }
 
     #[test]
-    fn gserialized_2d_point_renders_wkt() {
-        // [srid+gflags:4][geomtype=1:4][X f64le][Y f64le]
-        let mut raw = vec![0u8, 0, 0, 0, 1, 0, 0, 0];
-        raw.extend_from_slice(&30.5_f64.to_le_bytes());
-        raw.extend_from_slice(&81.25_f64.to_le_bytes());
-        assert_eq!(point_wkt(&raw).as_deref(), Some("POINT(30.5 81.25)"));
-        // non-point geomtype → None
-        raw[4] = 2;
-        assert_eq!(point_wkt(&raw), None);
-    }
-
-    #[test]
     fn only_broken_sockets_retry() {
         let cases = [
             (
@@ -908,33 +869,6 @@ mod tests {
         let err = decode_block(&one, &want, 1, Allocator::global(&FIRST_ONLY)).err();
         let err = err.unwrap().to_string();
         assert!(err.contains("reader: "), "{err}");
-    }
-
-    #[test]
-    fn ext_columns_render_only_geo_points() {
-        let attr = |attnum: i16, type_name: &str, dropped: bool| RelAttr {
-            attnum,
-            name: format!("c{attnum}"),
-            type_oid: 0,
-            typmod: -1,
-            not_null: false,
-            dropped,
-            type_name: type_name.into(),
-            type_byval: false,
-            type_len: -1,
-            type_align: b'd',
-            type_storage: b'm',
-            missing_default: None,
-            domain_elem: None,
-        };
-        use crate::emit::column::Codec;
-        for (type_name, wkt) in [("geometry", true), ("geography", true), ("bytea", false)] {
-            let codec = Codec::choose(&attr(1, type_name, false));
-            assert_eq!(matches!(codec, Codec::Wkt), wkt, "{type_name}");
-        }
-        let point = point_body(1.5, -2.0);
-        assert_eq!(point_wkt(&point).as_deref(), Some("POINT(1.5 -2)"));
-        assert_eq!(point_wkt(&point[..8]), None);
     }
 
     /// Answer that fails to decode counts as an oracle error

@@ -383,9 +383,9 @@ async fn session_body(
     // bootstrap fault rather than a missing destination
     if let Some(cfg) = ch_config.as_mut() {
         set_source_mode(&metrics, SourceMode::WaitingDestination).await;
-        cfg.decimal512 = or_signal(shutdown, ensure_boot_database_waiting(cfg, &metrics))
+        cfg.server_version = or_signal(shutdown, ensure_boot_database_waiting(cfg, &metrics))
             .await?
-            .decimal512;
+            .server_version;
         set_source_mode(&metrics, SourceMode::Starting).await;
     }
     // QueueingRecordSink knobs feed both the CH and metrics-only pipelines,
@@ -737,7 +737,7 @@ async fn session_body(
         let emitter = if let Some(boot) = ch_config.as_ref() {
             let mut cfg = EmitterConfig::for_database(&merged, name)
                 .context(format!("parse ch config for database {name}"))?;
-            cfg.decimal512 = boot.decimal512;
+            cfg.server_version = boot.server_version;
             Some(finish_ch_config(cfg, args)?)
         } else {
             None

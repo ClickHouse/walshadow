@@ -317,7 +317,7 @@ impl ConfigResolver {
     ) -> (Arc<Self>, watch::Receiver<Arc<ResolvedConfig>>) {
         let ResolverBoot { overlay } = boot;
         let opt_in = OptInState::default();
-        let boot_columns = ColumnRules::default().with_decimal512(base.decimal512);
+        let boot_columns = ColumnRules::default().with_server_version(base.server_version);
         let (initial, _) = Self::resolve(base, &overlay, &cli, &opt_in, &boot_columns);
         let (tx, rx) = watch::channel(Arc::new(initial));
         let this = Arc::new(Self {
@@ -674,7 +674,7 @@ impl ConfigResolver {
             }
         }
         let (column_rules, column_rejections) = column_rules.finish();
-        let column_rules = column_rules.with_decimal512(prev_columns.decimal512());
+        let column_rules = column_rules.with_server_version(prev_columns.server_version());
         rejections += column_rejections;
         let mut rc = ResolvedConfig {
             instances: base.instances.clone(),

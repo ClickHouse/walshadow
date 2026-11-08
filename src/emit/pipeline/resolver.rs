@@ -372,7 +372,6 @@ pub(crate) mod tests {
     use super::*;
     use crate::decode::datum::build;
     use crate::decode::heap_decoder::{CommittedTuple, DecodedHeap, DecodedTuple, HeapOp};
-    use crate::emit::column::Wire;
     use crate::emit::pipeline::batcher::{BatcherConfig, BatcherMsg, PlacedSegment, RowTable};
     use crate::emit::route::RouteSnapshot;
     use crate::mapping::{ColumnMapping, TableMapping, TableTarget};
@@ -381,11 +380,10 @@ pub(crate) mod tests {
     use tokio::sync::{mpsc, oneshot};
     use walrus::pg::walparser::RelFileNode;
 
-    /// An oracle-routed column the local matrix does not cover, rendered by
-    /// the daemon: the shape a PostGIS 2-D point takes
+    /// Oracle-routed column the local matrix does not cover
     pub(crate) const GEOM_OID: u32 = 999_999;
 
-    pub(crate) fn wkt_table() -> RowTable {
+    pub(crate) fn geom_table() -> RowTable {
         let rel = Arc::new(RelDescriptor {
             rfn: RelFileNode {
                 spc_node: 1663,
@@ -433,7 +431,7 @@ pub(crate) mod tests {
         RowTable { rel, route }
     }
 
-    pub(crate) fn wkt_row(seq: u64, point: Option<(f64, f64)>) -> (u64, CommittedTuple) {
+    pub(crate) fn geom_row(seq: u64) -> (u64, CommittedTuple) {
         (
             seq,
             CommittedTuple {
@@ -447,9 +445,7 @@ pub(crate) mod tests {
                     source_lsn: 0x1000 + seq,
                     op: HeapOp::Insert,
                     new: Some(DecodedTuple {
-                        columns: vec![
-                            point.map(|(x, y)| build::bytes(crate::ops::oracle::point_body(x, y))),
-                        ],
+                        columns: vec![None],
                         partial: false,
                     }),
                     old: None,
@@ -481,7 +477,7 @@ pub(crate) mod tests {
             Arc::new(EmitterStats::default()),
             None,
         );
-        let RowTable { rel, route } = wkt_table();
+        let RowTable { rel, route } = geom_table();
         let segments = rows
             .into_iter()
             .map(|(seq, row)| PlacedSegment::of_rows(seq, &rel, &route, &[row]).unwrap())
@@ -503,50 +499,6 @@ pub(crate) mod tests {
         batch
     }
 
-    /// Cells the daemon rendered against a `String` target never reach the
-    /// bridge: the same batch resolves with no oracle at all, and fails
-    /// without the local path
-    #[tokio::test]
-    async fn rendered_cells_against_a_string_target_stay_local() {
-        let mut batch = seal(vec![
-            wkt_row(0, Some((1.0, 2.0))),
-            wkt_row(0, None),
-            wkt_row(0, Some((3.0, 4.0))),
-        ])
-        .await;
-        assert!(
-            matches!(batch.blocks[0].buffers[0], ColumnBuf::Oracle(_)),
-            "premise: an uncovered source type routes to the oracle",
-        );
-
-        let alloc = Allocator::global(&mimalloc::MiMalloc);
-        assert!(matches!(
-            resolve_oracle(&None, alloc, &batch.meta, &batch.blocks[0]).await,
-            Err(OracleError::Absent(_)),
-        ));
-        let stats = EmitterStats::default();
-        resolve_local_columns(&mut batch.blocks[0], &stats);
-        assert_eq!(stats.oracle_local_columns.load(Ordering::Relaxed), 1);
-        assert_eq!(
-            batch.blocks[0].buffers[0].wire(),
-            Wire::NullableString {
-                offsets: &[10, 10, 20],
-                data: b"POINT(1 2)POINT(3 4)",
-                null_map: &[0, 1, 0],
-                absent: b"",
-            }
-        );
-
-        assert!(
-            resolve_oracle(&None, alloc, &batch.meta, &batch.blocks[0])
-                .await
-                .expect("no request to make")
-                .is_none(),
-        );
-        resolve_local_columns(&mut batch.blocks[0], &stats);
-        assert_eq!(stats.oracle_local_columns.load(Ordering::Relaxed), 1);
-    }
-
     /// Queued batches holding all admitted bytes leave sealing its
     /// workspace, so a stalled inserter cannot block its own queue
     #[tokio::test]
@@ -554,7 +506,7 @@ pub(crate) mod tests {
         let gauge = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let budget = output_pool(4 << 10, 1, false, gauge.clone());
         let queued = budget.admit(budget.admission_max()).await;
-        let batch = seal(vec![wkt_row(0, Some((1.0, 2.0)))]).await;
+        let batch = seal(vec![geom_row(0)]).await;
         let (batch_tx, batch_rx) = async_channel::bounded(1);
         let (resolved_tx, resolved_rx) = async_channel::bounded(1);
         let fatal = Fatal::new();
@@ -588,32 +540,6 @@ pub(crate) mod tests {
         assert!(fatal.message().is_none());
         drop(queued);
         assert_eq!(gauge.load(Ordering::Relaxed), 0);
-    }
-
-    /// A cell PG must convert keeps the whole column in the request, even
-    /// when its neighbours are rendered
-    #[tokio::test]
-    async fn one_unrendered_cell_keeps_the_column_remote() {
-        let mut rows = vec![wkt_row(0, Some((1.0, 2.0)))];
-        let mut raw = wkt_row(0, None);
-        raw.1.decoded.new.as_mut().unwrap().columns[0] = Some(build::bytes(vec![1, 2, 3]));
-        rows.push(raw);
-        let mut batch = seal(rows).await;
-
-        let stats = EmitterStats::default();
-        resolve_local_columns(&mut batch.blocks[0], &stats);
-        assert!(matches!(batch.blocks[0].buffers[0], ColumnBuf::Oracle(_)));
-        assert_eq!(stats.oracle_local_columns.load(Ordering::Relaxed), 0);
-        assert!(matches!(
-            resolve_oracle(
-                &None,
-                Allocator::global(&mimalloc::MiMalloc),
-                &batch.meta,
-                &batch.blocks[0],
-            )
-            .await,
-            Err(OracleError::Absent(_)),
-        ));
     }
 
     async fn run_one(batch: InsertBatch, output_open: bool) -> Fatal {
@@ -657,12 +583,12 @@ pub(crate) mod tests {
     /// Resolver exits on a missing oracle (fatal) or a closed output (quiet)
     #[tokio::test]
     async fn resolver_exits_on_oracle_failure_or_closed_output() {
-        let mut raw = wkt_row(0, None);
+        let mut raw = geom_row(0);
         raw.1.decoded.new.as_mut().unwrap().columns[0] = Some(build::bytes(vec![1]));
         let fatal = run_one(seal(vec![raw]).await, true).await;
         let msg = fatal.message().expect("missing oracle trips fatal");
         assert!(msg.starts_with("oracle resolve: "), "{msg}");
-        let fatal = run_one(seal(vec![wkt_row(0, Some((1.0, 2.0)))]).await, false).await;
+        let fatal = run_one(seal(vec![geom_row(0)]).await, false).await;
         assert!(fatal.message().is_none());
     }
 
@@ -678,7 +604,7 @@ pub(crate) mod tests {
             None,
         ]);
         let oracle = Arc::new(Oracle::new(Arc::new(Bridge::connect(&path).await.unwrap())));
-        let mut raw = wkt_row(0, None);
+        let mut raw = geom_row(0);
         raw.1.decoded.new.as_mut().unwrap().columns[0] = Some(build::bytes([1]));
         let retry = RetryConfig {
             max_attempts: 1,
@@ -702,7 +628,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn short_slab_fails_seal() {
         let mut sealer = Sealer::new(CompressionChoice::None).unwrap();
-        let mut batch = seal(vec![wkt_row(0, Some((1.0, 2.0)))]).await;
+        let mut batch = seal(vec![geom_row(0)]).await;
         let block = &mut batch.blocks[0];
         block.buffers[0] = ColumnBuf::NullableFixed {
             width: 4,
@@ -713,7 +639,7 @@ pub(crate) mod tests {
             .seal(&batch.meta, block, None)
             .err()
             .expect("short nullable slab fails");
-        let mut batch = seal(vec![wkt_row(0, Some((1.0, 2.0)))]).await;
+        let mut batch = seal(vec![geom_row(0)]).await;
         let block = &mut batch.blocks[0];
         let fixed = block
             .buffers
@@ -737,7 +663,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn unanswered_oracle_column_and_bad_type_fail_seal() {
         let mut sealer = Sealer::new(CompressionChoice::None).unwrap();
-        let mut raw = wkt_row(0, None);
+        let mut raw = geom_row(0);
         raw.1.decoded.new.as_mut().unwrap().columns[0] = Some(build::bytes(vec![1]));
         let batch = seal(vec![raw]).await;
         let e = sealer
@@ -746,7 +672,7 @@ pub(crate) mod tests {
             .expect("unanswered oracle column fails");
         assert!(e.to_string().contains("oracle answered no column"), "{e}");
 
-        let mut batch = seal(vec![wkt_row(0, Some((1.0, 2.0)))]).await;
+        let mut batch = seal(vec![geom_row(0)]).await;
         let mut columns = batch.meta.columns.clone();
         columns[0].type_repr = "Nope(((".into();
         batch.meta = Arc::new(BatchMeta {
