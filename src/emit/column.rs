@@ -67,8 +67,6 @@ pub(crate) enum Codec {
     MacAddr8,
     Tid,
     Interval,
-    /// PostGIS point rendered as WKT, typoutput yields HEXEWKB
-    Wkt,
     /// Built-in array, elements in stored order
     Array(&'static crate::decode::codecs::ArrayElem),
     /// No local decode: typoutput text lands as String, stored bytes fail
@@ -83,9 +81,6 @@ impl Codec {
             MACADDROID, MONEYOID, NAMEOID, NUMERICOID, OID8OID, OIDOID, PG_LSNOID, TEXTOID, TIDOID,
             TIMEOID, TIMESTAMPOID, TIMESTAMPTZOID, TIMETZOID, UUIDOID, VARCHAROID, XID8OID, XIDOID,
         };
-        if matches!(att.type_name.as_str(), "geography" | "geometry") {
-            return Self::Wkt;
-        }
         if att.type_len == -2 {
             return Self::Bytes;
         }
@@ -361,10 +356,9 @@ fn array_elem_kind(elem_oid: u32) -> Kind {
 
 /// CH JSON serialization v1 accepts strings, legacy Object needs a kind prefix
 fn composite_target(ast: &TypeAst) -> bool {
-    matches!(
-        types::strip_nullable(ast.view()).kind(),
-        Some(Kind::Array | Kind::Map | Kind::Object | Kind::QBit)
-    )
+    types::strip_nullable(ast.view()).kind().is_some_and(|k| {
+        matches!(k, Kind::Array | Kind::Map | Kind::Object | Kind::QBit) || types::is_geo(k)
+    })
 }
 
 /// Physical wire width of a CH `Decimal`: one of five signed-integer
@@ -1457,12 +1451,6 @@ pub(crate) fn encode_datum(
         | Codec::Tid
         | Codec::Interval
         | Codec::Pending => append_typoutput(buf, codec, body, text),
-        Codec::Wkt => match crate::ops::oracle::point_wkt(body) {
-            Some(wkt) => rendered(buf, &wkt),
-            None => Err(unsupported(
-                "unresolved source value routed to a local column",
-            )),
-        },
         Codec::Array(elem) => encode_array(buf, elem, body, text),
     }
 }
@@ -1643,11 +1631,6 @@ pub(crate) fn oracle_cell(
         DatumRef::Fixed(b) | DatumRef::Varlena(b) | DatumRef::Cstring(b) => b,
     };
     Ok(match codec {
-        // PostGIS WKT must bypass HEXEWKB typoutput
-        Codec::Wkt => crate::ops::oracle::point_wkt(body).map_or_else(
-            || OracleCell::DiskRaw(body.to_vec()),
-            |wkt| OracleCell::Literal(wkt.into_bytes()),
-        ),
         Codec::Name => {
             let end = body.iter().position(|&b| b == 0).unwrap_or(body.len());
             OracleCell::Literal(body[..end].to_vec())
@@ -2300,28 +2283,11 @@ pub(crate) mod tests {
                 "malformed interval",
             ),
             (Codec::Date, Datum::fixed(&[0; 3]), None, "stored width"),
-            (
-                Codec::Wkt,
-                Datum::Varlena(vec![0; 16]),
-                None,
-                "unresolved source",
-            ),
         ];
         for (codec, v, decimal, want) in cases {
             let r = encode_value(&mut buf("String"), codec, &v, decimal, 0);
             assert!(rejects(r, want), "{codec:?} {v:?}");
         }
-        let mut point = buf("String");
-        let body = Datum::Varlena(crate::ops::oracle::point_body(1.0, 2.0));
-        encode_value(&mut point, Codec::Wkt, &body, None, 0).unwrap();
-        assert_eq!(
-            point.wire(),
-            Wire::String {
-                offsets: &[10],
-                data: b"POINT(1 2)",
-                absent: b"",
-            }
-        );
         let int2 = SourceColumn {
             index: 0,
             codec: Codec::Le,

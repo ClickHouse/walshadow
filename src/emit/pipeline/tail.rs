@@ -401,8 +401,8 @@ mod tests {
 
     /// One routed row under `seq`, opened and placed on `ack`
     fn placed_row(ack: &AckHandle, seq: u64) -> batcher::PlacedSegment {
-        let batcher::RowTable { rel, route } = resolver::tests::wkt_table();
-        let (_, row) = resolver::tests::wkt_row(seq, Some((1.0, 2.0)));
+        let batcher::RowTable { rel, route } = resolver::tests::geom_table();
+        let (_, row) = resolver::tests::geom_row(seq);
         let mut seqs = ack.seqs(seq);
         let open = seqs.open(row.commit_lsn, Some(row.commit_ts), ack::Publish::Commit);
         seqs.place(open, 1);
@@ -497,7 +497,7 @@ mod tests {
         let (tx, ack, parts) = spawn_null(Arc::new(Monotone::default()), fatal.clone());
         let open = ack.seqs(0).open(1, None, ack::Publish::Commit);
         ack.place(open, 2);
-        let slab = Slab::of_cells(0, &resolver::tests::wkt_table(), &[vec![None], vec![None]]);
+        let slab = Slab::of_cells(0, &resolver::tests::geom_table(), &[vec![None], vec![None]]);
         tx.send(BatcherMsg::Load(slab)).await.unwrap();
         parts.finish(tx, ack, 1, &fatal).await.unwrap();
     }

@@ -877,6 +877,10 @@ async fn build_pipeline_inner(
     }
 
     tune(&mut emitter_cfg);
+    emitter_cfg.server_version = walshadow::ch_ddl::ensure_boot_database(&emitter_cfg)
+        .await
+        .expect("probe ch")
+        .server_version;
     let pending_catalog = Arc::new(walshadow::pending::PendingCatalog::default());
 
     // SIGHUP-reloadable mapping shared by the DDL applicator + decode pool.

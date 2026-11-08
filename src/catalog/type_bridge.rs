@@ -27,13 +27,14 @@
 //! | `json` / `jsonb` | `String` | document text |
 //! | `hstore` | `Map(String, Nullable(String))` | by type name |
 //! | `vector` / `halfvec` | `Array(Float32)` | pgvector, by type name |
-//! | `geography` / `geometry` | `String` | WKT `POINT(x y)`, rendered at decode |
+//! | `geography` / `geometry` | `Point`, `MultiPoint`, `LineString`, `Polygon`, `MultiLineString`, `MultiPolygon` | 2-D typmod subtype, `MultiPoint` on CH 26.8+; else `String` WKT |
 //! | `<elem>[]` | `Array(Nullable(<elem>))` | 1-D supported elems, else String |
 //! | unknown | `String` | oracle converts, never raw bytes |
 //!
 //! Nullability: `not_null = false` wraps inner in `Nullable(_)` unless
 //! column is in CH `ORDER BY` (PK columns must stay non-nullable; caller
-//! enforces).
+//! enforces). CH nests only scalars and `Point` in `Nullable`, so arrays,
+//! maps and other geo types store NULL as empty.
 //!
 //! ## Default expression
 //!
@@ -44,7 +45,7 @@
 //! `column_literal` renders that cell as the `ADD COLUMN` default
 
 use crate::ascii_buf::{AsciiArray, AsciiBuf};
-use crate::ch::types;
+use crate::ch::types::{self, ServerVersion};
 use crate::decode::codecs::format_time_us;
 use crate::decode::heap_decoder::{TextDatum, text_datum};
 use crate::emit::column::{ColumnBuf, decimal_le_to_text, encode_default};
@@ -76,12 +77,14 @@ pub struct ResolvedColumn {
 }
 
 /// `pk_member = true` forces non-nullable: CH refuses `Nullable` in `ORDER BY`.
-/// `decimal512` raises `numeric` precision ceiling to 153
-pub fn map(att: &RelAttr, pk_member: bool, decimal512: bool) -> ResolvedColumn {
-    let inner = base_type_for(att, decimal512);
-    let nullable = !pk_member
-        && !att.not_null
-        && !matches!(types::kind(&inner), Some(Kind::Array | Kind::Map));
+/// `server_version` gates types later CH added
+pub fn map(att: &RelAttr, pk_member: bool, server_version: ServerVersion) -> ResolvedColumn {
+    let mut inner = base_type_for(att, server_version);
+    let wants_null = !pk_member && !att.not_null;
+    if wants_null && inner == "Point" && !server_version.nullable_tuple() {
+        inner = "String".into();
+    }
+    let nullable = wants_null && !types::nullable_forbidden(&inner, server_version);
     let ch_type = if nullable {
         format!("Nullable({inner})")
     } else {
@@ -95,7 +98,7 @@ pub fn map(att: &RelAttr, pk_member: bool, decimal512: bool) -> ResolvedColumn {
 }
 
 /// Inner CH type without `Nullable(_)`; [`map`] adds wrap
-pub fn base_type_for(att: &RelAttr, decimal512: bool) -> String {
+pub fn base_type_for(att: &RelAttr, server_version: ServerVersion) -> String {
     match att.type_oid {
         BOOLOID => "Bool".into(),
         CHAROID => "Int8".into(),
@@ -106,7 +109,7 @@ pub fn base_type_for(att: &RelAttr, decimal512: bool) -> String {
         OID8OID | XID8OID | PG_LSNOID => "UInt64".into(),
         FLOAT4OID => "Float32".into(),
         FLOAT8OID => "Float64".into(),
-        NUMERICOID => numeric_ch_type(att.typmod, decimal512),
+        NUMERICOID => numeric_ch_type(att.typmod, server_version.decimal512()),
         TEXTOID | VARCHAROID | BPCHAROID | NAMEOID | BYTEAOID => "String".into(),
         DATEOID => "Date32".into(),
         // `ch::exec_drain` sends `enable_time_time64_type` that Time64 DDL needs
@@ -119,10 +122,12 @@ pub fn base_type_for(att: &RelAttr, decimal512: bool) -> String {
         JSONOID | JSONBOID => "String".into(),
         // Extension / array types carry dynamic OIDs, so match on the type
         // name: `hstore` → Map, `vector` (pgvector) → Array(Float32),
-        // `_<elem>` (PG array convention) → Array of a supported element, else
-        // the String fallback (geography stays String, rendered WKT at decode).
+        // PostGIS → its typmod's geo type, `_<elem>` (PG array convention) →
+        // Array of a supported element, else the String fallback.
         _ => {
-            if att.type_name == "hstore" {
+            if matches!(att.type_name.as_str(), "geometry" | "geography") {
+                postgis_ch_type(att.typmod, server_version.multipoint()).into()
+            } else if att.type_name == "hstore" {
                 "Map(String, Nullable(String))".into()
             } else if att.type_name == "vector" || att.type_name == "halfvec" {
                 "Array(Float32)".into()
@@ -132,6 +137,23 @@ pub fn base_type_for(att: &RelAttr, decimal512: bool) -> String {
                 "String".into()
             }
         }
+    }
+}
+
+/// CH geo type of a PostGIS typmod: subtype in bits 2..8, Z and M in bits 1
+/// and 0. CH geo types are 2-D and have no collection, so the rest render WKT
+fn postgis_ch_type(typmod: i32, multipoint: bool) -> &'static str {
+    if typmod < 0 || typmod & 0b11 != 0 {
+        return "String";
+    }
+    match (typmod >> 2) & 0x3f {
+        1 => "Point",
+        2 => "LineString",
+        3 => "Polygon",
+        4 if multipoint => "MultiPoint",
+        5 => "MultiLineString",
+        6 => "MultiPolygon",
+        _ => "String",
     }
 }
 
@@ -410,6 +432,10 @@ fn pending_text_literal(text: &str, ch_inner: &str) -> Option<String> {
         }
         // No text form ClickHouse casts to these
         Some(Kind::Map | Kind::Object | Kind::QBit) => None,
+        // Shadow renders WKT, catalog fallback hex EWKB. CH `readWKTPoint` refuses EMPTY
+        Some(k) if types::is_geo(k) => (text.starts_with(|c: char| c.is_ascii_alphabetic())
+            && !text.ends_with("EMPTY"))
+        .then(|| format!("readWKT{ch_inner}({})", sql_string_literal(text))),
         // BC and ±infinity have no DateTime64 form
         Some(Kind::DateTime64) if text.ends_with(" BC") || text.ends_with("infinity") => None,
         Some(Kind::DateTime64) => Some(format!(
@@ -468,11 +494,11 @@ mod tests {
     use crate::schema::RelAttr;
 
     fn map(att: &RelAttr, pk_member: bool) -> ResolvedColumn {
-        super::map(att, pk_member, false)
+        super::map(att, pk_member, ServerVersion::default())
     }
 
     fn base_type_for(att: &RelAttr) -> String {
-        super::base_type_for(att, false)
+        super::base_type_for(att, ServerVersion::default())
     }
 
     /// Literal of `v` stored as a `type_oid` fast default, for `ch_inner`
@@ -615,6 +641,49 @@ mod tests {
         }
     }
 
+    /// Typmods as PostGIS 3.7 stores them; only Point stays Nullable
+    #[test]
+    fn postgis_typmods_pick_geo_types() {
+        let cases = [
+            (-1, "Nullable(String)"),
+            (4, "Nullable(Point)"),
+            (1_107_460, "Nullable(Point)"),
+            (1_107_462, "Nullable(String)"),
+            (5, "Nullable(String)"),
+            (7, "Nullable(String)"),
+            (8, "LineString"),
+            (1_107_468, "Polygon"),
+            (16, "MultiPoint"),
+            (20, "MultiLineString"),
+            (24, "MultiPolygon"),
+            (28, "Nullable(String)"),
+        ];
+        for name in ["geometry", "geography"] {
+            for (typmod, want) in cases {
+                let att = RelAttr {
+                    typmod,
+                    ..named_attr(99_997, name, false)
+                };
+                let ch_type = super::map(&att, false, ServerVersion(26, 9)).ch_type;
+                assert_eq!(ch_type, want, "{name} {typmod}");
+            }
+        }
+        let geo = |typmod, not_null| RelAttr {
+            typmod,
+            ..named_attr(99_997, "geometry", not_null)
+        };
+        let ch_type = |att, v| super::map(&att, false, v).ch_type;
+        assert_eq!(
+            ch_type(geo(16, false), ServerVersion(26, 7)),
+            "Nullable(String)"
+        );
+        assert_eq!(
+            ch_type(geo(4, false), ServerVersion(26, 8)),
+            "Nullable(String)"
+        );
+        assert_eq!(ch_type(geo(4, true), ServerVersion(26, 8)), "Point");
+    }
+
     #[test]
     fn vector_maps_to_array_float32() {
         assert_eq!(
@@ -685,7 +754,10 @@ mod tests {
         let tm = ((77i32 << 16) | 10) + VARHDRSZ;
         assert_eq!(base_type_for(&attr(NUMERICOID, tm, true, None)), "String");
         let wide = |p: i32| {
-            super::base_type_for(&attr(NUMERICOID, (p << 16) + VARHDRSZ, true, None), true)
+            super::base_type_for(
+                &attr(NUMERICOID, (p << 16) + VARHDRSZ, true, None),
+                ServerVersion(26, 12),
+            )
         };
         assert_eq!(wide(77), "Decimal(77, 0)");
         assert_eq!(wide(153), "Decimal(153, 0)");
@@ -1102,6 +1174,18 @@ mod tests {
     fn malformed_array_text_has_no_default() {
         assert_eq!(pg_array_items(r#"{"a"x}"#), None);
         assert_eq!(pending_text_literal(r#"{"a"x}"#, "Array(String)"), None);
+    }
+
+    #[test]
+    fn pending_geo_text_reads_wkt() {
+        assert_eq!(
+            pending_text_literal("LINESTRING(1 2,3 4)", "LineString").as_deref(),
+            Some("readWKTLineString('LINESTRING(1 2,3 4)')")
+        );
+        let ewkb = "0101000000000000000000F03F0000000000000040";
+        for text in [ewkb, "POINT EMPTY"] {
+            assert_eq!(pending_text_literal(text, "Point"), None, "{text}");
+        }
     }
 
     #[test]

@@ -88,6 +88,11 @@
 //!      by `typsend`/`typreceive`, aclitem by text; WAL inserts the same.
 //!    * Expect: COPY and WAL rows, NULL rows included, read identically.
 //!
+//! 14. `copy_load_matches_wal_for_postgis`
+//!    * COPY and WAL rows of each PostGIS subtype, plus a NULL row of each.
+//!    * Expect: 2-D subtypes land in CH geo columns, the rest as `ST_AsText`
+//!      WKT, and COPY rows read like WAL rows.
+//!
 //! Source-side `config_*` install runs the real `sql/runtime_config_install.sql`
 
 //! inside the bootstrap schema dump, so the drills double as install-script
@@ -1611,4 +1616,81 @@ async fn copy_load_matches_wal_for_oracle_types() {
          (x,postgres=r/postgres)"
     );
     assert_eq!(row(3), row(4), "NULL COPY row reads like the NULL WAL row");
+}
+
+/// PostGIS subtypes with a 2-D CH geo type land there, the rest as WKT; COPY
+/// rows must read like WAL rows holding the same values
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn copy_load_matches_wal_for_postgis() {
+    if !fx::tools::requirements_available() || !fx::tools::extension("postgis") {
+        return;
+    }
+    let values = "'SRID=4326;POINT(0.1 0.30000000000000004)', 'LINESTRING(0 0,1 1,2 0)', \
+        'POLYGON((0 0,4 0,4 4,0 4,0 0),(1 1,2 1,2 2,1 1))', \
+        'MULTILINESTRING((0 0,1 1),(2 2,3 3,4 4))', \
+        'MULTIPOLYGON(((0 0,1 0,1 1,0 0)),((5 5,9 5,9 9,5 5),(6 6,7 6,7 7,6 6)))', \
+        'MULTIPOINT((1 2),(3 4))', \
+        'GEOMETRYCOLLECTION(POINT(1 2),LINESTRING(0 0,1 1))', 'POINT Z (1 2 3)', \
+        'SRID=4326;POINT(30.5 50.25)', 'POINT(0.1 0.30000000000000004)'";
+    let nulls = "NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL";
+    let schema_sql = format!(
+        "{INSTALL_SQL}\n\
+         CREATE EXTENSION postgis;\n\
+         CREATE SCHEMA app;\n\
+         CREATE TABLE app.geo (id bigint PRIMARY KEY, pt geometry(Point,4326), \
+            ln geometry(LineString), pg geometry(Polygon), mls geometry(MultiLineString), \
+            mpg geometry(MultiPolygon), mpt geometry(MultiPoint), anyg geometry, \
+            ptz geometry(PointZ), gpt geography(Point,4326), wkt geometry);\n\
+         INSERT INTO app.geo VALUES (1, {values}), (3, {nulls});\n"
+    );
+    let (ch, got) = copy_load_converges(
+        &schema_sql,
+        vec![
+            "INSERT INTO walshadow.config_table (namespace, relname, replicate, initial_load) \
+             VALUES ('app', 'geo', true, 'copy')"
+                .into(),
+            format!("INSERT INTO app.geo VALUES (2, {values}), (4, {nulls})"),
+            "SELECT pg_switch_wal()".into(),
+        ],
+        "walshadow-copy-postgis",
+        "SELECT count() FROM walshadow_test.app_geo FINAL WHERE _is_deleted = 0",
+        "4",
+    )
+    .await;
+    assert_eq!(got, "4", "COPY and WAL rows reach CH");
+    let types = ch
+        .query(
+            "SELECT groupArray(type) FROM (SELECT type FROM system.columns \
+             WHERE database = 'walshadow_test' AND table = 'app_geo' \
+             AND name IN ('pt', 'ln', 'pg', 'mls', 'mpg', 'mpt', 'anyg', 'ptz', 'gpt', 'wkt') \
+             ORDER BY position)",
+        )
+        .expect("ch column types");
+    assert_eq!(
+        types,
+        "['Nullable(Point)','LineString','Polygon','MultiLineString','MultiPolygon','MultiPoint',\
+         'Nullable(String)','Nullable(String)','Nullable(Point)','Nullable(String)']"
+    );
+    let row = |id: u32| {
+        ch.query(&format!(
+            "SELECT pt, ln, pg, mls, mpg, mpt, anyg, ptz, gpt, wkt FROM walshadow_test.app_geo \
+             FINAL WHERE _is_deleted = 0 AND id = {id}"
+        ))
+        .expect("ch row")
+    };
+    let (copy, wal) = (row(1), row(2));
+    assert_eq!(copy, wal, "COPY row reads like the WAL row");
+    assert_eq!(
+        copy,
+        "(0.1,0.30000000000000004)\t[(0,0),(1,1),(2,0)]\t\
+         [[(0,0),(4,0),(4,4),(0,4),(0,0)],[(1,1),(2,1),(2,2),(1,1)]]\t\
+         [[(0,0),(1,1)],[(2,2),(3,3),(4,4)]]\t\
+         [[[(0,0),(1,0),(1,1),(0,0)]],[[(5,5),(9,5),(9,9),(5,5)],[(6,6),(7,6),(7,7),(6,6)]]]\t\
+         [(1,2),(3,4)]\t\
+         GEOMETRYCOLLECTION(POINT(1 2),LINESTRING(0 0,1 1))\tPOINT Z (1 2 3)\t(30.5,50.25)\t\
+         POINT(0.1 0.3)"
+    );
+    let (copy, wal) = (row(3), row(4));
+    assert_eq!(copy, wal, "NULL COPY row reads like the NULL WAL row");
+    assert_eq!(copy, "\\N\t[]\t[]\t[]\t[]\t[]\t\\N\t\\N\t\\N\t\\N");
 }

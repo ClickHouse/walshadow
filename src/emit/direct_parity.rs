@@ -518,9 +518,6 @@ fn codec_follows_source_type() {
             "{oid} {target}"
         );
     }
-    let rel = rel(vec![attr(1, 999_999, -1, b'd', "geometry")]);
-    let plan = plan(&rel, &["String"], &ColumnRules::default());
-    assert_eq!(plan.columns[0].source.unwrap().codec, Codec::Wkt);
 }
 
 #[test]
@@ -870,7 +867,7 @@ fn array_gates_pair_source_with_target() {
             .find(|(oid, _)| *oid == e.elem_oid)
             .expect("element needs a name");
         let att = attr(1, e.array_oid, -1, b'i', &format!("_{elem_name}"));
-        let target = crate::catalog::type_bridge::map(&att, false, false).ch_type;
+        let target = crate::catalog::type_bridge::map(&att, false, Default::default()).ch_type;
         assert!(local(e.array_oid, &target), "{elem_name}: {target}");
     }
     assert!(local(1007, "Array(Int32)"));

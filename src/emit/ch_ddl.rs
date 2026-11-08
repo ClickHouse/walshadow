@@ -34,7 +34,8 @@ use tokio::sync::watch;
 
 use crate::catalog::type_bridge::{self, ResolvedColumn};
 use crate::ch::conn::{ChConn, connect_creating_database};
-use crate::ch::{EmitterError, exec_drain, is_retryable, query_strings, quote_ident, types};
+use crate::ch::types::{self, ServerVersion};
+use crate::ch::{EmitterError, exec_drain, is_retryable, query_strings, quote_ident};
 use crate::column_rules::ColumnRules;
 use crate::config::{ConfigResolver, DestEmitter, ResolvedConfig};
 #[cfg(feature = "test-support")]
@@ -676,7 +677,7 @@ impl DdlApplicator {
         for att in &diff.added_columns {
             let pk_member = replident_key_attnums(new).contains(&att.attnum);
             let att = resolve_disk_default(oracle.as_deref(), new.rfn.db_node, att).await;
-            let resolved = type_bridge::map(&att, pk_member, cfg.column_rules.decimal512());
+            let resolved = type_bridge::map(&att, pk_member, cfg.column_rules.server_version());
             let (name, mut resolved) = apply_column_rule(
                 &att.name,
                 resolved,
@@ -1481,8 +1482,19 @@ fn plan_retypes(
         let Some(target_type) = retyped_target(&new.rel_name, column, attr, key, rules) else {
             continue;
         };
-        let infallible =
-            (is_int(old) && is_int(attr)) || types::inner_kind(&target_type) == Some(Kind::String);
+        // CH casts geo types to its own text, not WKT, so only rewritten rows refill
+        let from_geo = types::inner_kind(&column.target_type).is_some_and(types::is_geo);
+        if from_geo && !rewritten {
+            tracing::warn!(
+                target: "walshadow::ch_ddl",
+                relation = %new.rel_name,
+                column = %column.target_name,
+                "unrewritten geo type change keeps destination type"
+            );
+            continue;
+        }
+        let infallible = (is_int(old) && is_int(attr))
+            || (!from_geo && types::inner_kind(&target_type) == Some(Kind::String));
         retypes.push(Retype {
             src_attnum: attr.attnum,
             target_name: column.target_name.clone(),
@@ -1589,7 +1601,7 @@ fn bridged_columns(
     let mut cols = Vec::with_capacity(desc.attributes.len());
     for att in desc.attributes.iter().filter(|a| !a.dropped) {
         let pk_member = pk_attnums.contains(&att.attnum);
-        let resolved = type_bridge::map(att, pk_member, rules.decimal512());
+        let resolved = type_bridge::map(att, pk_member, rules.server_version());
         let (name, mut resolved) = apply_column_rule(
             &att.name,
             resolved,
@@ -1973,7 +1985,7 @@ pub async fn ensure_boot_database(cfg: &EmitterConfig) -> Result<BootProbe, Emit
     for instance in cfg.instances.values() {
         let next = ensure_instance_database(&instance.apply(cfg)).await?;
         probe.created |= next.created;
-        probe.decimal512 &= next.decimal512;
+        probe.server_version = probe.server_version.min(next.server_version);
     }
     Ok(probe)
 }
@@ -1982,18 +1994,18 @@ pub async fn ensure_boot_database(cfg: &EmitterConfig) -> Result<BootProbe, Emit
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BootProbe {
     pub created: bool,
-    /// Every server accepts `Decimal512`, ClickHouse 26.12+
-    pub decimal512: bool,
+    pub server_version: ServerVersion,
 }
 
 async fn ensure_instance_database(cfg: &EmitterConfig) -> Result<BootProbe, EmitterError> {
     let (client, created) = connect_creating_database(cfg).await?;
-    let decimal512 = client
+    let server_version = client
         .server_info()
-        .is_some_and(|i| (i.version_major, i.version_minor) >= (26, 12));
+        .map(|i| ServerVersion(i.version_major, i.version_minor))
+        .unwrap_or_default();
     Ok(BootProbe {
         created,
-        decimal512,
+        server_version,
     })
 }
 
@@ -2355,7 +2367,7 @@ pub(crate) mod tests {
                 .collect::<Vec<_>>()
         };
         let narrow = ColumnRules::default();
-        let wide = ColumnRules::default().with_decimal512(true);
+        let wide = ColumnRules::default().with_server_version(ServerVersion(26, 12));
         assert_eq!(types(&narrow, &[]), ["Int32", "String", "String"]);
         assert_eq!(
             types(&wide, &[]),
@@ -2629,7 +2641,7 @@ pub(crate) mod tests {
             TSVECTOROID,
             &short_varlena(&[0x01, 0x20, 0x00]),
         )));
-        let resolved = type_bridge::map(&labels, false, false);
+        let resolved = type_bridge::map(&labels, false, ServerVersion::default());
         assert_eq!(
             add_column_clause("labels", &resolved),
             "ADD COLUMN IF NOT EXISTS `labels` String"
@@ -2657,7 +2669,7 @@ pub(crate) mod tests {
         labels.type_byval = false;
         labels.type_len = -1;
         labels.type_storage = b'x';
-        let resolved = type_bridge::map(&labels, false, false);
+        let resolved = type_bridge::map(&labels, false, ServerVersion::default());
         assert_eq!(
             add_column_clause("labels", &resolved),
             r#"ADD COLUMN IF NOT EXISTS `labels` String DEFAULT '{"a": 1}'"#
@@ -3342,6 +3354,60 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn plan_retypes_readds_geo_only_on_rewrite() {
+        use crate::schema::compute_schema_diff;
+        let geo = |typmod| RelAttr {
+            typmod,
+            type_name: "geometry".into(),
+            ..att(2, "g", 99_997, false, None)
+        };
+        let id = att(1, "id", INT4OID, true, None);
+        let old = desc("t", vec![id.clone(), geo(8)], Some(vec![1]));
+        let mut new = desc("t", vec![id, geo(-1)], Some(vec![1]));
+        let rules = ColumnRules::default();
+        let columns = derive_columns_for_mapping(&old, &rules);
+        let diff = compute_schema_diff(&old, &new);
+        assert!(plan_retypes(&old, &new, &diff, &columns, &rules).is_empty());
+        new.rfn.rel_node += 1;
+        assert_eq!(
+            plan_retypes(&old, &new, &diff, &columns, &rules)
+                .iter()
+                .flat_map(retype_clauses)
+                .collect::<Vec<_>>(),
+            [
+                "DROP COLUMN IF EXISTS `g`",
+                "ADD COLUMN IF NOT EXISTS `g` Nullable(String)",
+            ]
+        );
+    }
+
+    #[test]
+    fn plan_retypes_leaves_geo_types_bare() {
+        use crate::schema::compute_schema_diff;
+        let geo = |typmod| RelAttr {
+            typmod,
+            type_name: "geometry".into(),
+            ..att(2, "g", 99_997, false, None)
+        };
+        let id = att(1, "id", INT4OID, true, None);
+        let old = desc("t", vec![id.clone(), geo(-1)], Some(vec![1]));
+        let mut new = desc("t", vec![id, geo(8)], Some(vec![1]));
+        new.rfn.rel_node += 1;
+        let rules = ColumnRules::default();
+        let columns = derive_columns_for_mapping(&old, &rules);
+        assert_eq!(columns[1].target_type, "Nullable(String)");
+        let diff = compute_schema_diff(&old, &new);
+        let retypes = plan_retypes(&old, &new, &diff, &columns, &rules);
+        assert_eq!(
+            retypes.iter().flat_map(retype_clauses).collect::<Vec<_>>(),
+            [
+                "DROP COLUMN IF EXISTS `g`",
+                "ADD COLUMN IF NOT EXISTS `g` LineString",
+            ]
+        );
+    }
+
+    #[test]
     fn plan_retypes_keeps_destination_owned_types() {
         use crate::schema::{NUMERICOID, compute_schema_diff};
         let numeric = |attnum, name, precision: i32, not_null| {
@@ -3359,7 +3425,7 @@ pub(crate) mod tests {
             ],
             Some(vec![1]),
         );
-        let rules = ColumnRules::default().with_decimal512(true);
+        let rules = ColumnRules::default().with_server_version(ServerVersion(26, 12));
         let mut columns = derive_columns_for_mapping(&old, &rules);
         // Made as String before ClickHouse upgrade, Nullable kept after SET NOT NULL
         columns[1].target_type = "Nullable(String)".into();

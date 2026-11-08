@@ -313,8 +313,8 @@ async fn wide_numeric_follows_decimal512_probe() {
     let families = ch
         .query("SELECT count() FROM system.data_type_families WHERE name = 'Decimal512'")
         .expect("type families");
-    assert_eq!(probe.decimal512, families.trim() == "1");
-    if probe.decimal512 {
+    assert_eq!(probe.server_version.decimal512(), families.trim() == "1");
+    if probe.server_version.decimal512() {
         // Destination made before ClickHouse upgrade
         ch.query(&format!(
             "CREATE TABLE {WIDE}.public_kept (id Int32, amount Nullable(String)) \
@@ -323,7 +323,7 @@ async fn wide_numeric_follows_decimal512_probe() {
         .expect("pre-upgrade table");
     }
     let resolved = Arc::new(ResolvedConfig {
-        column_rules: Arc::new(ColumnRules::default().with_decimal512(probe.decimal512)),
+        column_rules: Arc::new(ColumnRules::default().with_server_version(probe.server_version)),
         ..ResolvedConfig::default()
     });
     let boot = DdlBoot {
@@ -343,7 +343,7 @@ async fn wide_numeric_follows_decimal512_probe() {
         .expect("applicator connects");
     let mut amount = attr(2, "amount", NUMERICOID, false);
     amount.typmod = ((100 << 16) | 2) + 4;
-    let fresh = if probe.decimal512 {
+    let fresh = if probe.server_version.decimal512() {
         "Nullable(Decimal(100, 2))"
     } else {
         "Nullable(String)"
