@@ -3,8 +3,8 @@
 //!
 //! Rewrite a backup tar entry to reproduce mismatched page copies. Recover
 //! missing chunks from window WAL. Keep backup start as walked row version so
-//! replayed replacements win. Drop unreadable rows only with replayed slot
-//! replacements; abort loading if an untouched row's value is missing
+//! replayed replacements win. Abort loading if an untouched row's value is
+//! missing
 
 #![cfg(target_os = "linux")]
 
@@ -18,7 +18,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use walrus::compression;
 use walrus::config::{Settings, StorageSettings, Vars};
 use walrus::pg::backup::push::{self, PushArgs};
@@ -274,26 +274,6 @@ fn source_md5(source: &Shadow, id: i32) -> Result<String> {
         .into())
 }
 
-fn metric_at_least(
-    daemon: &fx::DaemonRun,
-    name: &str,
-    want: u64,
-    timeout: Duration,
-) -> Result<u64> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        let body = fx::http_get(daemon.metrics_addr, "/metrics").context("scrape /metrics")?;
-        let got = fx::parse_metric(&body, name).unwrap_or(0);
-        if got >= want {
-            return Ok(got);
-        }
-        if Instant::now() >= deadline {
-            bail!("{name} stayed at {got}, want at least {want}");
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn torn_backup_drops_window_rows_and_stays_fatal_for_older_ones() {
     if !fx::tools::requirements_available() {
@@ -463,6 +443,17 @@ async fn torn_backup_drops_window_rows_and_stays_fatal_for_older_ones() {
     // Keep walked copies beside their replacements
     ch.query("SYSTEM STOP MERGES default.t_torn")
         .expect("stop merges on torn table");
+    // Merges discard chunk versions that reads below window deletes still
+    // need. Fatal run created the mirror
+    let oid = |sql: &str| -> u32 { source.psql_one(sql).expect(sql).trim().parse().expect(sql) };
+    let mirror = walshadow::toast::mirror_table_name(
+        oid("SELECT oid FROM pg_database WHERE datname = current_database()"),
+        oid(&format!(
+            "SELECT reltoastrelid FROM pg_class WHERE oid = '{SCHEMA}.t'::regclass"
+        )),
+    );
+    ch.query(&format!("SYSTEM STOP MERGES default.{mirror}"))
+        .expect("stop merges on TOAST mirror");
     let torn_cfg = tmp.path().join("ch-config-torn.toml");
     write_ch_config(
         &torn_cfg,
@@ -536,38 +527,24 @@ async fn torn_backup_drops_window_rows_and_stays_fatal_for_older_ones() {
             outranked == "3",
             "{outranked} of 3 window rows outrank their walked copy"
         );
-        let deleted = ch
-            .query(&format!(
+        // Window page image keeps deleted value readable below its tombstone
+        fx::wait_for_ch_value(
+            &ch,
+            &format!(
                 "SELECT (countIf(_lsn = {walk_lsn}), countIf(_is_deleted)) \
                  FROM default.t_torn WHERE id = {DELETED_ID}"
-            ))
-            .context("deleted row probe")?;
-        ensure!(
-            deleted == "(0,1)",
-            "deleted row: (walked copies, tombstones) = {deleted}"
-        );
-
-        let covered = metric_at_least(
-            &daemon,
-            "walshadow_bootstrap_replay_covered_rows_total",
-            1,
+            ),
+            "(1,1)",
             Duration::from_secs(30),
-        )?;
-        ensure!(
-            covered == 1,
-            "expected only the deleted referrer dropped, got {covered}"
-        );
+        )
+        .context("deleted row: (walked copies, tombstones)")?;
+
         let body = fx::http_get(daemon.metrics_addr, "/metrics")?;
+        let covered =
+            fx::parse_metric(&body, "walshadow_bootstrap_replay_covered_rows_total").unwrap_or(0);
+        ensure!(covered == 0, "{covered} readable referrers dropped");
         let misses = fx::parse_metric(&body, "walshadow_toast_fetch_miss_total").unwrap_or(0);
-        ensure!(
-            misses == 0,
-            "a covered miss was still counted as a fetch miss: {misses}"
-        );
-        let stderr = daemon.stderr();
-        ensure!(
-            stderr.contains("deferred referrers dropped"),
-            "no drop was logged"
-        );
+        ensure!(misses == 0, "{misses} values missed");
         Ok(())
     })();
     drop(guard);
