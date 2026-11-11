@@ -16,6 +16,7 @@ pub mod copy_backfill;
 pub mod opt_in;
 pub mod pass;
 pub mod pg_path;
+pub mod shadow_tablespaces;
 pub mod spool;
 pub mod tuple;
 pub mod visibility_gate;

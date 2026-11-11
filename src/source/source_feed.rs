@@ -306,24 +306,21 @@ impl HorizonSampler {
         let task = tokio::spawn(async move {
             let mut tick = tokio::time::interval(every);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            let mut client = None;
             let mut failing = false;
             loop {
                 tick.tick().await;
+                // Session per sample, one held in source database refuses
+                // `ALTER DATABASE … SET TABLESPACE` and `DROP DATABASE`
                 let sampled = async {
-                    let c = if let Some(c) = &client {
-                        c
-                    } else {
-                        client.insert(open_sql_client(&cfg).await?)
-                    };
-                    c.query(HORIZON_SAMPLE_SQL, &[])
+                    open_sql_client(&cfg)
+                        .await?
+                        .query(HORIZON_SAMPLE_SQL, &[])
                         .await
                         .context("sample source snapshot")
                 };
                 let rows = match sampled.await {
                     Ok(rows) => rows,
                     Err(e) => {
-                        client = None;
                         if !failing {
                             tracing::warn!(
                                 target: "walshadow::source_feed",
@@ -1193,8 +1190,7 @@ mod tests {
         }
     }
 
-    /// Unreachable source yields no samples, failed query redials until a
-    /// session answers
+    /// Unreachable source yields no samples, each sample dials its own session
     #[tokio::test]
     async fn horizon_sampler_redials_after_failed_query() {
         let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1215,8 +1211,7 @@ mod tests {
             backend(&mut socket, b'Z', b"I").await;
             socket.read_u8().await.unwrap();
         }
-        // Standby source answers with no row. Wait for next sample's parse,
-        // sent once sampler handled this answer
+        // Standby source answers with no row, next sample dials anew
         let (mut socket, _) = listener.accept().await.unwrap();
         let len = socket.read_u32().await.unwrap() as usize;
         socket.read_exact(&mut vec![0; len - 4]).await.unwrap();
@@ -1231,7 +1226,7 @@ mod tests {
             }
             backend(&mut socket, b'Z', b"I").await;
         }
-        frontend(&mut socket, b'P').await;
+        listener.accept().await.unwrap();
         assert!(sampler.rx.try_recv().is_err());
         assert!(unreachable.rx.try_recv().is_err());
     }

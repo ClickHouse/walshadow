@@ -909,7 +909,6 @@ async fn session_body(
             .context("pre-flight rejected daemon start")?;
         tracing::info!(target: "walshadow::preflight", "pre-flight passed");
     }
-
     // Share pump's xid samples with shadow TOAST reads to detect reused IDs
     let xid_ceiling = Arc::new(walshadow::toast::xid_ceiling::XidCeiling::default());
     stream.filter_mut().set_xid_ceiling(xid_ceiling.clone());
@@ -1019,6 +1018,9 @@ async fn session_body(
             .context("seed source horizon pin")?;
         stream.filter_mut().set_horizon_pin(pin);
     }
+    // Leave followed database free for `ALTER DATABASE … SET TABLESPACE`,
+    // which waits on no session. Later uses redial
+    feed.drop_sql_client();
     // Check TOAST availability for opt-in and configured relations
     let mut shadow_toast_held = None;
     if shadow_toast {
