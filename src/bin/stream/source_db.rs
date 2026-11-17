@@ -339,12 +339,7 @@ pub(crate) async fn open_db_desc_log(
         dir.display(),
     );
     if args.ignore_cursor {
-        for f in [
-            walshadow::desc_log::CKPT_FILE,
-            walshadow::desc_log::TAIL_FILE,
-        ] {
-            let _ = tokio::fs::remove_file(dir.join(f)).await;
-        }
+        discard_desc_log(dir).await?;
     }
     let types = if DescriptorLog::predates(dir, DOMAIN_ELEM_VERSION).await? {
         Some(input.catalog.lock().await.type_rows().await?)
@@ -363,14 +358,25 @@ pub(crate) async fn open_db_desc_log(
             d.rel_name,
         );
     }
-    let desc_log = Arc::new(
-        DescriptorLog::open_on_branch(dir, input.identity, input.lineage, types.as_ref())
+    let open = || async {
+        DescriptorLog::open_on_branch(dir, input.identity.clone(), input.lineage, types.as_ref())
             .await
-            .context(format!("open descriptor log for database {}", input.dbname))?,
-    );
+            .map(Arc::new)
+            .context(format!("open descriptor log for database {}", input.dbname))
+    };
+    let desc_log = open().await?;
     if let Some(lsn) = input.start_lsn_override {
         check_start_lsn(lsn, desc_log.floor_at_write(), desc_log.head())?;
     }
+    let desc_log = cover_start(
+        desc_log,
+        dir,
+        input.dbname,
+        input.aligned,
+        input.manifest_present,
+        open,
+    )
+    .await?;
     if desc_log.is_empty() {
         // Baseline snapshot: every eligible rel as of shadow's position,
         // valid from the aligned start so the prefix re-read decodes
@@ -439,6 +445,68 @@ fn check_start_lsn(lsn: Pos<RawStart>, floor: Pos<Floor>, head: u64) -> anyhow::
     Ok(())
 }
 
+/// Below the seed every seeded relation's record reads as not covered and
+/// skips undecoded. With a manifest behind the log that is lost history, so
+/// refuse; without one no run behind it made progress durable, so `Some`
+/// asks for a re-seed at start
+fn reseed_below_start(
+    seeded: Option<u64>,
+    start: Pos<Floor>,
+    manifest_present: bool,
+) -> anyhow::Result<Option<u64>> {
+    let Some(seeded) = seeded.filter(|&s| start.get() < s) else {
+        return Ok(None);
+    };
+    anyhow::ensure!(
+        !manifest_present,
+        "start {start} below descriptor log coverage from {}; records in between would \
+         skip undecoded — --ignore-cursor re-seeds the log at the start, or re-bootstrap",
+        format_pg_lsn(seeded),
+    );
+    Ok(Some(seeded))
+}
+
+/// Reopen `desc_log` empty when [`reseed_below_start`] asks for a re-seed
+async fn cover_start<F: Future<Output = anyhow::Result<Arc<DescriptorLog>>>>(
+    desc_log: Arc<DescriptorLog>,
+    dir: &Path,
+    dbname: &str,
+    start: Pos<Floor>,
+    manifest_present: bool,
+    open: impl Fn() -> F,
+) -> anyhow::Result<Arc<DescriptorLog>> {
+    let Some(seeded) = reseed_below_start(desc_log.seed_valid_from(), start, manifest_present)
+        .context(format!("descriptor log in {}", dir.display()))?
+    else {
+        return Ok(desc_log);
+    };
+    tracing::warn!(
+        target: "walshadow::desc_log",
+        dbname,
+        %start,
+        seeded_from = format_pg_lsn(seeded).to_string(),
+        "descriptor log seeded above start with no manifest behind it; re-seeding",
+    );
+    drop(desc_log);
+    discard_desc_log(dir).await?;
+    open().await
+}
+
+async fn discard_desc_log(dir: &Path) -> anyhow::Result<()> {
+    for f in [
+        walshadow::desc_log::CKPT_FILE,
+        walshadow::desc_log::TAIL_FILE,
+    ] {
+        let path = dir.join(f);
+        match tokio::fs::remove_file(&path).await {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("discard {}", path.display())),
+        }
+    }
+    Ok(())
+}
+
 pub(crate) const ATTACH_MARKER: &str = "attach-pending";
 
 pub(crate) async fn list_databases(
@@ -487,5 +555,97 @@ mod tests {
                 .contains("beyond descriptor log head 0/300"),
             "{beyond}"
         );
+    }
+
+    const SEED: u64 = 0x5FA_6B00_0000;
+
+    #[test]
+    fn start_at_or_above_seed_keeps_the_log() {
+        for manifest in [false, true] {
+            assert_eq!(
+                reseed_below_start(Some(SEED), Pos::new(SEED), manifest).unwrap(),
+                None
+            );
+            assert_eq!(
+                reseed_below_start(Some(SEED), Pos::new(SEED + 1), manifest).unwrap(),
+                None
+            );
+            assert_eq!(
+                reseed_below_start(None, Pos::new(1), manifest).unwrap(),
+                None
+            );
+        }
+    }
+
+    /// A restart that never wrote a manifest seeded at the source head; the
+    /// operator's earlier `--start-lsn` must not decode against it
+    #[test]
+    fn start_below_seed_without_manifest_reseeds() {
+        assert_eq!(
+            reseed_below_start(Some(SEED), Pos::new(0x5AA_FF00_0000), false).unwrap(),
+            Some(SEED)
+        );
+    }
+
+    #[test]
+    fn start_below_seed_with_manifest_is_refused() {
+        let err = reseed_below_start(Some(SEED), Pos::new(0x5AA_FF00_0000), true).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("5FA/6B000000"), "{msg}");
+        assert!(msg.contains("--ignore-cursor"), "{msg}");
+    }
+
+    async fn open_log(dir: &Path) -> anyhow::Result<Arc<DescriptorLog>> {
+        let identity = walshadow::desc_log::DescLogIdentity {
+            pg_major: 17,
+            system_id: "7300000000000000001".into(),
+            timeline: 1,
+            db_oid: 5,
+            wal_seg_size: walshadow::record::WAL_SEG_SIZE as u32,
+        };
+        Ok(Arc::new(DescriptorLog::open(dir, identity).await?))
+    }
+
+    #[tokio::test]
+    async fn start_below_seed_without_manifest_reopens_empty() {
+        use walshadow::desc_log::{BatchRecord, LogEntry, LogValue};
+        let tmp = tempfile::tempdir().unwrap();
+        let log = open_log(tmp.path()).await.unwrap();
+        let entry = LogEntry {
+            valid_from: SEED,
+            oid: 16384,
+            rfn: walrus::pg::walparser::RelFileNode {
+                spc_node: 1663,
+                db_node: 5,
+                rel_node: 16384,
+            },
+            value: LogValue::Dropped,
+        };
+        let batch = BatchRecord {
+            captured_at: SEED,
+            commit_lsn: 0,
+            observations: Vec::new(),
+            ambiguities: Vec::new(),
+            entries: vec![Arc::new(entry)],
+        };
+        log.seed(batch, SEED).await.unwrap();
+        let open = || open_log(tmp.path());
+        let log = cover_start(log, tmp.path(), "db", Pos::new(SEED), false, open)
+            .await
+            .unwrap();
+        assert!(!log.is_empty());
+        let log = cover_start(log, tmp.path(), "db", Pos::new(SEED - 1), false, open)
+            .await
+            .unwrap();
+        assert!(log.is_empty());
+        assert!(open_log(tmp.path()).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn discard_reports_undeletable_log_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(tmp.path().join(walshadow::desc_log::CKPT_FILE)).unwrap();
+        let err = discard_desc_log(tmp.path()).await.unwrap_err();
+        assert!(format!("{err:#}").starts_with("discard "), "{err:#}");
     }
 }
