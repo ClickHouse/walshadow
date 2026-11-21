@@ -22,4 +22,8 @@ pub enum CodecError {
     },
     #[error("malformed jsonb container: {0}")]
     BadJsonbContainer(&'static str),
+    #[error("malformed array: {0}")]
+    BadArray(&'static str),
+    #[error("array element type {got}, column holds {want}")]
+    ArrayElemType { want: u32, got: u32 },
 }

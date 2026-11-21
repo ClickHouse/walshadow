@@ -9,8 +9,9 @@ use crate::decode::heap_decoder::{DecodeError, HEAP_HASEXTERNAL, TupleView, view
 use crate::decode::visibility::PendingXids;
 use crate::schema::{
     BOOLOID, BPCHAROID, BYTEAOID, CHAROID, CIDOID, DATEOID, FLOAT4OID, FLOAT8OID, INT2OID, INT4OID,
-    INT8OID, JSONOID, MONEYOID, NAMEOID, NUMERICOID, OID8OID, OIDOID, PG_LSNOID, RelDescriptor,
-    TEXTOID, TIMEOID, TIMESTAMPOID, TIMESTAMPTZOID, UUIDOID, VARCHAROID, XID8OID, XIDOID,
+    INT8OID, JSONBOID, JSONOID, MONEYOID, NAMEOID, NUMERICOID, OID8OID, OIDOID, PG_LSNOID,
+    RelDescriptor, TEXTOID, TIMEOID, TIMESTAMPOID, TIMESTAMPTZOID, UUIDOID, VARCHAROID, XID8OID,
+    XIDOID,
 };
 
 /// One tuple from a backup page or COPY; a synthetic INSERT at
@@ -152,6 +153,8 @@ pub(crate) enum WireKind {
     Name,
     Json,
     Numeric,
+    /// `array_send` of a built-in array, stored as `array_recv` would
+    Array(&'static crate::decode::codecs::ArrayElem),
     Cast,
     Send,
 }
@@ -177,7 +180,11 @@ pub(crate) fn wire_kind(type_oid: u32) -> Option<WireKind> {
         NAMEOID => WireKind::Name,
         JSONOID => WireKind::Json,
         NUMERICOID => WireKind::Numeric,
-        _ => return None,
+        oid => match crate::decode::codecs::array_elem(oid)? {
+            // Stored jsonb[] can't be rebuilt from send form, so keep that form
+            e if e.elem_oid == JSONBOID => return None,
+            e => WireKind::Array(e),
+        },
     })
 }
 
@@ -297,9 +304,13 @@ pub(crate) fn copy_slot<'a>(row: &'a CopyRow, rel: &RelDescriptor, i: usize) -> 
         return DatumRef::Send(raw);
     }
     match wire_kind(att.type_oid) {
-        Some(WireKind::Bytea | WireKind::Text | WireKind::Json | WireKind::Numeric) => {
-            DatumRef::Varlena(raw)
-        }
+        Some(
+            WireKind::Bytea
+            | WireKind::Text
+            | WireKind::Json
+            | WireKind::Numeric
+            | WireKind::Array(_),
+        ) => DatumRef::Varlena(raw),
         Some(_) => DatumRef::Fixed(raw),
         None => DatumRef::Text(raw),
     }
@@ -355,6 +366,9 @@ pub(crate) fn store_field(kind: WireKind, raw: &[u8], out: &mut Vec<u8>) -> Resu
             out.extend_from_slice(&numeric_from_send(raw)?);
             Ok(())
         }
+        WireKind::Array(elem) => crate::decode::codecs::array_from_send(raw, elem, out)
+            .map(drop)
+            .map_err(|e| format!("array: {e}")),
         WireKind::Bytea | WireKind::Text | WireKind::Json | WireKind::Cast | WireKind::Send => {
             out.extend_from_slice(raw);
             Ok(())
@@ -425,7 +439,7 @@ pub(crate) fn missing_from_send(type_oid: u32, send: &[u8]) -> Option<Vec<u8>> {
     store_field(kind, raw, &mut elem).ok()?;
     if matches!(
         kind,
-        WireKind::Bytea | WireKind::Text | WireKind::Json | WireKind::Numeric
+        WireKind::Bytea | WireKind::Text | WireKind::Json | WireKind::Numeric | WireKind::Array(_)
     ) {
         // 4-byte uncompressed varlena header, VARSIZE in upper 30 bits
         let size = u32::try_from(elem.len() + 4).ok()?;
@@ -476,6 +490,20 @@ mod tests {
                 8,
                 "000000010000000000000014000000010000000100000008fffffffffffffffd",
                 Datum::fixed(&(-3i64).to_le_bytes()),
+            ),
+            // int4[] default '{1,2}', its element itself an array_send
+            (
+                1007,
+                -1,
+                "0000000100000000000003ef000000010000000100000024\
+                 000000010000000000000017000000020000000100000004\
+                 000000010000000400000002",
+                Datum::Varlena(
+                    [1i32, 0, 23, 2, 1, 1, 2]
+                        .iter()
+                        .flat_map(|w| w.to_le_bytes())
+                        .collect(),
+                ),
             ),
         ];
         for (type_oid, type_len, send, want) in cases {
@@ -580,6 +608,18 @@ mod tests {
         assert_eq!(store(Uuid, &uuid).unwrap(), uuid);
         assert!(store(Uuid, &uuid[1..]).is_err());
         assert!(store(Name, &[b'n'; NAMEDATALEN]).is_err());
+        let int4s = Array(crate::decode::codecs::array_elem(1007).unwrap());
+        let words = |ws: &[i32], be: bool| -> Vec<u8> {
+            ws.iter()
+                .flat_map(|w| if be { w.to_be_bytes() } else { w.to_le_bytes() })
+                .collect()
+        };
+        let send = words(&[1, 0, 23, 1, 1, 4, 9], true);
+        assert_eq!(
+            store(int4s, &send).unwrap(),
+            words(&[1, 0, 23, 1, 1, 9], false)
+        );
+        assert!(store(int4s, &send[..8]).unwrap_err().starts_with("array: "));
     }
 
     /// PostgreSQL binary COPY uses each type's `typsend` format

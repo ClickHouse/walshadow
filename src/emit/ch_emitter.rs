@@ -712,6 +712,7 @@ impl EncodedChunk {
                     Wire::String { offsets, data, .. }
                     | Wire::NullableString { offsets, data, .. } => string(offsets, data, r),
                     Wire::Oracle(cells) => Datum::Text(format!("{:?}", cells[r]).into_bytes()),
+                    Wire::Array { .. } => Datum::Text(format!("{buf:?}").into_bytes()),
                 });
             }
         }
@@ -1115,6 +1116,18 @@ mod tests {
                 [Datum::Null, text("Default")],
                 [build::int4(7), text("Literal([97])")],
             ]
+        );
+        let (mut tags, mut name) = (buf("Array(Int32)"), buf("String"));
+        tags.append_default();
+        name.append_default();
+        let chunk = EncodedChunk {
+            buffers: vec![tags, name],
+            rows: 1,
+            ..chunk
+        };
+        assert_eq!(
+            chunk.cells()[0][0],
+            text("Array { rows: 1, values: Fixed { width: 4, bytes_len: 0 } }")
         );
     }
 

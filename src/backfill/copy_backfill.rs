@@ -2166,8 +2166,8 @@ mod tests {
         }
     }
 
-    /// text[], aclitem, and a user enum: none has a local reader
-    const TEXTARRAYOID: u32 = 1009;
+    /// numeric[], aclitem, and a user enum: none has a local reader
+    const NUMERICARRAYOID: u32 = 1231;
     const ACLITEMOID: u32 = 1033;
     const ENUM_OID: u32 = 16_500;
 
@@ -2176,7 +2176,7 @@ mod tests {
             attr(1, "id", INT8OID, false),
             attr(2, "gone", TEXTOID, true),
             varlena(3, "price", NUMERICOID),
-            varlena(4, "tags", TEXTARRAYOID),
+            varlena(4, "tags", NUMERICARRAYOID),
             varlena(5, "doc", JSONBOID),
             RelAttr {
                 type_len: 12,
@@ -2211,7 +2211,7 @@ mod tests {
     #[test]
     fn plan_keeps_send_form_of_binary_io_types() {
         // jsonb has binary I/O but a local reader, aclitem lacks it
-        let binary = HashSet::from_iter([TEXTARRAYOID, ENUM_OID, JSONBOID]);
+        let binary = HashSet::from_iter([NUMERICARRAYOID, ENUM_OID, JSONBOID]);
         let plan = column_plan(&mixed_desc(), &binary);
         assert_eq!(
             plan.select,
@@ -2233,7 +2233,7 @@ mod tests {
     #[test]
     fn send_fields_round_trip_as_send_datums() {
         let d = mixed_desc();
-        let plan = column_plan(&d, &HashSet::from_iter([TEXTARRAYOID, ENUM_OID]));
+        let plan = column_plan(&d, &HashSet::from_iter([NUMERICARRAYOID, ENUM_OID]));
         let tags = b"\x00\x00\x00\x01array-send";
         let fields: [Option<&[u8]>; 7] = [
             Some(&7i64.to_be_bytes()),
