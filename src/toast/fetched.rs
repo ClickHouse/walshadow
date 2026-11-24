@@ -15,3 +15,6 @@ pub enum FetchedValue {
     /// Applies to complete and partial replacements, shadow store only
     Generation,
 }
+
+/// Shadow fetch round-trip payload cap, a larger value spans requests
+pub(crate) const FETCH_REQUEST_BYTES: usize = 64 << 20;
