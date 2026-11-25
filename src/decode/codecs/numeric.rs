@@ -336,13 +336,14 @@ pub fn numeric_from_text(text: &str) -> Option<Vec<u8>> {
     Some(numeric_body(neg, weight, dscale, &digits))
 }
 
-/// Finite value times `10^scale`, fractional digits past `scale` dropped.
+/// Finite magnitude times `10^scale`, optionally rounded half away from zero.
 /// `step(m, a)` sets the caller's accumulator to `acc * m + a`, `false` on
 /// overflow
 pub(crate) fn scaled_groups(
     weight: i32,
     digits: &[[u8; 2]],
     scale: u32,
+    round: bool,
     mut step: impl FnMut(u32, u32) -> bool,
 ) -> bool {
     let digit = |g: i32| {
@@ -358,10 +359,12 @@ pub(crate) fn scaled_groups(
             return false;
         }
     }
-    if rem == 0 {
+    if rem == 0 && !round {
         return true;
     }
-    let tail = digit(weight + whole + 1) / 10u32.pow(4 - rem);
+    let group = digit(weight + whole + 1);
+    let divisor = 10u32.pow(4 - rem);
+    let tail = group / divisor + u32::from(round && group % divisor >= divisor / 2);
     step(10u32.pow(rem), tail)
 }
 
@@ -552,7 +555,7 @@ mod tests {
             let mut acc = 0u128;
             let fits = matches!(
                 parse_numeric(&body).unwrap(),
-                Numeric::Finite { weight, digits, .. } if scaled_groups(weight, digits, scale, |m, a| {
+                Numeric::Finite { weight, digits, .. } if scaled_groups(weight, digits, scale, false, |m, a| {
                     acc = acc * u128::from(m) + u128::from(a);
                     acc <= limit
                 })

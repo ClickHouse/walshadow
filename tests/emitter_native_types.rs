@@ -201,7 +201,7 @@ async fn native_numeric_time_timetz_round_trip() {
             new: Some(DecodedTuple {
                 columns: vec![
                     Some(build::int4(1)),
-                    Some(build::numeric("1.50")),
+                    Some(build::numeric("1.495")),
                     Some(build::numeric(
                         "123456789012345678901234567890123456789012345678.12",
                     )),
@@ -257,8 +257,7 @@ async fn native_numeric_time_timetz_round_trip() {
         )
         .expect("ch select");
     let cols: Vec<&str> = row.trim().split('\t').collect();
-    // CH's toString(Decimal) trims trailing zeros, so 1.50 → "1.5"
-    // (confirms the scaled integer is 150, not 15 or 1500).
+    // 1.495 rounds to 1.50. CH's toString(Decimal) trims trailing zeros.
     assert_eq!(cols, ["1.5", "12:34:56.000000", "12:34:56+02"]);
 
     let row = ch

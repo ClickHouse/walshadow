@@ -286,7 +286,11 @@ fn local_wire(att: &RelAttr, codec: Codec, dest: &TypeAst) -> Option<Option<Deci
                 Kind::Int512 => DecimalWidth::D512,
                 _ => return text.then_some(None),
             };
-            return Some(Some(DecimalWire { scale: 0, width }));
+            return Some(Some(DecimalWire {
+                scale: 0,
+                width,
+                precision: None,
+            }));
         }
         Codec::Le => match att.type_oid {
             FLOAT4OID => kind == Kind::Float32,
@@ -389,6 +393,7 @@ impl DecimalWidth {
 pub(crate) struct DecimalWire {
     pub(crate) scale: u8,
     pub(crate) width: DecimalWidth,
+    precision: Option<u8>,
 }
 
 /// On-the-wire-shape column buffer. [`BlockBuilder`] borrows these
@@ -1026,11 +1031,24 @@ pub(crate) fn decimal_wire_of(ast: &TypeAst) -> Option<DecimalWire> {
     Some(DecimalWire {
         scale: u8::try_from(inner.decimal_scale()?).ok()?,
         width,
+        precision: Some(u8::try_from(inner.decimal_precision()?).ok()?),
     })
 }
 
 /// Byte width of widest CH `Decimal`, `Decimal512`
 const DECIMAL_MAX_BYTES: usize = 64;
+
+// ClickHouse Decimal512 supports up to 153 digits
+static DECIMAL_LIMITS: [Mag<8>; 154] = {
+    let mut limits = [Mag::one_shl(0); 154];
+    let mut i = 1;
+    while i < limits.len() {
+        limits[i] = limits[i - 1];
+        assert!(limits[i].checked_mul_small(10));
+        i += 1;
+    }
+    limits
+};
 
 /// Unsigned magnitude in `L` little-endian 64-bit limbs
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1047,18 +1065,20 @@ impl<const L: usize> Mag<L> {
         self.0 == [0; L]
     }
 
-    fn one_shl(bit: usize) -> Self {
+    const fn one_shl(bit: usize) -> Self {
         let mut limbs = [0; L];
         limbs[bit / 64] = 1u64 << (bit % 64);
         Self(limbs)
     }
 
-    fn checked_mul_small(&mut self, rhs: u32) -> bool {
+    const fn checked_mul_small(&mut self, rhs: u32) -> bool {
         let mut carry = 0u128;
-        for limb in &mut self.0 {
+        let mut limbs = self.0.as_mut_slice();
+        while let [limb, rest @ ..] = limbs {
             let v = (*limb as u128) * (rhs as u128) + carry;
             *limb = v as u64;
             carry = v >> 64;
+            limbs = rest;
         }
         carry == 0
     }
@@ -1211,32 +1231,30 @@ fn decimal_text_to_scaled_le(
             }
         }
     } else if diff < 0 {
-        // More fractional digits than column scale: PG would have
-        // rounded on store, so defensive trunc, shouldn't occur for
-        // conforming values
+        let mut round_digit = 0;
         for _ in 0..-diff {
-            mag.div_small(10);
+            round_digit = mag.div_small(10);
+        }
+        if round_digit >= 5 {
+            assert!(mag.checked_add_small(1));
         }
     }
 
     signed_le(mag, neg, width)
 }
 
-/// Stored `numeric` body to the scaled integer a CH `Decimal(_, scale)`
-/// stores, read from its base-10000 digits. Digits past `scale` drop
+/// Stored `numeric` body to scaled integer, read from base-10000 digits
 fn numeric_to_scaled_le(
     body: &[u8],
-    scale: u8,
-    width: DecimalWidth,
+    wire: DecimalWire,
 ) -> Result<[u8; DECIMAL_MAX_BYTES], EmitterError> {
-    let scale = u32::from(scale);
-    let (neg, weight, digits) = match parse_numeric(body) {
+    let (neg, weight, dscale, digits) = match parse_numeric(body) {
         Ok(Numeric::Finite {
             neg,
             weight,
+            dscale,
             digits,
-            ..
-        }) => (neg, weight, digits),
+        }) => (neg, weight, dscale, digits),
         Ok(Numeric::Special(_)) => {
             return Err(unsupported(
                 "non-finite numeric (NaN/Inf) into Decimal column, set nan/pos_inf/neg_inf or map to String",
@@ -1244,11 +1262,12 @@ fn numeric_to_scaled_le(
         }
         Err(_) => return Err(unsupported("malformed numeric")),
     };
+    let round = wire.precision.is_some() && dscale > i32::from(wire.scale);
     // Narrow limbs keep hot path cheap for widths up to `Decimal256`
-    if width == DecimalWidth::D512 {
-        groups_to_le::<8>(neg, weight, digits, scale, width)
+    if wire.width == DecimalWidth::D512 {
+        groups_to_le::<8>(neg, weight, digits, wire, round)
     } else {
-        groups_to_le::<4>(neg, weight, digits, scale, width)
+        groups_to_le::<4>(neg, weight, digits, wire, round)
     }
 }
 
@@ -1256,16 +1275,27 @@ fn groups_to_le<const L: usize>(
     neg: bool,
     weight: i32,
     digits: &[[u8; 2]],
-    scale: u32,
-    width: DecimalWidth,
+    wire: DecimalWire,
+    round: bool,
 ) -> Result<[u8; DECIMAL_MAX_BYTES], EmitterError> {
     let mut mag = Mag::<L>::default();
-    if !crate::decode::codecs::scaled_groups(weight, digits, scale, |m, a| {
-        mag.checked_mul_small(m) && mag.checked_add_small(a)
+    if !crate::decode::codecs::scaled_groups(
+        weight,
+        digits,
+        u32::from(wire.scale),
+        round,
+        |m, a| mag.checked_mul_small(m) && mag.checked_add_small(a),
+    ) {
+        return Err(decimal_oob());
+    }
+    // ClickHouse Decimal(P, S) requires |scaled| < 10^P
+    if wire.precision.is_some_and(|precision| {
+        let limit = &DECIMAL_LIMITS[usize::from(precision)].0;
+        mag >= Mag(std::array::from_fn(|i| limit[i]))
     }) {
         return Err(decimal_oob());
     }
-    signed_le(mag, neg, width.bytes())
+    signed_le(mag, neg, wire.width.bytes())
 }
 
 /// Two's-complement little-endian `mag`, bounded by the Decimal wire width
@@ -1274,10 +1304,6 @@ fn signed_le<const L: usize>(
     neg: bool,
     width: usize,
 ) -> Result<[u8; DECIMAL_MAX_BYTES], EmitterError> {
-    // Bound by physical wire width (signed Int{32,64,128,256,512} range),
-    // not logical Decimal(p,s) precision 10^p. Backstop turning a
-    // too-wide value (eg operator override onto a narrower Decimal) into
-    // a clean error instead of a silently truncated store.
     let limit = Mag::<L>::one_shl(width * 8 - 1);
     if (!neg && mag >= limit) || (neg && mag > limit) {
         return Err(decimal_oob());
@@ -1438,7 +1464,7 @@ pub(crate) fn encode_datum(
             // Non-finite is unrepresentable in Decimal: error rather than
             // corrupt unless the column sets a substitute or maps to String
             Some(decimal) => {
-                let scaled = numeric_to_scaled_le(body, decimal.scale, decimal.width)?;
+                let scaled = numeric_to_scaled_le(body, decimal)?;
                 buf.append_fixed_bytes(&scaled[..decimal.width.bytes()])
             }
             None => {
@@ -1998,7 +2024,10 @@ pub(crate) mod tests {
         assert_eq!(le_i64("1.50", 2), 150i64.to_le_bytes());
         assert_eq!(le_i64("-12.34", 2), (-1234i64).to_le_bytes());
         assert_eq!(le_i64("0.001", 3), 1i64.to_le_bytes());
-        assert_eq!(le_i64("123.456", 2), 12345i64.to_le_bytes());
+        assert_eq!(le_i64("123.456", 2), 12346i64.to_le_bytes());
+        assert_eq!(le_i64("1.235", 2), 124i64.to_le_bytes());
+        assert_eq!(le_i64("-1.235", 2), (-124i64).to_le_bytes());
+        assert_eq!(le_i64("1.234", 2), 123i64.to_le_bytes());
         assert!(decimal_text_to_scaled_le("--5", 0, DecimalWidth::D64).is_err());
         assert!(decimal_text_to_scaled_le("", 0, DecimalWidth::D64).is_err());
         assert!(decimal_text_to_scaled_le("1.2.3", 0, DecimalWidth::D64).is_err());
@@ -2047,7 +2076,8 @@ pub(crate) mod tests {
             decimal,
             Some(DecimalWire {
                 scale: 2,
-                width: DecimalWidth::D64
+                width: DecimalWidth::D64,
+                precision: Some(10),
             })
         );
         let mut buf = ColumnBuf::new_for_ast(&ast).unwrap();
@@ -2084,7 +2114,8 @@ pub(crate) mod tests {
             wide_decimal,
             Some(DecimalWire {
                 scale: 2,
-                width: DecimalWidth::D256
+                width: DecimalWidth::D256,
+                precision: Some(50),
             })
         );
         let mut wide_buf = ColumnBuf::new_for_ast(&wide_ast).unwrap();
@@ -2136,6 +2167,53 @@ pub(crate) mod tests {
                 absent: b"",
             }
         );
+    }
+
+    #[test]
+    fn numeric_rounds_to_decimal_scale_before_checking_precision() {
+        let alloc = Allocator::global(&mimalloc::MiMalloc);
+        for (ty, input, expected) in [
+            ("Decimal(10, 2)", "1.239", Some("1.24")),
+            ("Decimal(10, 2)", "1.23499", Some("1.23")),
+            ("Decimal(10, 2)", "-1.235", Some("-1.24")),
+            ("Decimal(10, 2)", "-0.00005", Some("0.00")),
+            ("Decimal(10, 4)", "0.00005", Some("0.0001")),
+            ("Decimal32(0)", "4.5", Some("5")),
+            ("Decimal(10, 2)", "99999999.994", Some("99999999.99")),
+            ("Decimal(10, 2)", "100000000.00", None),
+            ("Nullable(Decimal(10, 2))", "-99999999.995", None),
+        ] {
+            let ast = TypeAst::parse(ty, alloc).unwrap();
+            let wire = decimal_wire_of(&ast).unwrap();
+            let mut buf = ColumnBuf::new_for_ast(&ast).unwrap();
+            let result = encode_value(
+                &mut buf,
+                Codec::Numeric,
+                &build::numeric(input),
+                Some(wire),
+                0,
+            );
+            if let Some(expected) = expected {
+                result.unwrap();
+                let Wire::Fixed { bytes, .. } = buf.wire() else {
+                    panic!("expected a fixed column");
+                };
+                assert_eq!(
+                    decimal_le_to_text(bytes, wire.scale),
+                    expected,
+                    "{ty} {input}"
+                );
+            } else {
+                assert!(rejects(result, "out of range"), "{ty} {input}");
+            }
+        }
+
+        let ast = TypeAst::parse("Decimal(153, 2)", alloc).unwrap();
+        let wire = decimal_wire_of(&ast);
+        let input = format!("{}.995", "9".repeat(151));
+        let mut buf = ColumnBuf::new_for_ast(&ast).unwrap();
+        let result = encode_value(&mut buf, Codec::Numeric, &build::numeric(input), wire, 0);
+        assert!(rejects(result, "out of range"));
     }
 
     #[test]
@@ -3007,7 +3085,8 @@ pub(crate) mod tests {
             dec,
             Some(DecimalWire {
                 scale: 2,
-                width: DecimalWidth::D128
+                width: DecimalWidth::D128,
+                precision: Some(38),
             })
         );
         for (ty, width) in [
@@ -3017,12 +3096,27 @@ pub(crate) mod tests {
             ("Int256", DecimalWidth::D256),
             ("Int512", DecimalWidth::D512),
         ] {
-            let wire = DecimalWire { scale: 0, width };
+            let wire = DecimalWire {
+                scale: 0,
+                width,
+                precision: None,
+            };
             assert_eq!(
                 choose(NUMERICOID, -1, ty),
                 (ColumnEncoding::Local, Some(wire)),
                 "{ty}"
             );
+            let mut buf = buf(ty);
+            encode_value(
+                &mut buf,
+                Codec::Numeric,
+                &build::numeric("-4.5"),
+                Some(wire),
+                0,
+            )
+            .unwrap();
+            assert!(matches!(buf.wire(), Wire::Fixed { bytes, .. }
+                if decimal_le_to_text(bytes, 0) == "-4"));
         }
         assert_eq!(
             choose(NUMERICOID, -1, "String"),
