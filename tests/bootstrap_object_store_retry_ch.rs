@@ -38,6 +38,9 @@ use walshadow::toast::{ChunkStore, ToastRow};
 use walshadow::toastdb::ToastDb;
 
 const N_ROWS: i32 = 64;
+/// Rows given multi-chunk names
+const N_EXTERNAL: i32 = 4;
+const BODY_REPEAT: u32 = 700;
 
 async fn push_completed_wal_segments(
     source: &Shadow,
@@ -274,9 +277,24 @@ impl Drill {
     /// No reads after load: tuples land in the backup without hint bits, so
     /// the gate defers them to a spool
     async fn new(tmp: &tempfile::TempDir) -> Self {
+        Self::with_toast(tmp, "local", false).await
+    }
+
+    /// `external` moves some names out of line, so their chunks go to the mirror
+    async fn with_toast(tmp: &tempfile::TempDir, mode: &str, external: bool) -> Self {
         let slot = fx::Ports::alloc();
         let source = fx::start_source(tmp);
         fx::load_source_workload(&source, "s14", N_ROWS).expect("load source workload");
+        if external {
+            source
+                .apply_schema_dump(&format!(
+                    "ALTER TABLE s14.t ALTER COLUMN name SET STORAGE EXTERNAL;\n\
+                     UPDATE s14.t SET name = repeat('long-'||id::text||'---', {BODY_REPEAT}) \
+                       WHERE id <= {N_EXTERNAL};\n\
+                     CHECKPOINT;\n"
+                ))
+                .expect("load external names");
+        }
         let storage_root = tmp.path().join("wal-g");
         fs::create_dir_all(&storage_root).unwrap();
         let storage: DynStorage = Arc::new(FsStorage::new(&storage_root).unwrap());
@@ -317,9 +335,9 @@ impl Drill {
         )
         .expect("write ch-config");
         let mut body = fs::read_to_string(&ch_config_path).unwrap();
-        // Local TOAST store has to survive each resume with the extraction
+        // TOAST store has to survive each resume with the extraction
         body.push_str(&format!(
-            "\n[toast]\nmode = \"local\"\n\n[backup]\narchive = \"file://{}\"\n",
+            "\n[toast]\nmode = \"{mode}\"\n\n[backup]\narchive = \"file://{}\"\n",
             storage_root.display()
         ));
         fs::write(&ch_config_path, body).unwrap();
@@ -552,6 +570,65 @@ async fn object_store_resume_refuses_replaced_toastdb() {
         anyhow::ensure!(
             log.contains("resuming an incomplete bootstrap past extraction"),
             "restored store did not resume past extraction:\n{log}",
+        );
+        Ok(())
+    })();
+    fx::finish_daemon(guard, &drill.daemon, result);
+}
+
+/// Without a local store, chunks saved during extraction live only in the
+/// ClickHouse mirror, so a resume past extraction has to keep it
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn object_store_resume_keeps_clickhouse_toast_mirror() {
+    if !fx::tools::requirements_available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let drill = Drill::with_toast(&tmp, "clickhouse", true).await;
+    archive_wal(&drill.source, &drill.storage_root, true);
+    let mirror_rows = || -> Result<u64> {
+        let mirror = drill.source.psql_one(
+            "SELECT 'pg_toast_' || d.oid || '_' || c.reltoastrelid FROM pg_class c, pg_database d \
+             WHERE c.oid = 's14.t'::regclass AND d.datname = current_database()",
+        )?;
+        Ok(drill
+            .ch
+            .query(&format!("SELECT count() FROM default.`{mirror}`"))?
+            .parse()?)
+    };
+
+    let result = (|| -> Result<u64> {
+        drill.failed_run()?;
+        anyhow::ensure!(
+            drill.extracted()?.is_some(),
+            "replay failure lost the extraction checkpoint"
+        );
+        let saved = mirror_rows()?;
+        anyhow::ensure!(saved > 0, "extraction mirrored no chunks");
+        Ok(saved)
+    })();
+    let saved = result.unwrap();
+
+    archive_wal(&drill.source, &drill.storage_root, false);
+    let guard = fx::ChildGuard::new(drill.spawn().expect("spawn walshadow-stream"));
+    let result = (|| -> Result<()> {
+        let src_count = drill.source.psql_one("SELECT count(*) FROM s14.t")?;
+        fx::wait_for_ch_value(
+            &drill.ch,
+            "SELECT count() FROM default.t FINAL WHERE _is_deleted = 0",
+            &src_count,
+            Duration::from_secs(60),
+        )?;
+        fx::assert_ch_matches_source(&drill.ch, &drill.source, "s14.t", "default.t")?;
+        let log = drill.daemon.stderr();
+        anyhow::ensure!(
+            log.contains("resuming an incomplete bootstrap past extraction"),
+            "second attempt did not resume past extraction:\n{log}",
+        );
+        let kept = mirror_rows()?;
+        anyhow::ensure!(
+            kept >= saved,
+            "resume cleared the mirror: {kept} rows, {saved} before"
         );
         Ok(())
     })();

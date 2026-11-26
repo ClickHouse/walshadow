@@ -148,6 +148,39 @@ pub fn tap_filenode_set(
     Some(set)
 }
 
+/// Clear mirrors for TOAST tables selected by [`tap_filenode_set`] and return
+/// how many were cleared. `None` selects all TOAST tables.
+///
+/// Clear mirrors before scanning backup pages or replaying WAL from the
+/// backup window. If extraction already finished, keep the chunks it saved.
+///
+/// The scan writes chunks at `_lsn = 0` so WAL replay can replace them. If
+/// PostgreSQL reused a row slot, a leftover chunk with a higher `_lsn` can
+/// hide the chunk from the backup. The scan and WAL replay rebuild each
+/// selected mirror through the end of the backup.
+pub async fn reset_walked_toast_mirrors(
+    catalog: &CatalogMap,
+    tap: Option<&foldhash::HashSet<RelFileNode>>,
+    resolver: &crate::toast::ToastResolver,
+) -> Result<usize, crate::toast::ChunkStoreError> {
+    if !resolver.stores_chunks() {
+        return Ok(0);
+    }
+    let mut mirrors: Vec<(Oid, Oid)> = catalog
+        .descriptors()
+        .filter(|d| d.is_toast())
+        .filter(|d| tap.is_none_or(|t| t.contains(&d.rfn)))
+        // PostgreSQL can change a table's filenode on rewrite. Its OID stays the same.
+        .map(|d| (d.rfn.db_node, d.oid))
+        .collect();
+    mirrors.sort_unstable();
+    mirrors.dedup();
+    for &(db_oid, toast_relid) in &mirrors {
+        resolver.reset_mirror(db_oid, toast_relid).await?;
+    }
+    Ok(mirrors.len())
+}
+
 /// Spawn pump on a tokio task, yield `(rx, handle)` so caller drains
 /// `BackfillTuple`s concurrently. Pump drops its sender on return;
 /// `rx.recv() == None` signals channel close.
@@ -430,6 +463,77 @@ mod tests {
         let mut catalog = CatalogMap::new();
         catalog.insert(Arc::new(rel));
         assert!(tap_filenode_set(&catalog, |_| true, |_| true).is_none());
+    }
+
+    #[tokio::test]
+    async fn greenfield_reset_empties_tapped_toast_mirrors_only() {
+        use crate::toast::fetched::FetchedValue;
+        use crate::toast::{ChunkStore, MemChunkStore, ToastResolver, ToastRow};
+        let main = make_rel();
+        let db = main.rfn.db_node;
+        let tapped = crate::backfill::backup_page_walk::toast_chunk_rel();
+        let mut untapped = tapped.clone();
+        untapped.oid = 16502;
+        untapped.rfn.rel_node = 16601;
+        untapped.rel_name = RelName::new("pg_toast", "pg_toast_16500");
+        let mut catalog = CatalogMap::new();
+        for d in [main.clone(), tapped.clone(), untapped.clone()] {
+            catalog.insert(Arc::new(d));
+        }
+        let row = |toast_relid| ToastRow {
+            db_oid: db,
+            toast_relid,
+            blkno: 0,
+            offnum: 1,
+            chunk_id: 7,
+            chunk_seq: 0,
+            chunk_data: bytes::Bytes::from_static(b"x"),
+            lsn: 0x10,
+        };
+        let present = async |store: &MemChunkStore, relid| {
+            matches!(
+                store.fetch(db, relid, 7, u64::MAX, 1).await.unwrap(),
+                FetchedValue::Assembled(_)
+            )
+        };
+        let tap: foldhash::HashSet<RelFileNode> = [main.rfn, tapped.rfn].into_iter().collect();
+        let stats = Arc::new(crate::emit::stats::EmitterStats::default());
+
+        let store = Arc::new(MemChunkStore::new());
+        store.put(&[row(16401), row(16502)]).await.unwrap();
+        let resolver = ToastResolver::with_store(store.clone(), stats.clone());
+        let reset = reset_walked_toast_mirrors(&catalog, Some(&tap), &resolver)
+            .await
+            .unwrap();
+        assert_eq!(reset, 1);
+        assert!(
+            !present(&store, 16401).await,
+            "selected TOAST mirror still has chunks"
+        );
+        assert!(
+            present(&store, 16502).await,
+            "TOAST mirror outside the scan lost its chunks"
+        );
+        assert_eq!(
+            stats
+                .toast_mirror_resets
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+
+        let reset = reset_walked_toast_mirrors(&catalog, None, &resolver)
+            .await
+            .unwrap();
+        assert_eq!(reset, 2);
+        assert!(!present(&store, 16502).await);
+
+        let disabled = ToastResolver::disabled();
+        assert_eq!(
+            reset_walked_toast_mirrors(&catalog, None, &disabled)
+                .await
+                .unwrap(),
+            0
+        );
     }
 
     #[test]

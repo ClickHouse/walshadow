@@ -47,9 +47,6 @@ pub const PAGE_BYTES: usize = 8192;
 /// `N * RELSEG_BLOCKS`
 pub const RELSEG_BLOCKS: u32 = 131_072;
 
-/// `pg_toast` regnamespace; TOAST tables ship as `pg_toast_<relid>`
-pub const PG_TOAST_NS: &str = "pg_toast";
-
 /// Body bytes a segment accumulates before its complete pages walk. Sets
 /// the `spawn_blocking` grain and, with the channel depth, the pages in
 /// flight.
@@ -116,9 +113,7 @@ impl CatalogMap {
     }
 
     pub fn is_toast(&self, rfn: RelFileNode) -> bool {
-        self.by_filenode
-            .get(&rfn)
-            .is_some_and(|d| &*d.rel_name.namespace == PG_TOAST_NS)
+        self.by_filenode.get(&rfn).is_some_and(|d| d.is_toast())
     }
 
     pub fn len(&self) -> usize {
@@ -592,7 +587,7 @@ impl BackupSink for PageWalkSink {
                 .fetch_add(1, Ordering::Relaxed);
             return Ok(FileAction::Skip);
         };
-        let is_toast = &*desc.rel_name.namespace == PG_TOAST_NS;
+        let is_toast = desc.is_toast();
         if is_toast {
             self.stats
                 .toast_files_observed
@@ -1000,7 +995,7 @@ pub(crate) fn make_rel_named(
     desc.rfn.rel_node = rel_node;
     desc.oid = oid;
     desc.toast_oid = toast_oid;
-    desc.kind = if &*name.namespace == PG_TOAST_NS {
+    desc.kind = if &*name.namespace == crate::schema::PG_TOAST_NS {
         b't'
     } else {
         b'r'

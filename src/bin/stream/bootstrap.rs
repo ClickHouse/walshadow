@@ -418,15 +418,33 @@ pub(crate) async fn run_bootstrap(
     .context("prepare shadow data dir for bootstrap")?;
     let resume =
         bootstrap_marker::resumable_extraction(&shadow_data_dir, marker.backup_name.as_deref())?;
-    if let Some(db) = &toastdb {
-        if let Some(done) = &resume {
+    // On resume, mirrors hold the only copy of chunks saved during extraction.
+    match (&toastdb, &resume) {
+        (Some(db), Some(done)) => {
             let extracted = done
                 .toastdb
                 .context("bootstrap: extracted backup has no toastdb checkpoint")?;
             db.check_extracted(extracted.store, extracted.bytes)
                 .context("bootstrap: validate extracted toastdb")?;
-        } else {
-            db.reset().context("bootstrap: reset toastdb")?;
+        }
+        // Clearing local toastdb clears every mirror.
+        (Some(db), None) => db.reset().context("bootstrap: reset toastdb")?,
+        (None, Some(_)) => {}
+        (None, None) => {
+            let reset = walshadow::backfill_bootstrap::reset_walked_toast_mirrors(
+                &drain_catalog,
+                tap_filenodes.as_deref(),
+                &resolver,
+            )
+            .await
+            .context("bootstrap: clear TOAST mirrors before scanning backup pages")?;
+            if reset > 0 {
+                tracing::info!(
+                    target: "walshadow::bootstrap",
+                    mirrors = reset,
+                    "cleared TOAST mirrors before scanning backup pages",
+                );
+            }
         }
     }
 
