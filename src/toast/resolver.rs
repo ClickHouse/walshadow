@@ -2094,6 +2094,12 @@ impl ToastResolver {
         .await
     }
 
+    /// Clear a TOAST mirror before scanning a fresh backup, if the store accepts writes.
+    pub async fn reset_mirror(&self, db_oid: u32, toast_relid: u32) -> Result<(), ChunkStoreError> {
+        self.clear_mirror(db_oid, toast_relid, None, &self.stats.toast_mirror_resets)
+            .await
+    }
+
     /// Empty retired mirror without dropping it, no-op without store
     pub async fn retire_mirror(
         &self,

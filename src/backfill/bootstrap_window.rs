@@ -147,7 +147,7 @@ fn replay_scope(catalog: &CatalogMap) -> (HashSet<RelFileNode>, ReplayTargets) {
     let filter_rfns = catalog.descriptors().map(|d| d.rfn).collect();
     let targets = catalog
         .descriptors()
-        .filter(|d| !catalog.is_toast(d.rfn))
+        .filter(|d| !d.is_toast())
         .map(|d| (d.rfn, (d.clone(), u64::MAX)))
         .collect();
     (filter_rfns, targets)

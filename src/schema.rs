@@ -92,6 +92,9 @@ impl std::fmt::Display for TableKey {
     }
 }
 
+/// `pg_toast` regnamespace; TOAST tables ship as `pg_toast_<relid>`
+pub const PG_TOAST_NS: &str = "pg_toast";
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct RelDescriptor {
     pub rfn: RelFileNode,
@@ -110,6 +113,10 @@ pub struct RelDescriptor {
 }
 
 impl RelDescriptor {
+    pub fn is_toast(&self) -> bool {
+        &*self.rel_name.namespace == PG_TOAST_NS
+    }
+
     pub fn is_partition(&self) -> bool {
         !self.ancestors.is_empty()
     }
