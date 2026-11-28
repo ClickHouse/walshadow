@@ -20,7 +20,7 @@
 //!     no digits.
 //! ```
 
-use super::CodecError;
+use super::error::CodecError;
 
 const NUMERIC_SIGN_MASK: u16 = 0xC000;
 const NUMERIC_POS: u16 = 0x0000;

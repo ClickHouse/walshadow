@@ -21,8 +21,8 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail};
 
 use crate::backfill::backfill_types::BackupRequest;
-use crate::backfill::copy_backfill::SwapPermit;
-use crate::ch::{ChConn, EmitterError, exec_drain, query_strings, quote_ident};
+use crate::ch::conn::ChConn;
+use crate::ch::{EmitterError, exec_drain, query_strings, quote_ident};
 use crate::config::DestEmitter;
 use crate::mapping::{MappingHandle, TableMapping, TableTarget};
 use crate::schema::RelName;
@@ -192,7 +192,7 @@ impl StagingSession {
 
     /// Single attempt, no resend: a dropped connection may have applied
     /// server-side. Callers resolve through the ledger's staging uuid.
-    async fn exec_once(&mut self, sql: &str) -> Result<()> {
+    pub(crate) async fn exec_once(&mut self, sql: &str) -> Result<()> {
         self.attempt_write(sql)
             .await
             .map_err(|e| anyhow::anyhow!("backfill_staging: {sql}: {e}"))
@@ -248,18 +248,6 @@ impl StagingSession {
             ))
             .await?;
         Ok(rows.into_iter().next())
-    }
-
-    /// Atomic publish; requires an Atomic/Replicated database engine.
-    pub async fn exchange(&mut self, permit: SwapPermit<'_>) -> Result<()> {
-        let rel = permit.rel();
-        self.select(rel.target.instance.as_deref())?;
-        self.exec_once(&format!(
-            "EXCHANGE TABLES {} AND {}",
-            rel.real_sql(),
-            rel.staging_sql()
-        ))
-        .await
     }
 
     /// Recover the live window from the swapped-out storage: rows the live

@@ -22,7 +22,6 @@ use std::time::Duration;
 use tokio::sync::Mutex;
 
 use crate::backfill::spool::SpoolMark;
-use crate::emit::pipeline::tail::OwnedTail;
 
 /// Seconds between stage publishes and checkpoint writes
 pub const WALK_CHECKPOINT_PERIOD: Duration = Duration::from_secs(30);
@@ -54,31 +53,19 @@ pub struct WalkProof {
     next_seq: u64,
 }
 
-/// [`WalkProof`] whose seqs the tail proved durable
-pub struct DurableWalk(WalkProof);
-
 impl WalkProof {
     #[cfg(test)]
     pub(crate) fn files(&self) -> &[String] {
         &self.files
     }
 
-    pub async fn prove(self, tail: &OwnedTail) -> Result<DurableWalk, String> {
-        tail.checkpoint(self.next_seq).await?;
-        Ok(DurableWalk(self))
+    pub fn next_seq(&self) -> u64 {
+        self.next_seq
     }
-}
 
-impl DurableWalk {
     /// Files walked, then gate and drain spool marks
     pub fn into_parts(self) -> (Vec<String>, SpoolMark, SpoolMark) {
-        let WalkProof {
-            files,
-            gate_deferred,
-            toast_deferred,
-            ..
-        } = self.0;
-        (files, gate_deferred, toast_deferred)
+        (self.files, self.gate_deferred, self.toast_deferred)
     }
 }
 

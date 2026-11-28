@@ -8,11 +8,11 @@ use serde::{Deserialize, Serialize};
 use crate::backfill::backfill_staging::{StagingPlan, StagingSession};
 use crate::backfill::backfill_types::{BackupRequest, WalkCounts};
 use crate::backfill::spool::SpoolMark;
-use crate::backfill::walk_barrier::{DurableWalk, WalkBarrier};
+use crate::backfill::walk_barrier::{WalkBarrier, WalkProof};
 use crate::config::ResolvedConfig;
-use crate::emit::ch_emitter::EmitterConfig;
-use crate::mapping::MappingSnapshot;
-use crate::runtime_config::InitialLoadMode;
+use crate::emit::pipeline::tail::OwnedTail;
+use crate::emitter_config::EmitterConfig;
+use crate::mapping::{InitialLoadMode, MappingSnapshot};
 
 const FILENAME: &str = "backup_replay.json";
 /// Bumped whenever a phase's resume state changes shape; an older file loses
@@ -33,6 +33,16 @@ pub fn digest<'a>(parts: impl IntoIterator<Item = &'a [u8]>) -> u64 {
         }
     }
     h
+}
+
+/// [`WalkProof`] whose seqs the tail proved durable
+pub struct DurableWalk(WalkProof);
+
+impl WalkProof {
+    pub async fn prove(self, tail: &OwnedTail) -> Result<DurableWalk, String> {
+        tail.checkpoint(self.next_seq()).await?;
+        Ok(DurableWalk(self))
+    }
 }
 
 /// Page-walk progress. A heap file lands here only once every tuple it
@@ -82,7 +92,7 @@ impl WalkState {
     pub async fn record(&mut self, walk: Option<DurableWalk>, barrier: &WalkBarrier) -> bool {
         let proven = walk.is_some();
         if let Some(walk) = walk {
-            let (files, gate_deferred, toast_deferred) = walk.into_parts();
+            let (files, gate_deferred, toast_deferred) = walk.0.into_parts();
             self.files.extend(files);
             self.gate_deferred = gate_deferred;
             self.toast_deferred = toast_deferred;

@@ -2,7 +2,7 @@
 //!
 //! Fixed 16 bytes: `i64` micros + `i32` days + `i32` months.
 
-use super::CodecError;
+use super::error::CodecError;
 use super::time::write_time_us;
 use crate::ascii_buf::AsciiBuf;
 

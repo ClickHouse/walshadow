@@ -13,10 +13,8 @@
 use fearless_simd::{Level, dispatch, prelude::*};
 use fearless_simd_macros::simd;
 
-use super::{
-    CodecError,
-    numeric::{numeric_text_len, render_numeric_text},
-};
+use super::error::CodecError;
+use super::numeric::{numeric_text_len, render_numeric_text};
 
 const JB_CMASK: u32 = 0x0FFF_FFFF;
 const JB_FSCALAR: u32 = 0x1000_0000;

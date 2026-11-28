@@ -10,14 +10,25 @@ use tokio::sync::Semaphore;
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::budget::{MemoryBudget, MemoryPermit};
-use crate::decode::datum::Datum;
-use crate::decode::heap_decoder::ToastPointer;
-use crate::toast::{pointer_extsize, pointer_footprint};
+use crate::decode::datum::{Datum, ToastPointer};
+use crate::decode::heap_decoder::VARLENA_EXTSIZE_MASK;
 
 pub const AHEAD_READS: usize = crate::ops::bridge::MAX_BRIDGE_WORKERS;
 pub const AHEAD_QUEUE: usize = 4096;
 // Amortized slot and task bookkeeping
 const ENTRY_OVERHEAD: usize = 512;
+/// PG `VARHDRSZ`, 4-byte varlena header
+pub(crate) const VARHDRSZ: i32 = 4;
+
+/// Bytes stored in toast relation
+pub(crate) fn pointer_extsize(p: &ToastPointer) -> usize {
+    (p.va_extinfo & VARLENA_EXTSIZE_MASK) as usize
+}
+
+/// Return larger of decoded and stored sizes
+pub(crate) fn pointer_footprint(p: &ToastPointer) -> usize {
+    ((p.va_rawsize - VARHDRSZ).max(0) as usize).max(pointer_extsize(p))
+}
 
 type Key = (u32, u32);
 

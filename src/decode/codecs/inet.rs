@@ -12,7 +12,7 @@
 //! are NOT on disk: is_cidr comes from the column type OID (INETOID vs
 //! CIDROID), addr count is implied by family.
 
-use super::CodecError;
+use super::error::CodecError;
 use crate::ascii_buf::AsciiBuf;
 
 pub const PGSQL_AF_INET: u8 = 2;
