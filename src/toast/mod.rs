@@ -1,7 +1,8 @@
 pub mod toast_retire;
 
+pub mod fetched;
 pub mod horizon_pin;
-mod read_ahead;
+pub mod read_ahead;
 mod resolver;
 pub mod shadow_landing;
 pub mod shadow_store;

@@ -18,14 +18,17 @@ use tokio_util::task::AbortOnDropHandle;
 
 use bytes::Bytes;
 
-use crate::ch::{ChConn, EmitterError, drain_to_end_of_stream, is_retryable, quote_ident};
-use crate::decode::datum::Datum;
-use crate::decode::heap_decoder::{
-    ToastPointer, VARLENA_EXTSIZE_BITS, VARLENA_EXTSIZE_MASK, decompress_varlena,
-};
-use crate::emit::ch_emitter::{EmitterConfig, EmitterStats, InlineValueOverflow, ToastMode};
+use crate::ch::conn::ChConn;
+use crate::ch::{EmitterError, drain_to_end_of_stream, is_retryable, quote_ident};
+use crate::decode::datum::{Datum, ToastPointer};
+use crate::decode::heap_decoder::{VARLENA_EXTSIZE_BITS, decompress_varlena};
+use crate::emit::stats::EmitterStats;
+use crate::emitter_config::{EmitterConfig, InlineValueOverflow, ToastMode};
 use crate::mimalloc;
-use crate::toast::read_ahead::{PendingReads, ReadValue, retained_bytes};
+use crate::toast::fetched::FetchedValue;
+use crate::toast::read_ahead::{
+    PendingReads, ReadValue, VARHDRSZ, pointer_extsize, pointer_footprint, retained_bytes,
+};
 use crate::xact::spill::{BodyRef, BodySpoolFile, ToastChunk, ToastDelete};
 use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
@@ -45,8 +48,6 @@ const FETCH_BLOCK_ROWS: QuerySetting = QuerySetting::new("max_block_size", "1024
 const FETCH_QUERY_IDS: usize = 1024;
 
 const CHUNK_ID_INDEX_FP: f64 = 0.000001;
-/// PG `VARHDRSZ`, 4-byte varlena header
-const VARHDRSZ: i32 = 4;
 
 /// `toast_save_datum` writes a compressed datum out from `VARDATA` (`ptr + 4`),
 /// so the chunks begin with the inline varlena's `va_tcinfo` word, which is not
@@ -79,20 +80,10 @@ pub enum ToastValueError {
     ValueTooLarge { rawsize: usize, max: usize },
 }
 
-/// Bytes stored in toast relation
-pub(crate) fn pointer_extsize(p: &ToastPointer) -> usize {
-    (p.va_extinfo & VARLENA_EXTSIZE_MASK) as usize
-}
-
 /// `VARATT_EXTERNAL_IS_COMPRESSED`: stored fewer bytes than the value holds.
 /// Not the method bits — pglz is method 0, so those are zero for a pglz datum
 fn pointer_is_compressed(p: &ToastPointer) -> bool {
     (pointer_extsize(p) as i64) < i64::from(p.va_rawsize - VARHDRSZ)
-}
-
-/// Return larger of decoded and stored sizes
-pub(crate) fn pointer_footprint(p: &ToastPointer) -> usize {
-    ((p.va_rawsize - VARHDRSZ).max(0) as usize).max(pointer_extsize(p))
 }
 
 /// Check value limits and return memory needed for decoding
@@ -316,24 +307,6 @@ impl ToastRow<Body> {
             lsn: self.lsn,
         })
     }
-}
-
-/// Store-side value fetch outcome. Ordering violations are transport
-/// errors, not outcomes: ascending dense feed is part of the fetch
-/// contract.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum FetchedValue {
-    /// No live chunk visible at bound
-    Missing,
-    /// Chunk run deviates from pointer size (partial merge collapse or
-    /// generation mixing): gapped, short, or over-long. Fills per miss
-    /// policy, counted distinctly
-    Mismatch { got: usize },
-    /// Exactly `expected_size` bytes, seq-dense from 0
-    Assembled(Vec<u8>),
-    /// Chunks postdate referring record, indicating value-ID reuse
-    /// Applies to complete and partial replacements, shadow store only
-    Generation,
 }
 
 /// Ordered chunk assembler: seqs must arrive ascending, bytes append into
@@ -1200,32 +1173,7 @@ impl ToastResolver {
         Self::with_limits(store, &emitter, stats)
     }
 
-    /// Build resolver for configured mode. Shadow requires `read`
-    /// Bootstrap binds its bridge after starting PostgreSQL
-    pub fn for_mode(
-        dest: Arc<crate::config::DestEmitter>,
-        stats: Arc<EmitterStats>,
-        read: Option<crate::toast::shadow_store::ShadowRead>,
-    ) -> Result<Self, String> {
-        let emitter = dest.current();
-        if !emitter.toast.mode.is_shadow() {
-            return Ok(Self::from_config(dest, stats));
-        }
-        let read = read.ok_or_else(|| {
-            "[toast] mode = \"shadow\" needs the pgext bridge; \
-             pass --bridge-lib-dir and let walshadow manage shadow"
-                .to_string()
-        })?;
-        Ok(Self::with_limits(
-            Some(Arc::new(
-                crate::toast::shadow_store::ShadowToastStore::late(read),
-            )),
-            &emitter,
-            stats,
-        ))
-    }
-
-    fn with_limits(
+    pub(crate) fn with_limits(
         store: Option<Arc<dyn ChunkStore>>,
         emitter: &EmitterConfig,
         stats: Arc<EmitterStats>,
@@ -1846,7 +1794,8 @@ mod tests {
 
     use super::*;
     use crate::decode::datum::build;
-    use crate::emit::ch_emitter::InstanceConfig;
+    use crate::decode::heap_decoder::VARLENA_EXTSIZE_MASK;
+    use crate::emitter_config::InstanceConfig;
     use std::time::Duration;
 
     /// Query orders by value id, so a smaller id after a larger one fails
@@ -2506,50 +2455,6 @@ mod tests {
         r.rewrite_barrier(0, 16500, 1, 2)
             .await
             .expect("no mirror to tombstone, so a rewrite barrier has nothing to do");
-    }
-
-    /// Shadow mode requires bridge, disabled mode keeps no store
-    #[test]
-    fn for_mode_honours_the_setting() {
-        let stats = || Arc::new(EmitterStats::default());
-        let ch = EmitterConfig::from_toml_str("[toast]\nmode = \"clickhouse\"\n").unwrap();
-        assert!(!ch.toast.mode.is_shadow());
-        let r =
-            ToastResolver::for_mode(fixed(ch), stats(), None).expect("clickhouse needs no bridge");
-        assert!(r.stores_chunks(), "the mirror takes writes");
-
-        let default = EmitterConfig::from_toml_str("").unwrap();
-        assert_eq!(default.toast.mode, ToastMode::Clickhouse);
-
-        let shadow = EmitterConfig::from_toml_str("[toast]\nmode = \"shadow\"\n").unwrap();
-        assert!(shadow.toast.mode.is_shadow());
-        let err = ToastResolver::for_mode(fixed(shadow), stats(), None)
-            .err()
-            .expect("shadow without a bridge must be a config error");
-        assert!(err.contains("bridge"), "{err}");
-
-        let disabled = EmitterConfig::from_toml_str(
-            "[memory]\ninline_value_max = 4096\n[toast]\nmode = \"disabled\"\n",
-        )
-        .unwrap();
-        assert_eq!(disabled.toast.mode, ToastMode::Disabled);
-        for r in [
-            ToastResolver::for_mode(fixed(disabled.clone()), stats(), None)
-                .expect("disabled needs no bridge"),
-            ToastResolver::from_config(fixed(disabled), stats()),
-        ] {
-            assert!(!r.stores_chunks() && r.fill_on_miss());
-            assert_eq!(
-                r.inline_value_max(),
-                4096,
-                "values in current transaction keep size limit"
-            );
-        }
-
-        assert!(
-            EmitterConfig::from_toml_str("[toast]\nmode = \"elsewhere\"\n").is_err(),
-            "an unknown mode must not fall back to the mirror",
-        );
     }
 
     /// Oversized under a tiny budget: overshoots and stores, never an

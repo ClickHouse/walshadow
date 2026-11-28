@@ -14,9 +14,12 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 
+use crate::config::DestEmitter;
+use crate::emit::stats::EmitterStats;
 use crate::ops::bridge::{Bridge, BridgeError, FetchedChunks, MAX_FETCH_VALUES};
+use crate::toast::fetched::FetchedValue;
 use crate::toast::xid_ceiling::{XidCeiling, follows};
-use crate::toast::{ChunkStore, ChunkStoreError, FetchedValue};
+use crate::toast::{ChunkStore, ChunkStoreError, ToastResolver};
 
 /// Round-trip payload target. Always allow one value even when it exceeds limit
 const FETCH_REQUEST_BYTES: usize = 64 << 20;
@@ -272,9 +275,83 @@ fn request_slices(values: &[(u32, usize)]) -> impl Iterator<Item = &[(u32, usize
     })
 }
 
+impl ToastResolver {
+    /// Build resolver for configured mode. Shadow requires `read`
+    /// Bootstrap binds its bridge after starting PostgreSQL
+    pub fn for_mode(
+        dest: Arc<DestEmitter>,
+        stats: Arc<EmitterStats>,
+        read: Option<ShadowRead>,
+    ) -> Result<Self, String> {
+        let emitter = dest.current();
+        if !emitter.toast.mode.is_shadow() {
+            return Ok(Self::from_config(dest, stats));
+        }
+        let read = read.ok_or_else(|| {
+            "[toast] mode = \"shadow\" needs the pgext bridge; \
+             pass --bridge-lib-dir and let walshadow manage shadow"
+                .to_string()
+        })?;
+        Ok(Self::with_limits(
+            Some(Arc::new(ShadowToastStore::late(read))),
+            &emitter,
+            stats,
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::emitter_config::{EmitterConfig, ToastMode};
+
+    fn fixed(cfg: EmitterConfig) -> Arc<DestEmitter> {
+        DestEmitter::new(Arc::new(cfg), None)
+    }
+
+    /// Shadow mode requires bridge, disabled mode keeps no store
+    #[test]
+    fn for_mode_honours_the_setting() {
+        let stats = || Arc::new(EmitterStats::default());
+        let ch = EmitterConfig::from_toml_str("[toast]\nmode = \"clickhouse\"\n").unwrap();
+        assert!(!ch.toast.mode.is_shadow());
+        let r =
+            ToastResolver::for_mode(fixed(ch), stats(), None).expect("clickhouse needs no bridge");
+        assert!(r.stores_chunks(), "the mirror takes writes");
+
+        let default = EmitterConfig::from_toml_str("").unwrap();
+        assert_eq!(default.toast.mode, ToastMode::Clickhouse);
+
+        let shadow = EmitterConfig::from_toml_str("[toast]\nmode = \"shadow\"\n").unwrap();
+        assert!(shadow.toast.mode.is_shadow());
+        let err = ToastResolver::for_mode(fixed(shadow), stats(), None)
+            .err()
+            .expect("shadow without a bridge must be a config error");
+        assert!(err.contains("bridge"), "{err}");
+
+        let disabled = EmitterConfig::from_toml_str(
+            "[memory]\ninline_value_max = 4096\n[toast]\nmode = \"disabled\"\n",
+        )
+        .unwrap();
+        assert_eq!(disabled.toast.mode, ToastMode::Disabled);
+        for r in [
+            ToastResolver::for_mode(fixed(disabled.clone()), stats(), None)
+                .expect("disabled needs no bridge"),
+            ToastResolver::from_config(fixed(disabled), stats()),
+        ] {
+            assert!(!r.stores_chunks() && r.fill_on_miss());
+            assert_eq!(
+                r.inline_value_max(),
+                4096,
+                "values in current transaction keep size limit"
+            );
+        }
+
+        assert!(
+            EmitterConfig::from_toml_str("[toast]\nmode = \"elsewhere\"\n").is_err(),
+            "an unknown mode must not fall back to the mirror",
+        );
+    }
 
     #[test]
     fn a_run_younger_than_the_ceiling_reads_as_a_later_generation() {
