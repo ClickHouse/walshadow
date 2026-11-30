@@ -981,23 +981,40 @@ async fn ch_password_rotation_via_ctl_keeps_streaming() {
         .context("TOASTed row after the password rotation never reached CH")?;
         assert!(h.alive(), "daemon exited on the TOAST mirror dial");
 
-        // A credential the server rejects must surface as the inserter's own
-        // refusal, which is what proves the dial reads live config rather than
-        // the value it booted on. No retries, so the refusal surfaces on the
-        // first dial rather than after the backoff
+        // Apply a bad password and check that the insert uses it
         h.ctl_body(
             &["apply"],
-            "[ch]\npassword = \"wrong\"\ncompression = \"lz4\"\nretry_max_attempts = 0\n",
+            "[ch]\npassword = \"wrong\"\ncompression = \"lz4\"\n",
         )?;
         // A fresh row, since id 1's TOASTed name would fail the mirror fetch
         // in the decoder before the inserter dials
         h.psql("INSERT INTO demo.users VALUES (2, 'bob', 'wrong@x')")?;
         h.wait_log("Authentication failed", Duration::from_secs(30))
             .await
-            .context("a rejected password never reached a re-dial")?;
-        h.wait_log("decode+insert pipeline failed", Duration::from_secs(30))
+            .context("ClickHouse did not report rejecting the new password")?;
+        h.wait_log("Retrying failed ClickHouse INSERT", Duration::from_secs(30))
             .await
-            .context("exhausted dial retries never stopped the daemon")?;
+            .context("inserter did not report the failed INSERT")?;
+        let status: toml::Table = h.ctl(&["status"])?.parse()?;
+        let codes: Vec<_> = status
+            .get("insert_failures")
+            .and_then(toml::Value::as_array)
+            .context("status did not report INSERT failures")?
+            .iter()
+            .filter_map(|f| f.get("code")?.as_integer())
+            .collect();
+        ensure!(codes == [516], "status reported failure codes {codes:?}");
+
+        // Restore the password and check that a retry writes the same row
+        h.ctl_body(&["apply"], "[ch]\npassword = \"pw2\"\n")?;
+        h.wait_ch(
+            "SELECT argMax(email, _lsn) FROM demo.demo_users WHERE _is_deleted = 0 AND id = 2",
+            "wrong@x",
+            Duration::from_secs(30),
+        )
+        .await
+        .context("retry did not write the row after restoring the password")?;
+        ensure!(h.alive(), "daemon exited after ClickHouse rejected the password");
 
         Ok::<(), anyhow::Error>(())
     }

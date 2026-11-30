@@ -515,7 +515,8 @@ async fn leg_reports_tail_failures_at_flush_and_finish() {
     let catalog = seed_catalog_from_source(&sql).await.unwrap();
     let scratch = tmp.path().join("leg");
 
-    // INSERT into a missing destination table stops inserters, closing the tail
+    // A missing destination table keeps the INSERT retrying. Fail another
+    // stage to make the stream return the error
     let mut feed = SourceFeed::connect(&pg).await.unwrap();
     let ident = feed.identify_system().await.unwrap();
     let mut cfg = leg_cfg(
@@ -539,13 +540,24 @@ async fn leg_reports_tail_failures_at_flush_and_finish() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     });
+    let (stats, fatal) = (cfg.stats.clone(), cfg.fatal.clone());
+    let failing = async move {
+        while stats.insert_failures.snapshot().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(stats.insert_failures.snapshot()[0].code, 60);
+        fatal.set("resolver failed".into());
+        std::future::pending::<()>().await;
+    };
     let (_stop_tx, stop_rx) = tokio::sync::watch::channel(None);
-    let err = tokio::time::timeout(
-        Duration::from_secs(10),
-        stream_window(cfg, &mut feed, ident.xlogpos, stop_rx),
-    )
+    let err = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::select! {
+            r = stream_window(cfg, &mut feed, ident.xlogpos, stop_rx) => r,
+            () = failing => unreachable!(),
+        }
+    })
     .await
-    .expect("leg outlived its tail")
+    .expect("stream did not stop after the resolver failed")
     .unwrap_err();
     inserts.abort();
     assert_eq!(

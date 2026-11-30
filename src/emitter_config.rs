@@ -233,6 +233,9 @@ pub struct EmitterConfig {
     /// tombstones stay queryable instead of collapsing on FINAL. Column
     /// still emitted; off by default
     pub soft_delete: bool,
+    /// Pass `materialized_views_ignore_errors` to ClickHouse on streaming INSERTs.
+    /// INSERT can succeed even if a dependent materialized view misses rows
+    pub materialized_views_ignore_errors: bool,
     /// `[system_columns]`: cluster-wide names of the columns walshadow appends
     /// per row, and whether the delete marker exists. Boot-only; per-relation
     /// renames layer over it via `table_entries` / `config_table`
@@ -445,9 +448,9 @@ fn vcpus() -> usize {
 
 pub(crate) const DEFAULT_IDLE_RECONNECT_SECS: u64 = 30;
 
-/// Bounded-retry knobs. Retryable error (IO, clickhouse-c protocol,
-/// ServerException) triggers reconnect + retry up to `max_attempts`
-/// with exponential backoff capped at `max_backoff`.
+/// Reconnect and retry after network, protocol, or ClickHouse errors.
+/// Increase the delay between retries up to `max_backoff`. Apply
+/// `max_attempts` to streaming INSERTs only on shutdown or pipeline failure
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(default)]
 pub struct RetryConfig {
@@ -898,6 +901,7 @@ struct ChSection {
     #[serde(deserialize_with = "crate::toml_de::de_parse")]
     truncate_strategy: DropTableStrategy,
     soft_delete: bool,
+    materialized_views_ignore_errors: bool,
 }
 
 impl Default for ChSection {
@@ -927,6 +931,7 @@ impl Default for ChSection {
             detach_strategy: DropTableStrategy::default(),
             truncate_strategy: DropTableStrategy::Drop,
             soft_delete: false,
+            materialized_views_ignore_errors: false,
         }
     }
 }
@@ -1082,6 +1087,7 @@ impl EmitterConfig {
             retry: ch.retry,
             idle_reconnect: Duration::from_secs(DEFAULT_IDLE_RECONNECT_SECS),
             soft_delete: ch.soft_delete,
+            materialized_views_ignore_errors: ch.materialized_views_ignore_errors,
             system_columns: Arc::default(),
             decode_chunk_rows: DEFAULT_DECODE_CHUNK_ROWS,
             drain_batch_rows: ch.drain_batch_rows,
@@ -1755,6 +1761,7 @@ mod tests {
             retry_max_attempts = 17
             retry_initial_backoff_ms = 18
             retry_max_backoff_ms = 19
+            materialized_views_ignore_errors = true
 
             [toast]
             mode = "clickhouse"
@@ -1807,6 +1814,8 @@ mod tests {
         assert_eq!(c.retry.max_attempts, 17);
         assert_eq!(c.retry.initial_backoff, Duration::from_millis(18));
         assert_eq!(c.retry.max_backoff, Duration::from_millis(19));
+        assert!(c.materialized_views_ignore_errors);
+        assert!(!plain.materialized_views_ignore_errors);
         assert_eq!(c.runtime_config_schema.as_deref(), Some("ws"));
         assert!(c.paused);
         assert!(c.skip_attribution);

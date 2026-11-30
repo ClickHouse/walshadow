@@ -7,13 +7,14 @@
 //! `send_query`, a prepared Data packet per block, `send_data_end` and
 //! drain-to-`EndOfStream` INSERT.
 //!
-//! Durability invariant: [`AckHandle::acked`] takes the drain's
-//! [`EndOfStream`] proof. Until then a connection drop replays the still-owned batch (CH
-//! dedups by `_lsn`). Retry-exhaustion is fatal: the watermark can't advance
-//! without this batch.
+//! Advance replication progress only after ClickHouse returns [`EndOfStream`]
+//! for the batch. If the connection drops, resend the batch. `ReplacingMergeTree`
+//! uses `_lsn` to keep the latest row version. Apply `retry_max_attempts` on
+//! shutdown or if another pipeline stage fails.
 
-use clickhouse_c::QueryOpts;
+use clickhouse_c::{QueryOpts, QuerySetting};
 use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 
 use crate::ch::conn::ChConn;
 use crate::ch::{EmitterError, EndOfStream, INSERT_GATE, drain_to_end_of_stream};
@@ -24,31 +25,54 @@ use crate::emit::pipeline::fatal::Fatal;
 use crate::emit::pipeline::resolver::ResolvedBatch;
 use crate::emit::pipeline::sealed::SealedBlock;
 use crate::emit::stats::EmitterStats;
+use crate::schema::TableKey;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+const IGNORE_VIEW_ERRORS: &[QuerySetting<'static>] =
+    &[QuerySetting::new("materialized_views_ignore_errors", "1")];
+
 struct Inserter {
+    slot: usize,
     client: ChConn,
     ack: AckHandle,
     stats: Arc<EmitterStats>,
+    fatal: Fatal,
+    stop: CancellationToken,
 }
 
 impl Inserter {
-    /// Bounded reconnect+retry around one INSERT. Every attempt resends
-    /// every block in order, so a replay carries unchanged rows
+    /// Reconnect and resend the same blocks in order on each retry
     async fn send_with_retry(
         &mut self,
+        table: &TableKey,
+        instance: Option<&str>,
         sql: &str,
         blocks: &[SealedBlock],
     ) -> Result<EndOfStream, EmitterError> {
         let started = std::time::Instant::now();
+        let settings = if self.client.config().materialized_views_ignore_errors {
+            IGNORE_VIEW_ERRORS
+        } else {
+            &[]
+        };
+        let (stop, fatal) = (&self.stop, &self.fatal);
+        let stopping = async {
+            tokio::select! {
+                () = stop.cancelled() => {}
+                _ = fatal.wait() => {}
+            }
+        };
         let result = self
             .client
-            .retry(
+            .retry_insert(
+                stopping,
                 |mut client| async move {
                     let _pass = INSERT_GATE.enter();
                     let result = async {
-                        client.send_query(sql, &QueryOpts::new()).await?;
+                        client
+                            .send_query(sql, &QueryOpts::new().settings(settings))
+                            .await?;
                         for sealed in blocks {
                             client.send_prepared(sealed.prepared()).await?;
                         }
@@ -58,8 +82,11 @@ impl Inserter {
                     .await;
                     (client, result)
                 },
-                |_, _| {
+                |e, _| {
                     self.stats.retries_attempted.fetch_add(1, Ordering::Relaxed);
+                    self.stats
+                        .insert_failures
+                        .fail(self.slot, table, instance, e);
                 },
             )
             .await;
@@ -81,15 +108,19 @@ impl Inserter {
     ) -> Result<EndOfStream, EmitterError> {
         let mut durable = None;
         for query in &meta.inserts {
-            self.client.select(query.instance.as_deref())?;
-            durable = Some(self.send_with_retry(&query.sql, blocks).await?);
+            let instance = query.instance.as_deref();
+            self.client.select(instance)?;
+            durable = Some(
+                self.send_with_retry(&meta.table_key, instance, &query.sql, blocks)
+                    .await?,
+            );
             #[cfg(feature = "test-support")]
             crate::crash_test::hit(crate::crash_test::Point::AfterInsert, u64::MAX);
         }
         durable.ok_or_else(|| EmitterError::Config("batch has no INSERT target".into()))
     }
 
-    async fn run(mut self, rx: async_channel::Receiver<ResolvedBatch>, fatal: Fatal) {
+    async fn run(mut self, rx: async_channel::Receiver<ResolvedBatch>) {
         loop {
             let waiting = std::time::Instant::now();
             let Ok(batch) = rx.recv().await else {
@@ -101,6 +132,7 @@ impl Inserter {
             self.client.force_compression(batch.compression);
             match self.send_all(&batch.meta, &batch.blocks).await {
                 Ok(durable) => {
+                    self.stats.insert_failures.clear(self.slot);
                     self.stats
                         .rows_emitted
                         .fetch_add(batch.n_rows as u64, Ordering::Relaxed);
@@ -121,7 +153,7 @@ impl Inserter {
                     self.ack.acked(durable, batch.per_seq);
                 }
                 Err(e) => {
-                    fatal.set(format!("inserter: {e}"));
+                    self.fatal.set(format!("inserter: {e}"));
                     break;
                 }
             }
@@ -137,17 +169,19 @@ pub(crate) async fn spawn_pool(
     ack: AckHandle,
     stats: Arc<EmitterStats>,
     fatal: Fatal,
+    stop: CancellationToken,
 ) -> Result<Vec<JoinHandle<()>>, EmitterError> {
     let mut handles = Vec::with_capacity(n.max(1));
-    for _ in 0..n.max(1) {
+    for slot in 0..n.max(1) {
         let inserter = Inserter {
+            slot,
             client: ChConn::connect(dest.clone()).await?,
             ack: ack.clone(),
             stats: stats.clone(),
+            fatal: fatal.clone(),
+            stop: stop.clone(),
         };
-        let rx = rx.clone();
-        let fatal = fatal.clone();
-        handles.push(tokio::spawn(inserter.run(rx, fatal)));
+        handles.push(tokio::spawn(inserter.run(rx.clone())));
     }
     Ok(handles)
 }
@@ -170,24 +204,47 @@ mod tests {
         SealedBlock::seal(&bb, CompressionChoice::None, None, alloc).unwrap()
     }
 
-    /// Every attempt resends every block of the INSERT through failed and
-    /// idle reconnects, and after a drop between Data blocks, dialing
-    /// uncompressed blocks' compression over configured lz4
+    fn inserter(client: ChConn, ack: AckHandle, stats: Arc<EmitterStats>) -> Inserter {
+        Inserter {
+            slot: 3,
+            client,
+            ack,
+            stats,
+            fatal: Fatal::new(),
+            stop: CancellationToken::new(),
+        }
+    }
+
+    /// Resend every block after a connection fails or idles out, even midway
+    /// through the batch. Connect with the blocks' compression and limit
+    /// retries on shutdown
     #[tokio::test]
     async fn insert_retry_preserves_payload_through_failed_reconnect() {
         let sql = "INSERT INTO retry_test (x) VALUES";
-        for (retries, idle, blocks, cut) in [
-            (0, false, 1, None),
-            (1, false, 1, None),
-            (2, false, 1, None),
-            (2, false, 3, None),
-            (1, true, 2, None),
-            (2, false, 3, Some(1)),
-            (2, false, 3, Some(2)),
+        let table = TableKey {
+            db_oid: 5,
+            rel: crate::schema::RelName::new("public", "t"),
+        };
+        for (retries, idle, blocks, cut, ignore_view_errors) in [
+            (0, false, 1, None, false),
+            (1, false, 1, None, false),
+            (2, false, 1, None, false),
+            (2, false, 3, None, false),
+            (1, true, 2, None, false),
+            (2, false, 3, Some(1), false),
+            (2, false, 3, Some(2), false),
+            (2, false, 1, None, true),
         ] {
+            let settings: &[_] = if ignore_view_errors {
+                &[("materialized_views_ignore_errors", "1")]
+            } else {
+                &[]
+            };
             let (mut config, server) =
-                crate::ch::test_support::retry_server(retries, sql, false, blocks, idle, cut).await;
+                crate::ch::test_support::retry_server(retries, sql, settings, blocks, idle, cut)
+                    .await;
             config.compression = CompressionChoice::Lz4;
+            config.materialized_views_ignore_errors = ignore_view_errors;
             let dest = DestEmitter::new(Arc::new(config), None);
             let mut client = ChConn::deferred(dest);
             client.force_compression(CompressionChoice::None);
@@ -195,16 +252,22 @@ mod tests {
             client.take_dials();
             let (ack, collector) = ack::spawn(Arc::default(), Fatal::new());
             let stats = Arc::new(EmitterStats::default());
-            let mut inserter = Inserter {
-                client,
-                ack,
-                stats: stats.clone(),
-            };
+            let mut inserter = inserter(client, ack, stats.clone());
+            inserter.stop.cancel();
             let sealed: Vec<_> = (0..blocks).map(|_| one_row_block()).collect();
             assert_eq!(
-                inserter.send_with_retry(sql, &sealed).await.is_ok(),
+                inserter
+                    .send_with_retry(&table, Some("east"), sql, &sealed)
+                    .await
+                    .is_ok(),
                 retries == 2 || idle
             );
+            let failures = stats.insert_failures.snapshot();
+            assert_eq!(failures.len(), usize::from(retries > 0));
+            if let Some(f) = failures.first() {
+                assert_eq!((&f.table, f.instance.as_deref()), (&table, Some("east")));
+                assert_eq!(f.code, 0);
+            }
             assert_eq!(
                 stats.retries_attempted.load(Ordering::Relaxed),
                 u64::from(retries)
@@ -213,6 +276,47 @@ mod tests {
                 stats.reconnects.load(Ordering::Relaxed),
                 u64::from(retries == 2 || idle)
             );
+            server.await.unwrap();
+            drop(inserter);
+            collector.await.unwrap();
+        }
+    }
+
+    /// Shutdown or a failure in another stage cuts the retry delay short
+    #[tokio::test]
+    async fn insert_retry_stops_on_teardown_or_fatal() {
+        let sql = "INSERT INTO retry_test (x) VALUES";
+        let table = TableKey {
+            db_oid: 5,
+            rel: crate::schema::RelName::new("public", "t"),
+        };
+        for teardown in [true, false] {
+            let (mut config, server) =
+                crate::ch::test_support::retry_server(1, sql, &[], 1, false, None).await;
+            config.retry.max_attempts = 0;
+            config.retry.initial_backoff = std::time::Duration::from_secs(3600);
+            config.retry.max_backoff = config.retry.initial_backoff;
+            let client = ChConn::deferred(DestEmitter::new(Arc::new(config), None));
+            let (ack, collector) = ack::spawn(Arc::default(), Fatal::new());
+            let stats = Arc::new(EmitterStats::default());
+            let mut inserter = inserter(client, ack, stats.clone());
+            let (stop, fatal) = (inserter.stop.clone(), inserter.fatal.clone());
+            let sealed = [one_row_block()];
+            let (result, ()) = tokio::join!(
+                inserter.send_with_retry(&table, None, sql, &sealed),
+                async {
+                    while stats.retries_attempted.load(Ordering::Relaxed) == 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                    }
+                    if teardown {
+                        stop.cancel();
+                    } else {
+                        fatal.set("resolver failed".into());
+                    }
+                }
+            );
+            assert!(result.is_err());
+            assert_eq!(stats.retries_attempted.load(Ordering::Relaxed), 1);
             server.await.unwrap();
             drop(inserter);
             collector.await.unwrap();
