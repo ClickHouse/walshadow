@@ -51,7 +51,9 @@ use crate::crash_test;
 use crate::filter::SmgrMarkers;
 use crate::ops::bridge::BridgeError;
 use crate::record::{BoundaryInfo, BoundaryKind, SinkError};
-use crate::schema::{DroppedPartition, RelDescriptor, SchemaEvent, compute_schema_diff};
+use crate::schema::{
+    DroppedPartition, MissingDefault, RelDescriptor, SchemaEvent, compute_schema_diff,
+};
 use crate::xact::xact_buffer::XactBuffer;
 use foldhash::{HashMap, HashMapExt, HashSet};
 
@@ -408,6 +410,7 @@ impl CatalogCapture {
             };
             out.extend(event.map(|event| PendingEvent { lsn, event }));
         }
+        inherit_partition_defaults(&mut out);
         out
     }
 
@@ -745,10 +748,142 @@ fn diff_event(pred: Option<&RelDescriptor>, desc: &Arc<RelDescriptor>) -> Option
     }
 }
 
+fn inherit_partition_defaults(events: &mut [PendingEvent]) {
+    let mut inherited: HashMap<(Oid, String), MissingDefault> = HashMap::new();
+    for PendingEvent { event, .. } in events.iter() {
+        let SchemaEvent::Changed { old, new, diff } = event else {
+            continue;
+        };
+        for att in &diff.added_columns {
+            let Some(default) = &att.missing_default else {
+                continue;
+            };
+            for ancestor in old.ancestors.iter().chain(&new.ancestors) {
+                inherited
+                    .entry((ancestor.oid, att.name.clone()))
+                    .or_insert_with(|| default.clone());
+            }
+        }
+    }
+    if inherited.is_empty() {
+        return;
+    }
+    for PendingEvent { event, .. } in events.iter_mut() {
+        let SchemaEvent::Changed { new, diff, .. } = event else {
+            continue;
+        };
+        if new.kind != b'p' {
+            continue;
+        }
+        for att in diff
+            .added_columns
+            .iter_mut()
+            .filter(|a| a.missing_default.is_none())
+        {
+            if let Some(default) = inherited.get(&(new.oid, att.name.clone())) {
+                att.missing_default = Some(default.clone());
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::schema::{RelAttr, RelName, ReplIdent};
+
+    #[test]
+    fn partitioned_root_inherits_partition_fast_default() {
+        let col = |attnum, name: &str, default: Option<&str>| RelAttr {
+            attnum,
+            name: name.into(),
+            missing_default: default.map(|d| MissingDefault::Text(d.into())),
+            ..rel(23, 4, "x").attributes[0].clone()
+        };
+        let root = RelDescriptor {
+            kind: b'p',
+            ..rel(23, 4, "m")
+        };
+        let root_new = Arc::new(RelDescriptor {
+            attributes: vec![col(1, "c1", None), col(2, "d", None), col(3, "e", None)],
+            ..root.clone()
+        });
+        let leaf = RelDescriptor {
+            oid: 43,
+            ancestors: vec![root.as_ancestor()],
+            ..rel(23, 4, "m_1")
+        };
+        let leaf_new = Arc::new(RelDescriptor {
+            attributes: vec![
+                col(1, "c1", None),
+                col(2, "d", Some("5")),
+                col(3, "e", None),
+            ],
+            ..leaf.clone()
+        });
+        let plain = rel(23, 4, "t");
+        let plain_new = Arc::new(RelDescriptor {
+            attributes: vec![col(1, "c1", None), col(2, "d", None)],
+            ..plain.clone()
+        });
+        let pending = |event| PendingEvent { lsn: 1, event };
+        let mut events = vec![
+            pending(diff_event(Some(&root), &root_new).unwrap()),
+            pending(SchemaEvent::Added {
+                desc: plain_new.clone(),
+            }),
+            pending(diff_event(Some(&plain), &plain_new).unwrap()),
+            pending(diff_event(Some(&leaf), &leaf_new).unwrap()),
+        ];
+        let added = |events: &[PendingEvent]| {
+            events
+                .iter()
+                .filter_map(|e| {
+                    if let SchemaEvent::Changed { diff, .. } = &e.event {
+                        Some(
+                            diff.added_columns
+                                .iter()
+                                .map(|a| (a.name.clone(), a.missing_default.clone()))
+                                .collect::<Vec<_>>(),
+                        )
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+        inherit_partition_defaults(&mut events);
+        let five = Some(MissingDefault::Text("5".into()));
+        assert_eq!(
+            added(&events),
+            [
+                vec![("d".into(), five.clone()), ("e".into(), None)],
+                vec![("d".into(), None)],
+                vec![("d".into(), five), ("e".into(), None)],
+            ]
+        );
+
+        let mut bare = vec![pending(diff_event(Some(&root), &root_new).unwrap())];
+        inherit_partition_defaults(&mut bare);
+        assert_eq!(added(&bare), [vec![("d".into(), None), ("e".into(), None)]]);
+
+        let detached = Arc::new(RelDescriptor {
+            ancestors: Vec::new(),
+            ..(*leaf_new).clone()
+        });
+        let mut detach = vec![
+            pending(diff_event(Some(&root), &root_new).unwrap()),
+            pending(diff_event(Some(&leaf), &detached).unwrap()),
+        ];
+        inherit_partition_defaults(&mut detach);
+        assert_eq!(
+            added(&detach)[0],
+            [
+                ("d".into(), Some(MissingDefault::Text("5".into()))),
+                ("e".into(), None)
+            ]
+        );
+    }
 
     fn rel(type_oid: u32, type_len: i16, name: &str) -> RelDescriptor {
         RelDescriptor {
