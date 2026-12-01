@@ -203,6 +203,10 @@ pub struct WalReplaySink {
     pending_cap: usize,
     replay: ReplayStats,
     replaced: Option<ReplacedTids>,
+    /// Insert LSN of each filtered TOAST slot a replayed insert filled, the
+    /// version its birth row mirrors at. One entry per slot, reuse
+    /// overwrites, about 32 bytes each, held until the sink drops
+    toast_births: HashMap<(RelFileNode, u32, u16), u64>,
 }
 
 /// Relation and route captured at replay start
@@ -288,6 +292,7 @@ impl WalReplaySink {
             pending_cap,
             replay: ReplayStats::default(),
             replaced: inputs.track_replaced.then(ReplacedTids::default),
+            toast_births: HashMap::default(),
         }
     }
 
@@ -298,6 +303,29 @@ impl WalReplaySink {
             .as_mut()
             .map(|r| std::mem::take(&mut r.committed))
             .unwrap_or_default()
+    }
+
+    /// Record where replay filled filtered TOAST slots. PG writes chunks
+    /// only through `heap_insert` (PG
+    /// `src/backend/access/common/toast_internals.c`) and never updates
+    /// them, so an image tuple dates from its slot's last replayed insert,
+    /// or predates replay when there is none
+    fn note_toast_birth(&mut self, record: &Record<'_>) {
+        if !self.resolver.stores_chunks() {
+            return;
+        }
+        let (Some(offnum), Some(block)) = (inserted_offnum(record), record.parsed.blocks.first())
+        else {
+            return;
+        };
+        let rfn = block.header.location.rel;
+        if !self.targets.contains_key(&rfn) {
+            // Same version the birth row mirrors at on commit
+            self.toast_births.insert(
+                (rfn, block.header.location.block_no, offnum),
+                record.source_lsn,
+            );
+        }
     }
 
     fn note_ended(&mut self, record: &Record<'_>) {
@@ -441,11 +469,25 @@ impl WalReplaySink {
             }
             let page = crate::decode::fpi::restore_block_image(block, record.page_magic)
                 .map_err(SinkError::ctx("wal_replay: toast image restore"))?;
+            let page_lsn = crate::decode::page::page_pd_lsn(&page);
+            let blkno = block.header.location.block_no;
+            // Date each tuple at its slot's birth, capped by `page_lsn`: a
+            // replayed insert's LSN, else `from_lsn`, before which the slot
+            // already held it. Dating at `page_lsn` alone lets a mirror
+            // merge collapse the walked or birth row into a version above
+            // referrers' bounds
+            let walked = self.filter_rfns.contains(&rfn);
             let mut harvested = crate::backfill::backup_page_walk::toast_rows_from_page(
                 &page,
                 &rel,
-                block.header.location.block_no,
-                crate::decode::page::page_pd_lsn(&page),
+                blkno,
+                |offnum| {
+                    if !walked {
+                        return page_lsn;
+                    }
+                    let birth = self.toast_births.get(&(rfn, blkno, offnum));
+                    page_lsn.min(birth.copied().unwrap_or(self.from_lsn))
+                },
             );
             // Insert reaches mirror at its own LSN on commit
             if block.header.block_id == 0
@@ -749,6 +791,7 @@ impl WalReplaySink {
         if rm == RmId::Heap as u8 || rm == RmId::Heap2 as u8 {
             if let Some(rel) = record.parsed.blocks.first().map(|b| b.header.location.rel) {
                 if self.filter_rfns.contains(&rel) {
+                    self.note_toast_birth(record);
                     self.harvest_toast_images(record).await?;
                     self.decoder.on_record(record).await?;
                     self.note_ended(record);
@@ -1320,6 +1363,148 @@ mod tests {
         );
     }
 
+    /// Chunk walked from the backup copy, and dated below every bootstrap read
+    fn walked_chunk(rel: &RelDescriptor, tid: (u32, u16), body: &'static [u8]) -> ToastRow {
+        ToastRow {
+            db_oid: rel.rfn.db_node,
+            toast_relid: rel.oid,
+            blkno: tid.0,
+            offnum: tid.1,
+            chunk_id: 7,
+            chunk_seq: 0,
+            chunk_data: bytes::Bytes::from_static(body),
+            lsn: 0,
+        }
+    }
+
+    /// Unchanged pre-backup chunk on a page an image re-logs inside the
+    /// window. A merge keeps only the image's row for the slot, which must
+    /// stay readable at backup start for a referrer on an older heap page,
+    /// above the floor a later insert into the slot lays over walked rows
+    #[tokio::test]
+    async fn image_of_pre_window_chunk_survives_mirror_merge() {
+        use crate::backfill::backup_page_walk::{synth_toast_chunk_page, toast_chunk_rel};
+        use crate::toast::fetched::FetchedValue;
+        use crate::toast::{ChunkStore, MemChunkStore};
+
+        let dir = tempfile::tempdir().unwrap();
+        let rel = Arc::new(toast_chunk_rel());
+        let mut catalog = crate::backfill::backup_page_walk::CatalogMap::new();
+        catalog.insert(rel.clone());
+        let log = seed_test_log(dir.path(), &catalog).await;
+        let store = Arc::new(MemChunkStore::new());
+        let resolver = ToastResolver::with_store(store.clone(), Arc::new(EmitterStats::default()));
+        let mut sink = walked_image_sink(dir.path(), log, resolver, &rel, 0x6800).await;
+
+        let walked = walked_chunk(&rel, (3, 1), b"kept");
+        store.put(&[slot_floor(&walked), walked]).await.unwrap();
+        let page = synth_toast_chunk_page(&[(7, 0, b"kept".as_slice())], 0x7000);
+        sink.harvest_toast_images(&image_record(&page, rel.rfn.rel_node, 3))
+            .await
+            .unwrap();
+        sink.finish().await.unwrap();
+        store.merge();
+
+        assert_eq!(
+            store
+                .fetch(rel.rfn.db_node, rel.oid, 7, 0x6800, 4)
+                .await
+                .unwrap(),
+            FetchedValue::Assembled(b"kept".to_vec())
+        );
+    }
+
+    /// TOAST insert into `tid` at `lsn`
+    fn toast_insert(rel: &RelDescriptor, (blkno, offnum): (u32, u16), lsn: u64) -> Record<'static> {
+        let page = crate::backfill::backup_page_walk::synth_toast_chunk_page(&[], 0);
+        let mut record = image_record(&page, rel.rfn.rel_node, blkno);
+        record.parsed.main_data =
+            std::borrow::Cow::Owned([&offnum.to_le_bytes()[..], &[0]].concat());
+        record.source_lsn = lsn;
+        record
+    }
+
+    /// Chunk born inside the window at 0x6c00, its page re-logged at 0x7000.
+    /// A merge keeps only the image's row for the slot, which must stay
+    /// readable for referrers bounded between the two
+    #[tokio::test]
+    async fn image_of_window_birth_survives_mirror_merge() {
+        use crate::backfill::backup_page_walk::{synth_toast_chunk_page, toast_chunk_rel};
+        use crate::toast::fetched::FetchedValue;
+        use crate::toast::{ChunkStore, MemChunkStore};
+
+        let dir = tempfile::tempdir().unwrap();
+        let rel = Arc::new(toast_chunk_rel());
+        let mut catalog = crate::backfill::backup_page_walk::CatalogMap::new();
+        catalog.insert(rel.clone());
+        let log = seed_test_log(dir.path(), &catalog).await;
+        let store = Arc::new(MemChunkStore::new());
+        let resolver = ToastResolver::with_store(store.clone(), Arc::new(EmitterStats::default()));
+        let mut sink = walked_image_sink(dir.path(), log, resolver, &rel, 0x6800).await;
+
+        sink.note_toast_birth(&toast_insert(&rel, (3, 1), 0x6c00));
+        let birth = ToastRow {
+            lsn: 0x6c00,
+            ..walked_chunk(&rel, (3, 1), b"born")
+        };
+        store.put(&[birth]).await.unwrap();
+        let page = synth_toast_chunk_page(&[(7, 0, b"born".as_slice())], 0x7000);
+        sink.harvest_toast_images(&image_record(&page, rel.rfn.rel_node, 3))
+            .await
+            .unwrap();
+        sink.finish().await.unwrap();
+        store.merge();
+
+        assert_eq!(
+            store
+                .fetch(rel.rfn.db_node, rel.oid, 7, 0x6e00, 4)
+                .await
+                .unwrap(),
+            FetchedValue::Assembled(b"born".to_vec())
+        );
+    }
+
+    /// Value ID reused inside window: an image holds the new generation a
+    /// replayed insert wrote. It stays invisible below that insert, so reads
+    /// there still see the walked old generation
+    #[tokio::test]
+    async fn image_of_window_birth_stays_invisible_below_its_insert() {
+        use crate::backfill::backup_page_walk::{synth_toast_chunk_page, toast_chunk_rel};
+        use crate::toast::fetched::FetchedValue;
+        use crate::toast::{ChunkStore, MemChunkStore};
+
+        let dir = tempfile::tempdir().unwrap();
+        let rel = Arc::new(toast_chunk_rel());
+        let mut catalog = crate::backfill::backup_page_walk::CatalogMap::new();
+        catalog.insert(rel.clone());
+        let log = seed_test_log(dir.path(), &catalog).await;
+        let store = Arc::new(MemChunkStore::new());
+        let resolver = ToastResolver::with_store(store.clone(), Arc::new(EmitterStats::default()));
+        let mut sink = walked_image_sink(dir.path(), log, resolver, &rel, 0x6800).await;
+
+        store
+            .put(&[walked_chunk(&rel, (2, 1), b"old!")])
+            .await
+            .unwrap();
+        sink.note_toast_birth(&toast_insert(&rel, (3, 1), 0x6c00));
+        let page = synth_toast_chunk_page(&[(7, 0, b"new!".as_slice())], 0x7000);
+        sink.harvest_toast_images(&image_record(&page, rel.rfn.rel_node, 3))
+            .await
+            .unwrap();
+        sink.finish().await.unwrap();
+        store.merge();
+
+        let fetch = |bound| store.fetch(rel.rfn.db_node, rel.oid, 7, bound, 4);
+        assert_eq!(
+            fetch(0x6bff).await.unwrap(),
+            FetchedValue::Assembled(b"old!".to_vec())
+        );
+        assert_eq!(
+            fetch(0x6c00).await.unwrap(),
+            FetchedValue::Assembled(b"new!".to_vec())
+        );
+    }
+
     async fn seed_test_log(
         dir: &Path,
         catalog: &crate::backfill::backup_page_walk::CatalogMap,
@@ -1400,6 +1585,20 @@ mod tests {
             patch: None,
             track_replaced: false,
         })
+    }
+
+    /// Image sink replaying from `from_lsn` with walked TOAST relation `rel`
+    async fn walked_image_sink(
+        dir: &Path,
+        log: Arc<DescriptorLog>,
+        resolver: ToastResolver,
+        rel: &RelDescriptor,
+        from_lsn: u64,
+    ) -> WalReplaySink {
+        let mut sink = image_sink(dir, log, resolver).await;
+        sink.filter_rfns.insert(rel.rfn);
+        sink.from_lsn = from_lsn;
+        sink
     }
 
     /// Sink with no targets: the xact records under test carry no rows, so

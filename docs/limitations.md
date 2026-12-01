@@ -103,7 +103,8 @@ compression do not remove shadow requests
   unmapped external columns need no wait
 - restored TOAST page images in backup-window WAL mirror every chunk they
   carry, repairing pages the backup copied mid-write. They date from the page's
-  own version, so walked chunks never outrank them
+  own version or earlier: a chunk's own insert in the window, or backup start
+  for chunks written before it. Walked chunks never outrank them
 - greenfield bootstrap reads deferred external values at heap page LSN or
   backup start, whichever is later. It skips a backup row whose value cannot be
   reassembled only if backup-window replay deleted or updated that row's heap
