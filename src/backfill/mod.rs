@@ -18,6 +18,7 @@ pub mod pass;
 pub mod pg_path;
 pub mod shadow_tablespaces;
 pub mod spool;
+pub mod toast_migration;
 pub mod tuple;
 pub mod visibility_gate;
 pub mod visibility_pending;

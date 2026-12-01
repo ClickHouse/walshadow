@@ -34,6 +34,8 @@ use walshadow::bootstrap_marker::{BootstrapMarker, ExtractedCheckpoint, MARKER_F
 use walshadow::mapping::TableTarget;
 use walshadow::schema::RelName;
 use walshadow::shadow::Shadow;
+use walshadow::toast::{ChunkStore, ToastRow};
+use walshadow::toastdb::ToastDb;
 
 const N_ROWS: i32 = 64;
 
@@ -315,8 +317,9 @@ impl Drill {
         )
         .expect("write ch-config");
         let mut body = fs::read_to_string(&ch_config_path).unwrap();
+        // Local TOAST store has to survive each resume with the extraction
         body.push_str(&format!(
-            "\n[backup]\narchive = \"file://{}\"\n",
+            "\n[toast]\nmode = \"local\"\n\n[backup]\narchive = \"file://{}\"\n",
             storage_root.display()
         ));
         fs::write(&ch_config_path, body).unwrap();
@@ -472,6 +475,78 @@ async fn object_store_bootstrap_resumes_past_extraction() {
         anyhow::ensure!(
             log.contains("resuming an incomplete bootstrap past extraction"),
             "third attempt did not resume past extraction:\n{log}",
+        );
+        Ok(())
+    })();
+    fx::finish_daemon(guard, &drill.daemon, result);
+}
+
+/// Extraction checkpoint names the local TOAST store it synced. A store put
+/// in its place fails the resume even with a log as long, and the original
+/// resumes once restored
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn object_store_resume_refuses_replaced_toastdb() {
+    if !fx::tools::requirements_available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let drill = Drill::new(&tmp).await;
+    archive_wal(&drill.source, &drill.storage_root, true);
+    let toast = drill.daemon.spill_dir.join("toast");
+    let saved = tmp.path().join("toast-extracted");
+
+    let result = async {
+        drill.failed_run()?;
+        let extracted = drill
+            .extracted()?
+            .context("replay failure lost the extraction checkpoint")?
+            .toastdb
+            .context("checkpoint names no toastdb")?;
+        fs::rename(&toast, &saved)?;
+        let replaced = ToastDb::open(&toast)?;
+        replaced.reset()?;
+        let row = ToastRow {
+            db_oid: 1,
+            toast_relid: 2,
+            blkno: 0,
+            offnum: 1,
+            chunk_id: 1,
+            chunk_seq: 0,
+            chunk_data: vec![0; 1 << 16].into(),
+            lsn: 1,
+        };
+        while replaced.sync().await? < extracted.bytes {
+            replaced.put(std::slice::from_ref(&row)).await?;
+        }
+        drop(replaced);
+        let log = drill.failed_run()?;
+        anyhow::ensure!(
+            log.contains("bootstrap: validate extracted toastdb")
+                && log.contains(&format!("of store {}", extracted.store)),
+            "replaced toastdb passed the extraction check:\n{log}"
+        );
+        fs::remove_dir_all(&toast)?;
+        fs::rename(&saved, &toast)?;
+        Ok(())
+    }
+    .await;
+    result.unwrap();
+
+    archive_wal(&drill.source, &drill.storage_root, false);
+    let guard = fx::ChildGuard::new(drill.spawn().expect("spawn walshadow-stream"));
+    let result = (|| -> Result<()> {
+        let src_count = drill.source.psql_one("SELECT count(*) FROM s14.t")?;
+        fx::wait_for_ch_value(
+            &drill.ch,
+            "SELECT count() FROM default.t FINAL WHERE _is_deleted = 0",
+            &src_count,
+            Duration::from_secs(60),
+        )?;
+        fx::assert_ch_matches_source(&drill.ch, &drill.source, "s14.t", "default.t")?;
+        let log = drill.daemon.stderr();
+        anyhow::ensure!(
+            log.contains("resuming an incomplete bootstrap past extraction"),
+            "restored store did not resume past extraction:\n{log}",
         );
         Ok(())
     })();

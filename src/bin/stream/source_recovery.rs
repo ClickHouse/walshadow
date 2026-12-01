@@ -11,10 +11,11 @@ use walshadow::archive::{Archive, ArchiveFeed};
 use walshadow::emitter_config::SourceConn;
 use walshadow::manifest;
 use walshadow::metrics::{ErrorKind, SourceMode};
-use walshadow::pos::{Floor, Monotone, Pos};
+use walshadow::pos::{Durable, Floor, Monotone, Pos};
 use walshadow::record::WAL_SEG_SIZE;
 use walshadow::source_feed::SourceFeed;
 use walshadow::timeline::TimelineHistory;
+use walshadow::toastdb::ToastDb;
 use walshadow::transition::{TimelineStats, TransitionError, source_history};
 use walshadow::wal_stream::WalStream;
 
@@ -174,24 +175,33 @@ pub(crate) fn resume_manifest(
     }
 }
 
-/// Commit a crossing's resume position: the fork segment's start, on the
-/// descendant. Sound only behind the barrier, which proved nothing below the
-/// fork is still in flight — the floor's contract is that a restart from it
-/// loses nothing, not that the natural terms have caught up to it
-/// (architecture/recovery.md).
+pub(crate) async fn persist_resume(
+    spill_dir: &Path,
+    state: &manifest::Manifest,
+    toastdb: Option<&ToastDb>,
+) -> Result<Durable<Floor>> {
+    if let Some(db) = toastdb {
+        db.cover(&state.source, state.floor)
+            .await
+            .context("cover toastdb before publishing the floor")?;
+    }
+    Ok(manifest::write(spill_dir, state).await?)
+}
+
+/// Publish the fork segment on the descendant after the fork barrier clears
 pub(crate) async fn commit_fork_resume(
     spill_dir: &Path,
     identity: &manifest::SourceIdentity,
     resume: walshadow::transition::ForkResume,
     lsn: manifest::LsnSet,
     horizon_xmin: Option<u64>,
-    resume_floor: &Monotone<Floor>,
-    gc_floor: &Monotone<Floor>,
-) -> Result<()> {
+    published_floor: Pos<Floor>,
+    toastdb: Option<&ToastDb>,
+) -> Result<Durable<Floor>> {
     let floor = manifest::FloorInputs {
         resume_safe: lsn.emitter_ack,
         filter_durable: lsn.filter_durable,
-        published: resume_floor.get(),
+        published: published_floor,
         fork: Some(resume.floor()),
         ..manifest::FloorInputs::default()
     }
@@ -212,12 +222,9 @@ pub(crate) async fn commit_fork_resume(
         },
         lsn,
     };
-    let persisted = manifest::write(spill_dir, &committed)
+    let persisted = persist_resume(spill_dir, &committed, toastdb)
         .await
         .context("write resume manifest at the fork")?;
-    // Descendant floor starts new position space
-    resume_floor.rebase(persisted);
-    gc_floor.rebase(persisted);
     tracing::info!(
         target: "walshadow",
         timeline = resume.timeline(),
@@ -225,7 +232,7 @@ pub(crate) async fn commit_fork_resume(
         switch_lsn = %resume.switch_lsn(),
         "committed the fork resume position",
     );
-    Ok(())
+    Ok(persisted)
 }
 
 /// Dial `[source]` until it answers, re-resolving the endpoint between

@@ -3,7 +3,7 @@
 
 use std::net::SocketAddr;
 use std::num::NonZeroUsize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use clap::Parser;
@@ -472,8 +472,20 @@ pub(crate) fn validate_scratch_dir(args: &Args) -> Result<()> {
     Ok(())
 }
 
+/// Startup clears scratch, which would erase a local TOAST store inside it
+fn validate_toast_dir(local_dir: &Path, args: &Args) -> Result<()> {
+    let scratch = std::path::absolute(args.scratch_dir())?;
+    anyhow::ensure!(
+        !std::path::absolute(local_dir)?.starts_with(&scratch),
+        "[toast] local_dir {} is inside --scratch-dir {}",
+        local_dir.display(),
+        scratch.display(),
+    );
+    Ok(())
+}
+
 /// CLI layer over a parsed `[ch]` config, applied to every database's copy
-pub(crate) fn finish_ch_config(mut cfg: EmitterConfig, args: &Args) -> EmitterConfig {
+pub(crate) fn finish_ch_config(mut cfg: EmitterConfig, args: &Args) -> Result<EmitterConfig> {
     if let Some(ms) = args.ch_flush_timeout_ms {
         cfg.flush_timeout = std::time::Duration::from_millis(ms);
     }
@@ -491,7 +503,12 @@ pub(crate) fn finish_ch_config(mut cfg: EmitterConfig, args: &Args) -> EmitterCo
         args.inserter_pool_size,
         cfg.inserter_pool_size,
     );
-    cfg
+    let toast_dir = cfg
+        .toast
+        .local_dir
+        .get_or_insert_with(|| args.spill_dir.join("toast"));
+    validate_toast_dir(toast_dir, args)?;
+    Ok(cfg)
 }
 
 #[cfg(test)]
@@ -576,6 +593,18 @@ mod tests {
         ] {
             assert!(
                 validate_scratch_dir(&args_from(&["--scratch-dir", dir])).is_err(),
+                "{dir} must be rejected",
+            );
+        }
+    }
+
+    #[test]
+    fn toast_dir_rejects_scratch() {
+        let args = args_from(&[]);
+        assert!(validate_toast_dir(Path::new("/tmp/spill/toast"), &args).is_ok());
+        for dir in ["/tmp/spill/scratch", "/tmp/spill/scratch/toast"] {
+            assert!(
+                validate_toast_dir(Path::new(dir), &args).is_err(),
                 "{dir} must be rejected",
             );
         }

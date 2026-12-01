@@ -58,6 +58,7 @@ pub mod source_db;
 pub mod table_rules;
 pub mod ticker;
 pub mod toast;
+pub mod toastdb;
 mod toml_de;
 pub mod xact;
 

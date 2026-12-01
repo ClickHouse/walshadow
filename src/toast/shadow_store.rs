@@ -20,7 +20,9 @@ use crate::ops::bridge::{Bridge, BridgeError, FetchedChunks, MAX_FETCH_VALUES, T
 use crate::pos::{AppliedWake, Gate, Pos};
 use crate::toast::fetched::{FETCH_REQUEST_BYTES, FetchedValue};
 use crate::toast::xid_ceiling::{XidCeiling, follows};
-use crate::toast::{ChunkStore, ChunkStoreError, ToastResolver};
+use crate::toast::{ChunkStore, ChunkStoreError, ClickHouseChunkStore, ToastResolver};
+use crate::toastdb::migration::MigratingStore;
+use crate::toastdb::open_configured;
 
 /// Poll cadence while waiting for shadow replay to cover a read. Reads ahead
 /// usually trail replay by a few records, so start short and back off
@@ -403,19 +405,36 @@ impl ToastResolver {
         read: Option<ShadowRead>,
     ) -> Result<Self, String> {
         let emitter = dest.current();
+        let local = open_configured(&emitter.toast).map_err(|e| e.to_string())?;
         if !emitter.toast.mode.is_shadow() {
-            return Ok(Self::from_config(dest, stats));
+            let Some(db) = local else {
+                return Ok(Self::from_config(dest, stats));
+            };
+            let store: Arc<dyn ChunkStore> = if emitter.toast.migrates_to_local() {
+                Arc::new(MigratingStore {
+                    read: Arc::new(ClickHouseChunkStore::new(dest)),
+                    local: db,
+                })
+            } else {
+                Arc::new(db)
+            };
+            return Ok(Self::with_limits(Some(store), &emitter, stats));
         }
         let read = read.ok_or_else(|| {
             "[toast] mode = \"shadow\" needs the pgext bridge; \
              pass --bridge-lib-dir and let walshadow manage shadow"
                 .to_string()
         })?;
-        Ok(Self::with_limits(
-            Some(Arc::new(ShadowToastStore::late(read))),
-            &emitter,
-            stats,
-        ))
+        let shadow: Arc<dyn ChunkStore> = Arc::new(ShadowToastStore::late(read));
+        let store: Arc<dyn ChunkStore> = if let Some(local) = local {
+            Arc::new(MigratingStore {
+                read: shadow,
+                local,
+            })
+        } else {
+            shadow
+        };
+        Ok(Self::with_limits(Some(store), &emitter, stats))
     }
 }
 
@@ -471,6 +490,47 @@ mod tests {
             EmitterConfig::from_toml_str("[toast]\nmode = \"elsewhere\"\n").is_err(),
             "an unknown mode must not fall back to the mirror",
         );
+    }
+
+    /// Local mode reads its own store, a migration reads the old store and
+    /// fills it
+    #[test]
+    fn local_modes_open_the_local_store() {
+        let stats = || Arc::new(EmitterStats::default());
+        let dir = tempfile::tempdir().unwrap();
+        let at = |toml: &str, dir: Option<&std::path::Path>| {
+            let mut cfg = EmitterConfig::from_toml_str(toml).unwrap();
+            cfg.toast.local_dir = dir.map(Into::into);
+            fixed(cfg)
+        };
+        let local = "[toast]\nmode = \"local\"\n";
+        let r = ToastResolver::for_mode(at(local, Some(dir.path())), stats(), None).unwrap();
+        assert!(r.stores_chunks() && r.reads_own_chunks());
+
+        let migrate = "[toast]\nmode = \"shadow\"\nnew_mode = \"local\"\n";
+        let read = || Some(LateBridge::default().into());
+        let r = ToastResolver::for_mode(at(migrate, Some(dir.path())), stats(), read()).unwrap();
+        assert!(r.stores_chunks() && !r.reads_own_chunks());
+        let shadow = at("[toast]\nmode = \"shadow\"\n", Some(dir.path()));
+        let r = ToastResolver::for_mode(shadow, stats(), read()).unwrap();
+        assert!(!r.stores_chunks() && !r.reads_own_chunks());
+        let from_ch = at("[toast]\nnew_mode = \"local\"\n", Some(dir.path()));
+        let r = ToastResolver::for_mode(from_ch, stats(), None).unwrap();
+        assert!(
+            r.stores_chunks() && r.reads_own_chunks(),
+            "the mirror still serves"
+        );
+
+        let err = ToastResolver::for_mode(at(local, None), stats(), None)
+            .err()
+            .expect("no directory");
+        assert!(err.contains("local_dir"), "{err}");
+        let file = dir.path().join("plain-file");
+        std::fs::write(&file, b"").unwrap();
+        let err = ToastResolver::for_mode(at(migrate, Some(&file)), stats(), read())
+            .err()
+            .expect("a file is no directory");
+        assert!(err.contains("toast store"), "{err}");
     }
 
     #[test]

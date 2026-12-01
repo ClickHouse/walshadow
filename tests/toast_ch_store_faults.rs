@@ -114,11 +114,14 @@ async fn fetch_rejects_mirrors_of_the_wrong_shape() {
             .await
             .unwrap_err();
         assert!(err.to_string().contains(want), "{relid}: {err}");
+        // Seed copy reads columns at their width, so signed seq passes
+        let scan = store.scan(SRC_DB, relid, None, 8).await;
+        assert_eq!(scan.is_err(), relid != 16605, "{relid}: {scan:?}");
     }
 }
 
-/// Mirror lacking a column the store reads and writes: both directions
-/// retry the server exception once, then fail
+/// Missing database fails listing mirrors. Mirror lacking a column the store
+/// reads and writes: both directions retry the server exception once, then fail
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn server_exceptions_retry_then_surface() {
     if !fx::tools::clickhouse_available() {
@@ -127,6 +130,8 @@ async fn server_exceptions_retry_then_surface() {
     let slot = fx::Ports::alloc();
     let ch_tmp = tempfile::tempdir().unwrap();
     let ch = fx::ChServer::spawn(ch_tmp, slot.ch_tcp, slot.ch_http).expect("spawn ch");
+    let err = store(ch.port).mirrors().await.unwrap_err();
+    assert!(err.to_string().contains(DB), "{err}");
     ch.query(&format!("CREATE DATABASE {DB}")).unwrap();
     let table = format!(
         "{DB}.{}",

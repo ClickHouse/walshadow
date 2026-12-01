@@ -2585,7 +2585,7 @@ pub(crate) enum MissPolicy {
 
 impl MissPolicy {
     pub(crate) fn bootstrap(resolver: &ToastResolver) -> Self {
-        if resolver.stores_chunks() {
+        if resolver.reads_own_chunks() {
             Self::BootstrapOwned
         } else {
             Self::BootstrapReadOnly

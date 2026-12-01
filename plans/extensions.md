@@ -35,6 +35,15 @@ requires durable per-destination queues containing rows, schema/control events,
 route snapshots, and [TOAST dependencies](shadow_toast.md). Spill alone is not
 durability, define checkpoint and deletion protocol before releasing source WAL
 
+Build queue files on ToastDb's log discipline: CRC32C-framed batches in rolled
+segments, appends unsynced until a cover fsyncs them ahead of the persisted
+resume floor, replay stopping at an unreadable tail. Extract that framing from
+`toastdb::log` instead of reusing its TOAST entry or manifest types. A queue
+reads in order and deletes whole segments behind the slowest destination cursor,
+so it needs no index, and ToastDb's sorted runs and merges do not apply
+Under `[toast] mode = "local"`, satisfy TOAST dependencies by gating ToastDb's
+release floor on the slowest destination instead of copying values into queues
+
 Per-destination cursor positions can avoid replay to destinations already ahead
 A global minimum is usable only when every replayed effect remains idempotent,
 including DDL and routing changes. Version cursor format and map legacy state

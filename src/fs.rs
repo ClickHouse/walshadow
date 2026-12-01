@@ -80,6 +80,19 @@ pub fn syncfs(_f: &std::fs::File) -> io::Result<()> {
     unreachable!("walshadow is Linux-only")
 }
 
+/// Bytes an unprivileged writer can still allocate on `f`'s filesystem
+pub fn available_bytes(f: &std::fs::File) -> io::Result<u64> {
+    use std::os::fd::AsRawFd;
+    let mut st = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: `f` owns the fd for the whole call, `st` is written on success
+    (unsafe { libc::fstatvfs(f.as_raw_fd(), st.as_mut_ptr()) } == 0)
+        .then_some(())
+        .ok_or_else(io::Error::last_os_error)?;
+    // SAFETY: fstatvfs returned 0
+    let st = unsafe { st.assume_init() };
+    Ok(st.f_bavail * st.f_frsize)
+}
+
 /// Crash-safe replace: write+fsync `{name}.tmp`, rename over `{name}`,
 /// fsync dir so rename survives power loss. Reader sees old-complete or
 /// new-complete file, never a torn write; a crash between write and

@@ -733,3 +733,64 @@ async fn disabled_resolver_no_store_fills_on_miss() {
     );
     assert_eq!(stats.toast_values_fetched.load(Ordering::Relaxed), 0);
 }
+
+/// A seed copy lists every mirror and pages through each one in TID version
+/// order, tombstones and superseded versions included
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ch_chunk_store_scans_every_mirror_row() {
+    if !fx::tools::clickhouse_available() {
+        return;
+    }
+    let slot = fx::Ports::alloc();
+    let ch_tmp = tempfile::tempdir().unwrap();
+    let ch = fx::ChServer::spawn(ch_tmp, slot.ch_tcp, slot.ch_http).expect("spawn ch");
+    ch.query(&format!("CREATE DATABASE IF NOT EXISTS {DB}"))
+        .expect("create db");
+    ch.query(&format!(
+        "CREATE TABLE {DB}.pg_toast_x (a UInt8) ENGINE = Memory"
+    ))
+    .expect("create unrelated table");
+    let store = ClickHouseChunkStore::new(walshadow::config::DestEmitter::new(
+        Arc::new(config(ch.port)),
+        None,
+    ));
+    assert_eq!(store.mirrors().await.unwrap(), Vec::new());
+
+    // Separate puts keep each version: one block collapses equal keys
+    let rows = [
+        row(16900, 7, 0, (0, 1), 0x10, &[0xff, 0]),
+        tomb(16900, (0, 1), 0x20),
+        row(16900, 8, 0, (0, 1), 0x30, b"b"),
+        row(16900, 8, 1, (0, 2), 0x31, b""),
+        row(16900, 9, 0, (2, 1), 0x40, b"c"),
+    ];
+    for r in &rows {
+        store.put(std::slice::from_ref(r)).await.unwrap();
+    }
+    store
+        .put(&[row(16901, 1, 0, (0, 1), 0x50, b"d")])
+        .await
+        .unwrap();
+    let mut mirrors = store.mirrors().await.unwrap();
+    mirrors.sort_unstable();
+    assert_eq!(mirrors, [(SRC_DB, 16900), (SRC_DB, 16901)]);
+
+    let mut got = Vec::new();
+    let mut after = None;
+    loop {
+        let page = store.scan(SRC_DB, 16900, after, 2).await.unwrap();
+        after = page.last().map(|r| (r.blkno, r.offnum, r.lsn));
+        let full = page.len() == 2;
+        got.extend(page);
+        if !full {
+            break;
+        }
+    }
+    assert_eq!(got, rows);
+    assert!(got[1].is_tombstone());
+    assert_eq!(
+        store.scan(SRC_DB, 70000, None, 2).await.unwrap(),
+        Vec::new(),
+        "absent mirror reads empty"
+    );
+}

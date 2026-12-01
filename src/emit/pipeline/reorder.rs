@@ -917,7 +917,7 @@ impl ReorderSink {
         // the descriptor carries the owner's toast oid
         if self.resolver.stores_chunks() && rel.toast_oid != 0 {
             self.resolver
-                .truncate_mirror(rel.rfn.db_node, rel.toast_oid)
+                .truncate_mirror_at(rel.rfn.db_node, rel.toast_oid, at.lsn)
                 .await
                 .map_err(SinkError::ctx("toast mirror truncate"))?;
         }
