@@ -340,6 +340,64 @@ async fn detach_and_drop_follow_their_policies() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn root_add_column_carries_partition_fast_default() {
+    if !fx::tools::requirements_available() {
+        return;
+    }
+    let ns = "pt_default";
+    let mut stmts = root(ns);
+    stmts.extend([
+        format!("INSERT INTO {ns}.m VALUES (1, 'eu', 'a'), (2, 'us', 'b')"),
+        "SELECT pg_switch_wal()".into(),
+        format!(
+            "ALTER TABLE {ns}.m ADD COLUMN n int NOT NULL DEFAULT 7, \
+             ADD COLUMN s text DEFAULT 'x', ADD COLUMN bare text"
+        ),
+        format!("INSERT INTO {ns}.m VALUES (3, 'eu', 'c', 9, 'y', 'z')"),
+        "SELECT pg_switch_wal()".into(),
+    ]);
+    let run = start(ns, stmts, 2, |_| {}).await.expect("pipeline runs");
+    let _src = fx::StopOnDrop { sh: &run.source };
+    let _shd = fx::StopOnDrop { sh: &run.shadow };
+
+    assert_eq!(
+        run.ch(&format!(
+            "SELECT groupArray((id, n, s, bare)) FROM (SELECT * {LIVE} ORDER BY id)"
+        )),
+        "[(1,7,'x',NULL),(2,7,'x',NULL),(3,9,'y','z')]",
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn root_add_column_takes_default_from_partition_detached_with_it() {
+    if !fx::tools::requirements_available() {
+        return;
+    }
+    let ns = "pt_default_detach";
+    let mut stmts = root(ns);
+    stmts.extend([
+        format!("INSERT INTO {ns}.m VALUES (1, 'eu', 'a'), (2, 'us', 'b')"),
+        "SELECT pg_switch_wal()".into(),
+        format!(
+            "ALTER TABLE {ns}.m ADD COLUMN n int NOT NULL DEFAULT 7; \
+             ALTER TABLE {ns}.m DETACH PARTITION {ns}.m_eu; \
+             ALTER TABLE {ns}.m DETACH PARTITION {ns}.m_us"
+        ),
+        "SELECT pg_switch_wal()".into(),
+    ]);
+    let run = start(ns, stmts, 2, |_| {}).await.expect("pipeline runs");
+    let _src = fx::StopOnDrop { sh: &run.source };
+    let _shd = fx::StopOnDrop { sh: &run.shadow };
+
+    assert_eq!(
+        run.ch(&format!(
+            "SELECT groupArray((id, n)) FROM (SELECT * {LIVE} ORDER BY id)"
+        )),
+        "[(1,7),(2,7)]",
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn attached_partition_maps_columns_by_name() {
     if !fx::tools::requirements_available() {
         return;
