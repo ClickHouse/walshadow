@@ -358,17 +358,20 @@ pub struct BootstrapSettings {
 /// Where external TOAST values live.
 ///
 /// `Clickhouse` mirrors every chunk into a per-relation `ReplacingMergeTree`
-/// keyed by physical tuple location. `Shadow` reads PostgreSQL TOAST heaps and
-/// writes no chunks. `Disabled` keeps no store. Values can still be restored
-/// from chunks in the same transaction's WAL. Other values become NULL, or
-/// target type's default when not Nullable, and increment
+/// keyed by physical tuple location. `Local` keeps the same TID-keyed history
+/// in an append-only log under `local_dir`. `Shadow` reads PostgreSQL TOAST
+/// heaps and writes no chunks. `Disabled` keeps no store. Values can still be
+/// restored from chunks in the same transaction's WAL. Other values become
+/// NULL, or target type's default when not Nullable, and increment
 /// `toast_values_filled_default`. Switching mode requires fresh bootstrap
-/// because each mode stores different history. See `plans/shadow_toast.md`
+/// because each mode stores different history, except `shadow` or
+/// `clickhouse` to `local` through `new_mode`. See `plans/shadow_toast.md`
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToastMode {
     #[default]
     Clickhouse,
+    Local,
     Shadow,
     Disabled,
 }
@@ -376,6 +379,11 @@ pub enum ToastMode {
 impl ToastMode {
     pub fn is_shadow(self) -> bool {
         matches!(self, ToastMode::Shadow)
+    }
+
+    /// Mirror decoded chunks into a store walshadow owns
+    pub fn mirrors_chunks(self) -> bool {
+        matches!(self, ToastMode::Clickhouse | ToastMode::Local)
     }
 }
 
@@ -396,6 +404,12 @@ pub struct ToastSettings {
     pub connections: Option<NonZeroUsize>,
     #[serde(default)]
     pub mode: ToastMode,
+    /// Mode to migrate to while `mode` still serves reads. Only `local` under
+    /// `shadow` or `clickhouse`: walshadow fills the local store and reports
+    /// when it caught up
+    pub new_mode: Option<ToastMode>,
+    /// Local store directory, `<spill-dir>/toast` when unset
+    pub local_dir: Option<std::path::PathBuf>,
     /// Start speculative TOAST reads before planning
     pub read_ahead: Option<bool>,
     /// Hold source vacuum horizon for shadow reads, default true
@@ -405,6 +419,27 @@ pub struct ToastSettings {
 impl ToastSettings {
     pub fn pins_source_horizon(&self) -> bool {
         self.mode.is_shadow() && self.source_horizon_pin.unwrap_or(true)
+    }
+
+    /// Shadow or ClickHouse serves reads while the local store fills
+    pub fn migrates_to_local(&self) -> bool {
+        matches!(self.mode, ToastMode::Shadow | ToastMode::Clickhouse)
+            && self.new_mode == Some(ToastMode::Local)
+    }
+
+    /// Whether this process reads or fills the local store
+    pub fn uses_local(&self) -> bool {
+        self.mode == ToastMode::Local || self.migrates_to_local()
+    }
+
+    fn validate(&self) -> Result<(), EmitterError> {
+        if self.new_mode.is_none() || self.migrates_to_local() {
+            return Ok(());
+        }
+        Err(EmitterError::Config(
+            "`toast.new_mode` takes only \"local\", under `mode = \"shadow\"` or \"clickhouse\""
+                .into(),
+        ))
     }
 }
 
@@ -1208,6 +1243,7 @@ impl EmitterConfig {
             out.backup = Some(parse_backup(bk)?);
         }
         out.bootstrap = doc.bootstrap;
+        doc.toast.validate()?;
         out.toast = doc.toast;
         let mut buckets = doc.database;
         if let Some(db) = buckets.keys().next()
@@ -2742,5 +2778,32 @@ mod tests {
         assert_eq!(rule("m").partition_by.as_deref(), Some("toYYYYMM(ts)"));
         assert_eq!(rule("m").system.leaf.as_deref(), Some(""));
         assert_eq!(rule("m_*").route, Some(PartitionRoute::Self_));
+    }
+
+    #[test]
+    fn shadow_and_clickhouse_migrate_only_to_local() {
+        let parse = |toast: &str| EmitterConfig::from_toml_str(&format!("[toast]\n{toast}\n"));
+        let migrate = parse("mode = \"shadow\"\nnew_mode = \"local\"\nlocal_dir = \"/x\"")
+            .unwrap()
+            .toast;
+        assert!(migrate.migrates_to_local() && migrate.uses_local());
+        assert_eq!(
+            migrate.local_dir.as_deref(),
+            Some(std::path::Path::new("/x"))
+        );
+        let local = parse("mode = \"local\"").unwrap().toast;
+        assert!(local.uses_local() && !local.migrates_to_local());
+        assert!(local.mode.mirrors_chunks() && !local.mode.is_shadow());
+        assert!(!parse("mode = \"shadow\"").unwrap().toast.uses_local());
+        let from_ch = parse("new_mode = \"local\"").unwrap().toast;
+        assert!(from_ch.migrates_to_local() && from_ch.uses_local());
+        for bad in [
+            "mode = \"local\"\nnew_mode = \"local\"",
+            "mode = \"shadow\"\nnew_mode = \"clickhouse\"",
+            "mode = \"disabled\"\nnew_mode = \"local\"",
+        ] {
+            let err = parse(bad).expect_err(bad).to_string();
+            assert!(err.contains("new_mode"), "{bad}: {err}");
+        }
     }
 }

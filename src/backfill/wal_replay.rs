@@ -371,6 +371,10 @@ impl WalReplaySink {
     pub async fn segment_boundary(&mut self) -> std::result::Result<u64, SinkError> {
         self.flush_pending().await?;
         self.flush_rows().await?;
+        self.resolver
+            .sync_store()
+            .await
+            .map_err(SinkError::ctx("sync TOAST store"))?;
         Ok(self.seqs.next())
     }
 
@@ -388,8 +392,7 @@ impl WalReplaySink {
 
     /// Flush pending rows and finish replay
     pub async fn finish(mut self) -> std::result::Result<ReplayStats, SinkError> {
-        self.flush_pending().await?;
-        self.flush_rows().await?;
+        self.segment_boundary().await?;
         Ok(self.stats())
     }
 

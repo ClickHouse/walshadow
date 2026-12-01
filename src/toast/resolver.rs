@@ -71,6 +71,8 @@ pub enum ChunkStoreError {
     /// Backend is read-only
     #[error("toast store shadow is read-only, refused {0}")]
     ReadOnly(&'static str),
+    #[error("toast store local: {0}")]
+    Local(String),
 }
 
 #[derive(Debug, Error)]
@@ -374,9 +376,17 @@ pub trait ChunkStore: Send + Sync {
     fn accepts_writes(&self) -> bool {
         false
     }
+    /// Whether fetches read the rows puts wrote, so a miss is a gap
+    fn reads_own_writes(&self) -> bool {
+        self.accepts_writes()
+    }
     /// Replay emits byte-identical rows at equal key and version
     async fn put(&self, _rows: &[ToastRow]) -> Result<(), ChunkStoreError> {
         Err(ChunkStoreError::ReadOnly("put"))
+    }
+    /// Persist completed puts before recording resumable backfill progress
+    async fn sync(&self) -> Result<(), ChunkStoreError> {
+        Ok(())
     }
     /// Assemble newest live row per sequence at `max_lsn` against each
     /// pointer's stored size (`va_extsize`) over one mirror's
@@ -432,6 +442,15 @@ pub trait ChunkStore: Send + Sync {
         _toast_relid: u32,
     ) -> Result<(), ChunkStoreError> {
         Err(ChunkStoreError::ReadOnly("truncate_mirror"))
+    }
+    /// TRUNCATE at its WAL position. Versioned stores preserve older reads
+    async fn truncate_mirror_at(
+        &self,
+        db_oid: u32,
+        toast_relid: u32,
+        _lsn: u64,
+    ) -> Result<(), ChunkStoreError> {
+        self.truncate_mirror(db_oid, toast_relid).await
     }
     /// Rewrite-generation residual deaths `O - B`: tombstone at `commit_lsn`
     /// every TID live as of `marker_lsn` (generation's `XLOG_SMGR_CREATE`)
@@ -614,6 +633,15 @@ struct ChState {
 pub fn mirror_table_name(db_oid: u32, toast_relid: u32) -> String {
     format!("pg_toast_{db_oid}_{toast_relid}")
 }
+
+/// `(db_oid, toast_relid)` of a [`mirror_table_name`]
+pub fn parse_mirror_name(name: &str) -> Option<(u32, u32)> {
+    let (db, rel) = name.strip_prefix("pg_toast_")?.split_once('_')?;
+    Some((db.parse().ok()?, rel.parse().ok()?))
+}
+
+/// Mirror row version `(blkno, offnum, _lsn)` a scan resumes after
+pub type ScanKey = (u32, u16, u64);
 
 /// Store TOAST rows by TID in a separate ClickHouse mirror per source database relation
 ///
@@ -926,6 +954,114 @@ impl ClickHouseChunkStore {
             e => ChunkStoreError::Clickhouse(e.to_string()),
         })
     }
+
+    /// Mirrors in the destination database
+    pub async fn mirrors(&self) -> Result<Vec<(u32, u32)>, ChunkStoreError> {
+        let sql = "SELECT name FROM system.tables \
+                   WHERE database = currentDatabase() AND startsWith(name, 'pg_toast_')";
+        let mut state = self.slot().await;
+        self.query_locked(
+            &mut state,
+            sql,
+            &QueryOpts::new(),
+            |block, out: &mut Vec<_>| {
+                if block.n_rows() == 0 {
+                    return Ok(());
+                }
+                let (ends, data) = scan_strings(block, 0)?;
+                let mut start = 0;
+                for &end in ends {
+                    let name = std::str::from_utf8(&data[start..end as usize]).ok();
+                    out.extend(name.and_then(parse_mirror_name));
+                    start = end as usize;
+                }
+                Ok(())
+            },
+        )
+        .await
+        .map_err(|e| ChunkStoreError::Clickhouse(e.to_string()))
+    }
+
+    /// Up to `limit` rows of one mirror past `after`, every version and
+    /// tombstone in `(blkno, offnum, _lsn)` order. Absent mirror reads empty
+    pub async fn scan(
+        &self,
+        db_oid: u32,
+        toast_relid: u32,
+        after: Option<ScanKey>,
+        limit: usize,
+    ) -> Result<Vec<ToastRow>, ChunkStoreError> {
+        let table = self.toast_table(db_oid, toast_relid);
+        // Leading `blkno` bound lets the primary key skip scanned granules
+        let past = after.map_or_else(String::new, |(b, o, l)| {
+            format!("WHERE `blkno` >= {b} AND (`blkno`, `offnum`, `_lsn`) > ({b}, {o}, {l})\n")
+        });
+        let sql = format!(
+            "SELECT `blkno`, `offnum`, `chunk_id`, `chunk_seq`, `chunk_data`, `_lsn`\n\
+             FROM {table}\n{past}ORDER BY `blkno`, `offnum`, `_lsn` LIMIT {limit}"
+        );
+        let mut state = self.slot().await;
+        let rows = self
+            .query_locked(&mut state, &sql, &QueryOpts::new(), |block, out| {
+                read_scan_block(block, db_oid, toast_relid, out)
+            })
+            .await;
+        match rows {
+            Err(e) if is_missing_mirror(&e) => Ok(Vec::new()),
+            rows => rows.map_err(|e| ChunkStoreError::Clickhouse(e.to_string())),
+        }
+    }
+}
+
+fn scan_shape(column: usize) -> EmitterError {
+    EmitterError::Type(format!("toast scan: column {column} has the wrong type"))
+}
+
+fn scan_strings(block: &Block, column: usize) -> Result<(&[u64], &[u8]), EmitterError> {
+    block
+        .column(column)
+        .and_then(|c| c.string())
+        .ok_or_else(|| scan_shape(column))
+}
+
+/// Columns in [`ClickHouseChunkStore::scan`] order
+fn read_scan_block(
+    block: &Block,
+    db_oid: u32,
+    toast_relid: u32,
+    out: &mut Vec<ToastRow>,
+) -> Result<(), EmitterError> {
+    if block.n_rows() == 0 {
+        return Ok(());
+    }
+    let fixed = |i: usize, width: usize| match block.column(i).and_then(|c| c.fixed()) {
+        Some((w, bytes)) if w == width => Ok(bytes),
+        _ => Err(scan_shape(i)),
+    };
+    let (blkno, offnum, chunk_id, chunk_seq, lsn) = (
+        fixed(0, 4)?,
+        fixed(1, 2)?,
+        fixed(2, 4)?,
+        fixed(3, 4)?,
+        fixed(5, 8)?,
+    );
+    let (ends, data) = scan_strings(block, 4)?;
+    let word = |b: &[u8], i: usize| u32::from_le_bytes(b[i * 4..][..4].try_into().unwrap());
+    let mut start = 0;
+    for (i, &end) in ends.iter().enumerate() {
+        out.push(ToastRow {
+            db_oid,
+            toast_relid,
+            blkno: word(blkno, i),
+            offnum: u16::from_le_bytes(offnum[i * 2..][..2].try_into().unwrap()),
+            chunk_id: word(chunk_id, i),
+            chunk_seq: word(chunk_seq, i),
+            chunk_data: Bytes::copy_from_slice(&data[start..end as usize]),
+            lsn: u64::from_le_bytes(lsn[i * 8..][..8].try_into().unwrap()),
+        });
+        start = end as usize;
+    }
+    Ok(())
 }
 
 fn is_missing_mirror(error: &EmitterError) -> bool {
@@ -1306,7 +1442,8 @@ impl ToastResolver {
 
     /// Build resolver without a bridge
     ///
-    /// Disabled mode keeps no store, other modes use ClickHouse mirror
+    /// Disabled mode keeps no store, other modes use ClickHouse mirror.
+    /// [`Self::for_mode`] builds `local` and `shadow` stores
     pub fn from_config(dest: Arc<crate::config::DestEmitter>, stats: Arc<EmitterStats>) -> Self {
         let emitter = dest.current();
         let store: Option<Arc<dyn ChunkStore>> = match emitter.toast.mode {
@@ -1646,6 +1783,11 @@ impl ToastResolver {
         self.store.as_ref().is_some_and(|s| s.accepts_writes())
     }
 
+    /// Whether fetches read back chunks this resolver stores
+    pub fn reads_own_chunks(&self) -> bool {
+        self.store.as_ref().is_some_and(|s| s.reads_own_writes())
+    }
+
     pub fn put_limit_reached(&self, rows: usize, bytes: usize) -> bool {
         rows >= self.put_batch_rows || bytes >= self.put_batch_bytes
     }
@@ -1831,6 +1973,13 @@ impl ToastResolver {
         self.flush_locked(&mut pending).await
     }
 
+    pub(crate) async fn sync_store(&self) -> Result<(), ChunkStoreError> {
+        if let Some(store) = &self.store {
+            store.sync().await?;
+        }
+        Ok(())
+    }
+
     async fn flush_locked(&self, pending: &mut PendingMirror) -> Result<(), ChunkStoreError> {
         if let Some(e) = &pending.failed {
             return Err(ChunkStoreError::Clickhouse(e.clone()));
@@ -1868,13 +2017,18 @@ impl ToastResolver {
         &self,
         db_oid: u32,
         toast_relid: u32,
+        lsn: Option<u64>,
         metric: &AtomicU64,
     ) -> Result<(), ChunkStoreError> {
         let Some(store) = &self.store.as_ref().filter(|s| s.accepts_writes()) else {
             return Ok(());
         };
         self.flush_mirror().await?;
-        store.truncate_mirror(db_oid, toast_relid).await?;
+        if let Some(lsn) = lsn {
+            store.truncate_mirror_at(db_oid, toast_relid, lsn).await?;
+        } else {
+            store.truncate_mirror(db_oid, toast_relid).await?;
+        }
         metric.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
@@ -1885,8 +2039,28 @@ impl ToastResolver {
         db_oid: u32,
         toast_relid: u32,
     ) -> Result<(), ChunkStoreError> {
-        self.clear_mirror(db_oid, toast_relid, &self.stats.toast_mirror_truncates)
-            .await
+        self.clear_mirror(
+            db_oid,
+            toast_relid,
+            None,
+            &self.stats.toast_mirror_truncates,
+        )
+        .await
+    }
+
+    pub async fn truncate_mirror_at(
+        &self,
+        db_oid: u32,
+        toast_relid: u32,
+        lsn: u64,
+    ) -> Result<(), ChunkStoreError> {
+        self.clear_mirror(
+            db_oid,
+            toast_relid,
+            Some(lsn),
+            &self.stats.toast_mirror_truncates,
+        )
+        .await
     }
 
     /// Empty retired mirror without dropping it, no-op without store
@@ -1895,7 +2069,7 @@ impl ToastResolver {
         db_oid: u32,
         toast_relid: u32,
     ) -> Result<(), ChunkStoreError> {
-        self.clear_mirror(db_oid, toast_relid, &self.stats.toast_mirror_retires)
+        self.clear_mirror(db_oid, toast_relid, None, &self.stats.toast_mirror_retires)
             .await
     }
 
@@ -1987,10 +2161,11 @@ impl ChunkPuts {
         Ok(())
     }
 
-    /// Every pushed row stored
+    /// Every pushed row durable
     pub async fn flush(&mut self) -> Result<(), ChunkStoreError> {
         self.submit().await?;
-        self.join().await
+        self.join().await?;
+        self.resolver.sync_store().await
     }
 
     async fn submit(&mut self) -> Result<(), ChunkStoreError> {
@@ -3107,6 +3282,17 @@ mod tests {
                 e < 0.15,
                 "fp {CHUNK_ID_INDEX_FP} admits {e:.3} of granules at {n} ids",
             );
+        }
+    }
+
+    #[test]
+    fn mirror_names_parse_back() {
+        assert_eq!(
+            parse_mirror_name(&mirror_table_name(5, 16401)),
+            Some((5, 16401))
+        );
+        for bad in ["t", "pg_toast_5", "pg_toast_x_1", "pg_toast_1_y"] {
+            assert_eq!(parse_mirror_name(bad), None, "{bad}");
         }
     }
 

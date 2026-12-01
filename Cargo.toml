@@ -130,6 +130,10 @@ harness = false
 name = "array_encode"
 harness = false
 
+[[bench]]
+name = "toastdb"
+harness = false
+
 [dev-dependencies]
 walshadow = { path = ".", features = ["test-support"] }
 # Pre-main tracing subscriber for tests

@@ -270,10 +270,25 @@ pub(crate) async fn run_bootstrap(
     let mut running_shadow: Option<OwnedShadow> = None;
     let shadow_toast_bridge = walshadow::toast::shadow_store::LateBridge::default();
     // Shadow starts before backup WAL processing needs value lookups, so the
-    // store reads through a cell this frame binds later
-    let boot_dest = ch_config
+    // store reads through a cell this frame binds later. A migration to the
+    // local store restarts once live streaming begins
+    let mut toastdb = ch_config
         .as_ref()
-        .map(|cfg| walshadow::config::DestEmitter::new(Arc::new(cfg.clone()), None));
+        .map(|cfg| walshadow::toastdb::open_configured(&cfg.toast))
+        .transpose()
+        .context("bootstrap: open toastdb")?
+        .flatten();
+    let migrating = ch_config
+        .as_ref()
+        .is_some_and(|cfg| cfg.toast.migrates_to_local());
+    if let Some(db) = toastdb.take_if(|_| migrating) {
+        db.clear().context("bootstrap: void toast migration")?;
+    }
+    let boot_dest = ch_config.as_ref().map(|cfg| {
+        let mut cfg = cfg.clone();
+        cfg.toast.new_mode = None;
+        walshadow::config::DestEmitter::new(Arc::new(cfg), None)
+    });
     let resolver = match (&ch_config, &boot_dest) {
         (Some(cfg), Some(dest)) => ToastResolver::for_mode(
             dest.clone(),
@@ -402,6 +417,17 @@ pub(crate) async fn run_bootstrap(
     .context("prepare shadow data dir for bootstrap")?;
     let resume =
         bootstrap_marker::resumable_extraction(&shadow_data_dir, marker.backup_name.as_deref())?;
+    if let Some(db) = &toastdb {
+        if let Some(done) = &resume {
+            let extracted = done
+                .toastdb
+                .context("bootstrap: extracted backup has no toastdb checkpoint")?;
+            db.check_extracted(extracted.store, extracted.bytes)
+                .context("bootstrap: validate extracted toastdb")?;
+        } else {
+            db.reset().context("bootstrap: reset toastdb")?;
+        }
+    }
 
     // Sample window floor before BASE_BACKUP
     let source_ident = feed
@@ -785,11 +811,25 @@ pub(crate) async fn run_bootstrap(
                     });
                 }
             }
+            let extracted = if let Some(db) = &toastdb {
+                Some(bootstrap_marker::ToastdbExtracted {
+                    store: db
+                        .id()?
+                        .context("bootstrap: extracted toastdb has no identity")?,
+                    bytes: db
+                        .sync()
+                        .await
+                        .context("bootstrap: sync extracted toastdb")?,
+                })
+            } else {
+                None
+            };
             bootstrap_marker::ExtractedCheckpoint {
                 backup_name,
                 start_lsn: outcome.start.start_lsn,
                 end_lsn: outcome.end.end_lsn,
                 timeline: outcome.start.timeline,
+                toastdb: extracted,
                 deferred_spools,
                 handback_spools,
             }
@@ -1185,6 +1225,21 @@ pub(crate) async fn run_bootstrap(
         timeline: outcome.start.timeline,
         open_floor,
     };
+    if let Some(db) = &toastdb {
+        let history =
+            walshadow::transition::load_boot_history(feed, source_ident.timeline, handoff.timeline)
+                .await?;
+        let source = walshadow::manifest::SourceIdentity {
+            system_id: source_ident.system_id,
+            timeline: handoff.timeline,
+            timeline_begin: walshadow::pos::Pos::new(
+                history.begin_of(handoff.timeline).unwrap_or(0),
+            ),
+        };
+        db.cover(&source, walshadow::pos::Pos::new(handoff.end_lsn))
+            .await
+            .context("bootstrap: cover toastdb before handoff")?;
+    }
     BootstrapMarker::hand_off(&shadow_data_dir, handoff, recorded).await?;
     #[cfg(feature = "test-support")]
     walshadow::crash_test::hit_now(walshadow::crash_test::Point::BootstrapHandoff);

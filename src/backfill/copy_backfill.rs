@@ -92,7 +92,6 @@ use crate::emit::pipeline::fatal::Fatal;
 use crate::emit::pipeline::tail::OwnedTail;
 use crate::emit::route::{Routing, freeze_routes, routing};
 use crate::emit::stats::EmitterStats;
-use crate::emitter_config::ToastMode;
 use crate::mapping::{InitialLoadMode, MappingHandle, TableTarget};
 use crate::ops::oracle::Oracle;
 use crate::pg::{current_wal_lsn, quote_ident};
@@ -698,12 +697,41 @@ pub async fn copy_toast_into(
     else {
         return Ok(0);
     };
-    let toast_relid: u32 = row.get(0);
-    let (nsp, rel): (String, String) = (row.get(1), row.get(2));
+    let heap = ToastHeap {
+        db_oid: desc.rfn.db_node,
+        toast_relid: row.get(0),
+        nsp: row.get(1),
+        rel: row.get(2),
+    };
+    copy_toast_heap(client, resolver, &heap, &desc.rel_name, lsn).await
+}
+
+/// TOAST heap named in source catalog
+pub struct ToastHeap {
+    pub db_oid: u32,
+    pub toast_relid: u32,
+    pub nsp: String,
+    pub rel: String,
+}
+
+/// [`copy_toast_into`] for a resolved heap, `owner` names it in errors
+pub async fn copy_toast_heap(
+    client: &tokio_postgres::Client,
+    resolver: &ToastResolver,
+    heap: &ToastHeap,
+    owner: &(dyn std::fmt::Display + Sync),
+    lsn: u64,
+) -> anyhow::Result<u64> {
+    let ToastHeap {
+        db_oid,
+        toast_relid,
+        nsp,
+        rel,
+    } = heap;
     let sql = format!(
         "COPY (SELECT ctid, chunk_id, chunk_seq, chunk_data FROM {}.{}) TO STDOUT (FORMAT binary)",
-        quote_ident(&nsp),
-        quote_ident(&rel),
+        quote_ident(nsp),
+        quote_ident(rel),
     );
     let copy = match client.copy_out(&sql).await {
         Err(e) if e.code() == Some(&tokio_postgres::error::SqlState::INSUFFICIENT_PRIVILEGE) => {
@@ -711,7 +739,7 @@ pub async fn copy_toast_into(
                 "backfill: source role cannot read {nsp}.{rel} of {}: seeding the chunk mirror \
                  needs USAGE on schema pg_toast and SELECT on its TOAST heaps; grant \
                  pg_read_all_data to the source role: {e}",
-                desc.rel_name,
+                owner,
             )
         }
         copy => copy.context("backfill: TOAST COPY out")?,
@@ -729,8 +757,8 @@ pub async fn copy_toast_into(
         };
         let tid = fixed::<6>(field(0)?, "ctid").map_err(anyhow::Error::msg)?;
         puts.push(ToastRow {
-            db_oid: desc.rfn.db_node,
-            toast_relid,
+            db_oid: *db_oid,
+            toast_relid: *toast_relid,
             blkno: u32::from_be_bytes(tid[..4].try_into().expect("4 bytes")),
             offnum: u16::from_be_bytes(tid[4..].try_into().expect("2 bytes")),
             chunk_id: u32::from_be_bytes(fixed(field(1)?, "chunk_id").map_err(anyhow::Error::msg)?),
@@ -1980,11 +2008,11 @@ impl CopyBackfiller {
     }
 
     /// Copy the TOAST heap into the chunk mirror once per load, in
-    /// `clickhouse` value mode only: shadow mode reads values from shadow,
-    /// disabled mode keeps none
+    /// `clickhouse` and `local` value modes only: shadow mode reads values
+    /// from shadow, disabled mode keeps none
     async fn seed_toast(&self, desc: &RelDescriptor, s_lsn: Pos<Snapshot>) -> anyhow::Result<()> {
         let emitter = self.dest.current();
-        if emitter.toast.mode != ToastMode::Clickhouse || desc.toast_oid == 0 {
+        if !emitter.toast.mode.mirrors_chunks() || desc.toast_oid == 0 {
             return Ok(());
         }
         let seeded = {
@@ -1998,7 +2026,8 @@ impl CopyBackfiller {
         if seeded {
             return Ok(());
         }
-        let resolver = ToastResolver::from_config(self.dest.clone(), self.stats.clone());
+        let resolver = ToastResolver::for_mode(self.dest.clone(), self.stats.clone(), None)
+            .map_err(anyhow::Error::msg)?;
         let client = self.open_copy_client().await?;
         let chunks = copy_toast_into(&client, &resolver, desc, s_lsn.get()).await?;
         tracing::info!(

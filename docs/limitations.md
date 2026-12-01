@@ -191,6 +191,23 @@ transaction ID assigned when that record was written. Newer chunks increment
 whether complete or partial. Sampling at 1 MiB WAL intervals and frozen `xmin`
 values can hide reuse, so passing this check does not prove a value is original
 
+### Local value mode
+
+`[toast] mode = "local"` follows mirror semantics, including generation
+ambiguity during backup described above. Differences:
+
+- **Store is required data.** Losing `local_dir` loses values. Recovery
+  requires a fresh bootstrap
+- **Versions drop at the resolved floor.** Reads below the persisted floor can
+  miss an older version, where a ClickHouse mirror could still hold it until
+  a merge
+- **Migration from shadow is one-way.** Local mode stops replaying TOAST heaps
+  into shadow, so returning to `shadow` requires a fresh bootstrap. The
+  migration copies TOAST heaps from source, not shadow
+- **Migration from ClickHouse is one-way.** Local mode stops writing the
+  mirror, so returning to `clickhouse` requires a fresh bootstrap. The
+  migration copies mirror rows as merges left them
+
 ## Not an HA system
 
 walshadow consumes PostgreSQL failover decisions, it does not make them. It

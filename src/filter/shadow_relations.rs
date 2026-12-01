@@ -28,6 +28,11 @@ impl ShadowHeld {
         self.0.lock().expect("shadow held poisoned").contains(&rel)
     }
 
+    pub fn nodes(&self) -> Vec<RelFileNode> {
+        let held = self.0.lock().expect("shadow held poisoned");
+        held.iter().copied().collect()
+    }
+
     fn insert(&self, rel: RelFileNode) {
         self.0.lock().expect("shadow held poisoned").insert(rel);
     }

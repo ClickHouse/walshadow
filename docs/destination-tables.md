@@ -370,8 +370,8 @@ that do not allow NULL
 Values stored externally by PostgreSQL need persistent chunk history when
 references predate replication window. Default `[toast] mode = "clickhouse"`
 stores TOAST chunks in ClickHouse mirrors for reconstruction across bootstrap
-and restarts; see [value mode](configuration.md#value-mode) for `shadow` and
-`disabled`. Other `[toast]` settings control
+and restarts; see [value mode](configuration.md#value-mode) for `local`,
+`shadow` and `disabled`. Other `[toast]` settings control
 [buffering and connections](configuration.md#toast-buffering)
 
 Each TOAST relation in a source database gets its own mirror in `[ch] database`,
