@@ -23,6 +23,7 @@
 #include "postgres.h"
 
 #include "access/genam.h"
+#include "access/heaptoast.h"
 #include "access/htup_details.h"
 #include "access/stratnum.h"
 #include "access/table.h"
@@ -46,73 +47,92 @@
 #define WS_FETCH_HDR_BYTES 9
 
 /*
- * Assemble one value's chunk run, appending
- * `[result:u8][newest xmin:u32][len:u32][stored bytes]` to `out`.
+ * Read stored bytes [offset, offset + len) of one value of `size` bytes,
+ * appending `[result:u8][newest xmin:u32][len:u32][stored bytes]` to `out`.
  *
- * Accept only consecutive chunk_seq values starting at zero and exact expected
- * size, matching mirror validation. Same checks reject partially pruned runs
- * and interleaved generations under reused IDs. Include newest xmin to detect
- * replacements these checks cannot distinguish.
+ * Range lets a value larger than one response cross in several requests.
+ * Chunks must be dense and sized as toast_save_datum writes them, the same
+ * check heap_fetch_toast_slice makes (PG `src/backend/access/heap/heaptoast.c`).
+ * Range ending at value end scans past last chunk, so an over-long run under a
+ * reused ID mismatches. Include newest xmin to detect replacements these checks
+ * cannot distinguish.
  *
- * Chunks append in place until run breaks or passes expected size, so caller's
- * pre-sized buffer never grows, even when a reused ID's newer generation is
- * larger. Length keeps counting so a mismatch reports full assembled size
+ * Mismatch length is value position where scanned run ended
  */
 static void
-ws_fetch_one(
+ws_fetch_range(
     Relation toastrel,
     Relation toastidx,
     Snapshot snap,
     Oid value_id,
-    uint32 expected,
+    uint32 size,
+    uint32 offset,
+    uint32 len,
     StringInfo out
 ) {
-    ScanKeyData toastkey;
-    SysScanDesc toastscan;
-    HeapTuple ttup;
-    TupleDesc tupdesc = RelationGetDescr(toastrel);
-    int hdr           = out->len;
-    int end;
-    int32 nchunks        = 0;
-    uint32 got           = 0;
-    bool dense           = true;
-    TransactionId newest = InvalidTransactionId;
-    uint8 result;
+    /* -1 when size is zero, so every chunk is past the end */
+    int32 last  = size == 0 ? -1 : (int32)((size - 1) / TOAST_MAX_CHUNK_SIZE);
+    int32 first = (int32)(offset / TOAST_MAX_CHUNK_SIZE);
+    bool tail   = offset + len == size;
+    int32 stop  = tail ? last : (int32)((offset + len - 1) / TOAST_MAX_CHUNK_SIZE);
+    int hdr     = out->len;
 
     appendStringInfoSpaces(out, WS_FETCH_HDR_BYTES);
+    ScanKeyData keys[3];
+    int nkeys = 1;
     ScanKeyInit(
-        &toastkey,
+        &keys[0],
         (AttrNumber)WS_TOAST_ATT_ID,
         BTEqualStrategyNumber,
         F_OIDEQ,
         ObjectIdGetDatum(value_id)
     );
-    toastscan = systable_beginscan_ordered(toastrel, toastidx, snap, 1, &toastkey);
+    if (first > 0) {
+        ScanKeyInit(
+            &keys[nkeys++],
+            (AttrNumber)WS_TOAST_ATT_SEQ,
+            BTGreaterEqualStrategyNumber,
+            F_INT4GE,
+            Int32GetDatum(first)
+        );
+    }
+    if (!tail) {
+        ScanKeyInit(
+            &keys[nkeys++],
+            (AttrNumber)WS_TOAST_ATT_SEQ,
+            BTLessEqualStrategyNumber,
+            F_INT4LE,
+            Int32GetDatum(stop)
+        );
+    }
+    TupleDesc tupdesc    = RelationGetDescr(toastrel);
+    int32 next           = first;
+    uint64 pos           = (uint64)first * TOAST_MAX_CHUNK_SIZE;
+    bool dense           = true;
+    TransactionId newest = InvalidTransactionId;
+    SysScanDesc toastscan =
+        systable_beginscan_ordered(toastrel, toastidx, snap, nkeys, keys);
+    HeapTuple ttup;
     while ((ttup = systable_getnext_ordered(toastscan, ForwardScanDirection)) != NULL) {
-        Datum d;
-        bool isnull;
-        int32 seq;
-        TransactionId xmin;
-        Pointer chunk;
-        int32 chunksize;
-        char* chunkdata;
-
         /* TOAST columns are NOT NULL, see catalog/toasting.c */
-        d = heap_getattr(ttup, WS_TOAST_ATT_SEQ, tupdesc, &isnull);
+        bool isnull;
+        int32 seq =
+            DatumGetInt32(heap_getattr(ttup, WS_TOAST_ATT_SEQ, tupdesc, &isnull));
         Assert(!isnull);
-        seq = DatumGetInt32(d);
 
         /* Frozen and bootstrap xmin cannot date chunks, report zero */
-        xmin = HeapTupleHeaderGetXmin(ttup->t_data);
+        TransactionId xmin = HeapTupleHeaderGetXmin(ttup->t_data);
         if (TransactionIdIsNormal(xmin) &&
             (!TransactionIdIsValid(newest) || TransactionIdFollows(xmin, newest))) {
             newest = xmin;
         }
 
-        d = heap_getattr(ttup, WS_TOAST_ATT_DATA, tupdesc, &isnull);
+        Pointer chunk =
+            DatumGetPointer(heap_getattr(ttup, WS_TOAST_ATT_DATA, tupdesc, &isnull));
         Assert(!isnull);
-        chunk = DatumGetPointer(d);
-        /* Same three cases as heap_fetch_toast_slice (access/heap/heaptoast.c) */
+        /* Same three cases as heap_fetch_toast_slice */
+        int32 chunksize;
+        char* chunkdata;
         if (!VARATT_IS_EXTENDED(chunk)) {
             chunksize = VARSIZE(chunk) - VARHDRSZ;
             chunkdata = VARDATA(chunk);
@@ -132,31 +152,37 @@ ws_fetch_one(
             );
         }
 
-        if (seq != nchunks) {
+        if (seq != next || seq > last ||
+            chunksize != (seq < last
+                              ? (int32)TOAST_MAX_CHUNK_SIZE
+                              : (int32)(size - (uint32)last * TOAST_MAX_CHUNK_SIZE))) {
             dense = false;
         }
-        nchunks++;
-        got += (uint32)chunksize;
-        if (dense && got <= expected) {
-            appendBinaryStringInfo(out, chunkdata, chunksize);
+        if (dense) {
+            uint64 lo = Max(pos, offset);
+            uint64 hi = Min(pos + (uint64)chunksize, (uint64)offset + len);
+            appendBinaryStringInfo(out, chunkdata + (lo - pos), (int)(hi - lo));
         }
+        next++;
+        pos += (uint64)chunksize;
     }
     systable_endscan_ordered(toastscan);
 
-    if (nchunks == 0) {
+    uint8 result;
+    if (next == first) {
         result = WS_FETCH_MISSING;
-    } else if (!dense || got != expected) {
+    } else if (!dense || next != stop + 1) {
         result = WS_FETCH_MISMATCH;
     } else {
         result = WS_FETCH_OK;
     }
 
-    /* Report assembled length on failure, include bytes only on success */
-    end      = out->len;
+    /* Report scanned position on failure, include bytes only on success */
+    int end  = out->len;
     out->len = hdr;
     pq_writeint8(out, result);
     pq_writeint32(out, (uint32)newest);
-    pq_writeint32(out, got);
+    pq_writeint32(out, result == WS_FETCH_OK ? len : (uint32)pos);
     if (result == WS_FETCH_OK) {
         out->len = end;
     }
@@ -167,16 +193,6 @@ ws_handle_fetch_toast(StringInfo req, StringInfo resp) {
     uint64 min_replay_lsn = pq_getmsgint64(req);
     Oid toast_relid       = (Oid)pq_getmsgint(req, 4);
     uint32 nvalues        = pq_getmsgint(req, 4);
-    Oid* ids;
-    uint32* sizes;
-    Relation toastrel;
-    Relation* toastidxs;
-    int num_indexes;
-    int validIndex;
-    SnapshotData snap = { 0 };
-    uint64 replay_lsn;
-    Size want = 0;
-    uint32 i;
 
     if (nvalues == 0 || nvalues > WS_MAX_FETCH_VALUES) {
         ereport(
@@ -190,13 +206,32 @@ ws_handle_fetch_toast(StringInfo req, StringInfo resp) {
         );
     }
 
-    ids   = palloc_array(Oid, nvalues);
-    sizes = palloc_array(uint32, nvalues);
-    for (i = 0; i < nvalues; i++) {
-        ids[i]   = (Oid)pq_getmsgint(req, 4);
-        sizes[i] = pq_getmsgint(req, 4);
+    Oid* ids        = palloc_array(Oid, nvalues);
+    uint32* sizes   = palloc_array(uint32, nvalues);
+    uint32* offsets = palloc_array(uint32, nvalues);
+    uint32* lens    = palloc_array(uint32, nvalues);
+    Size want       = 0;
+    for (uint32 i = 0; i < nvalues; i++) {
+        ids[i]     = (Oid)pq_getmsgint(req, 4);
+        sizes[i]   = pq_getmsgint(req, 4);
+        offsets[i] = pq_getmsgint(req, 4);
+        lens[i]    = pq_getmsgint(req, 4);
+        /* Only an empty value has an empty range */
+        if (offsets[i] > sizes[i] || lens[i] > sizes[i] - offsets[i] ||
+            (lens[i] == 0 && sizes[i] != 0)) {
+            ereport(
+                ERROR,
+                (errcode(ERRCODE_PROTOCOL_VIOLATION),
+                 errmsg(
+                     "walshadow fetch of bytes %u+%u from a %u byte value",
+                     offsets[i],
+                     lens[i],
+                     sizes[i]
+                 ))
+            );
+        }
         /* Reject oversized batch before reads or StringInfo allocation */
-        want += sizes[i];
+        want += lens[i];
         if (want > WS_MAX_RESPONSE_BYTES) {
             ereport(
                 ERROR,
@@ -215,7 +250,7 @@ ws_handle_fetch_toast(StringInfo req, StringInfo resp) {
      * Caller's bound is minimum replay position. Chunks precede referring
      * record, so replay only needs to reach that record.
      */
-    replay_lsn = (uint64)GetXLogReplayRecPtr(NULL);
+    uint64 replay_lsn = (uint64)GetXLogReplayRecPtr(NULL);
     if (min_replay_lsn != 0 && replay_lsn < min_replay_lsn) {
         ereport(
             ERROR,
@@ -233,7 +268,7 @@ ws_handle_fetch_toast(StringInfo req, StringInfo resp) {
      * no reclamation fence delays DROP TABLE. Report each value as missing,
      * matching behavior after replayed TRUNCATE
      */
-    toastrel = try_table_open(toast_relid, AccessShareLock);
+    Relation toastrel = try_table_open(toast_relid, AccessShareLock);
     if (toastrel == NULL) {
         ereport(
             LOG,
@@ -245,14 +280,16 @@ ws_handle_fetch_toast(StringInfo req, StringInfo resp) {
         );
         pq_sendbyte(resp, WS_STATUS_OK);
         pq_sendint32(resp, nvalues);
-        for (i = 0; i < nvalues; i++) {
+        for (uint32 i = 0; i < nvalues; i++) {
             pq_sendbyte(resp, WS_FETCH_MISSING);
             pq_sendint32(resp, 0);
             pq_sendint32(resp, 0);
         }
         return;
     }
-    validIndex =
+    Relation* toastidxs;
+    int num_indexes;
+    int validIndex =
         toast_open_indexes(toastrel, AccessShareLock, &toastidxs, &num_indexes);
 
     /*
@@ -260,14 +297,23 @@ ws_handle_fetch_toast(StringInfo req, StringInfo resp) {
      * InitToastSnapshot. Zero lsn and whenTaken disable PostgreSQL 16
      * old-snapshot check
      */
-    snap.snapshot_type = SNAPSHOT_TOAST;
+    SnapshotData snap = { .snapshot_type = SNAPSHOT_TOAST };
 
     /* Error mid-scan is safe, ws_dispatch resets resp before reporting */
     pq_sendbyte(resp, WS_STATUS_OK);
     pq_sendint32(resp, nvalues);
     enlargeStringInfo(resp, (int)(want + WS_FETCH_HDR_BYTES * nvalues));
-    for (i = 0; i < nvalues; i++) {
-        ws_fetch_one(toastrel, toastidxs[validIndex], &snap, ids[i], sizes[i], resp);
+    for (uint32 i = 0; i < nvalues; i++) {
+        ws_fetch_range(
+            toastrel,
+            toastidxs[validIndex],
+            &snap,
+            ids[i],
+            sizes[i],
+            offsets[i],
+            lens[i],
+            resp
+        );
     }
 
     toast_close_indexes(toastidxs, num_indexes, AccessShareLock);

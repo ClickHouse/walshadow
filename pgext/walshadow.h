@@ -8,7 +8,7 @@
 
 /* Bumped when a request or response layout changes, or when an op's reading
  * of an unchanged layout changes */
-#define WS_PROTO_VERSION 8
+#define WS_PROTO_VERSION 9
 /* Bumped when any catalog projection changes shape */
 #define WS_PROJECTION_VERSION 3
 
@@ -26,7 +26,7 @@
 /* chunks found, but sequence or total size does not match pointer */
 #define WS_FETCH_MISMATCH 0x02
 
-/* Maximum values sharing one FETCH_TOAST replay bound */
+/* Maximum value ranges sharing one FETCH_TOAST replay bound */
 #define WS_MAX_FETCH_VALUES 1024
 
 /* response status byte */

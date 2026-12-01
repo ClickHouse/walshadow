@@ -461,6 +461,50 @@ async fn fetch_refuses_malformed_requests() {
     ));
 }
 
+/// A value larger than one response crosses in ranges, whose ends need not
+/// fall on chunk edges
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ranges_read_any_slice_of_a_value() {
+    use walshadow::bridge::ToastRange;
+    if !pgext::tools::pg_available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let pg = start_pg(&tmp, ports::reserve_port(), &tmp.path().join("archive"));
+    let bridge = dial(pg.shadow().bridge_socket().unwrap()).await;
+    let sql = connect_sql(pg.shadow()).await;
+    let v = seed_value(&sql, "t_range", "repeat('0123456789abcdefg', 14000)", true).await;
+    let n = v.extsize;
+
+    let ranges: Vec<ToastRange> = [(0, 1000), (5000, 3000), (n - 10, 10), (0, n)]
+        .into_iter()
+        .map(|(offset, len)| ToastRange {
+            value_id: v.value_id,
+            size: n,
+            offset,
+            len,
+        })
+        .collect();
+    let got = bridge
+        .fetch_toast_ranges(v.toast_relid, &ranges, 0)
+        .await
+        .expect("range fetch");
+    for (r, c) in ranges.iter().zip(got) {
+        let want = &v.raw.as_bytes()[r.offset..r.offset + r.len];
+        assert_eq!(c.value, FetchedValue::Assembled(want.to_vec()), "{r:?}");
+    }
+
+    let gone = ToastRange {
+        value_id: v.value_id.wrapping_add(7919),
+        ..ranges[1]
+    };
+    let got = bridge
+        .fetch_toast_ranges(v.toast_relid, &[gone], 0)
+        .await
+        .expect("absent id is a per-range result");
+    assert_eq!(got[0].value, FetchedValue::Missing);
+}
+
 /// Toast columns are PLAIN storage, so PostgreSQL only ever writes plain
 /// 4-byte chunk headers. The reader still takes the other two shapes the way
 /// heap_fetch_toast_slice does: a short header reads, a compressed one is
@@ -497,15 +541,26 @@ async fn planted_chunk_headers_short_reads_compressed_refuses() {
 
     // Ids the toast relation never allocated
     let short_id = 4_000_000_000;
-    exec(&sql, &plant(short_id, 0, "hello", false)).await;
-    exec(&sql, &plant(short_id, 1, "world", false)).await;
+    exec(&sql, &plant(short_id, 0, "helloworld", false)).await;
     let got = bridge
         .fetch_toast(v.toast_relid, &[(short_id, 10)], 0)
         .await
-        .expect("short chunks assemble")
+        .expect("short chunk assembles")
         .pop()
         .unwrap();
     assert_eq!(got.value, FetchedValue::Assembled(b"helloworld".to_vec()));
+
+    // Only a run's last chunk may be shorter than TOAST_MAX_CHUNK_SIZE
+    let ragged_id = short_id + 2;
+    exec(&sql, &plant(ragged_id, 0, "hello", false)).await;
+    exec(&sql, &plant(ragged_id, 1, "world", false)).await;
+    let got = bridge
+        .fetch_toast(v.toast_relid, &[(ragged_id, 10)], 0)
+        .await
+        .expect("ragged run is a per-value result")
+        .pop()
+        .unwrap();
+    assert_eq!(got.value, FetchedValue::Mismatch { got: 10 });
 
     let bad_id = short_id + 1;
     exec(&sql, &plant(bad_id, 0, "xyz", true)).await;
@@ -559,16 +614,14 @@ async fn chunks_younger_than_the_ceiling_read_as_a_later_generation() {
 
     let before = current_xid(&sql).await;
     let reissued = 4_000_000_000;
-    for (seq, part) in ["hello", "world"].iter().enumerate() {
-        exec(
-            &sql,
-            &format!(
-                "SELECT ws_test_plant_toast_chunk({}, {reissued}, {seq}, '{part}'::bytea, false)",
-                v.toast_relid
-            ),
-        )
-        .await;
-    }
+    exec(
+        &sql,
+        &format!(
+            "SELECT ws_test_plant_toast_chunk({}, {reissued}, 0, 'helloworld'::bytea, false)",
+            v.toast_relid
+        ),
+    )
+    .await;
     let after = current_xid(&sql).await;
 
     // The extension reports when the chunks were written, nothing more

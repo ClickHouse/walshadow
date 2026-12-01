@@ -154,9 +154,6 @@ ws_reconstruct_datum(const WsNativeCol* col, const char* body, uint32 len) {
 /* Attribute defaults carry typinput text, not on-disk bodies */
 static Datum
 ws_input_datum(WsNativeCol* col, const char* body, uint32 len) {
-    char* s = pnstrdup(body, len);
-    Datum val;
-
     if (!col->infn_ready) {
         Oid infunc;
 
@@ -164,7 +161,8 @@ ws_input_datum(WsNativeCol* col, const char* body, uint32 len) {
         fmgr_info_cxt(infunc, &col->infn, CurrentMemoryContext);
         col->infn_ready = true;
     }
-    val = InputFunctionCall(&col->infn, s, col->ioparam, col->source_typmod);
+    char* s   = pnstrdup(body, len);
+    Datum val = InputFunctionCall(&col->infn, s, col->ioparam, col->source_typmod);
     pfree(s);
     return val;
 }
@@ -172,9 +170,6 @@ ws_input_datum(WsNativeCol* col, const char* body, uint32 len) {
 /* COPY fields carry typsend bytes, typreceive must consume all of them */
 static Datum
 ws_receive_datum(WsNativeCol* col, const char* body, uint32 len) {
-    StringInfoData buf;
-    Datum val;
-
     if (!col->recvfn_ready) {
         Oid recvfunc;
 
@@ -183,13 +178,14 @@ ws_receive_datum(WsNativeCol* col, const char* body, uint32 len) {
         col->recvfn_ready = true;
     }
     /* Receive functions expect a writable, NUL-terminated buffer */
-    buf.data = (char*)palloc(len + 1);
+    StringInfoData buf = {
+        .data   = (char*)palloc(len + 1),
+        .len    = (int)len,
+        .maxlen = (int)len + 1,
+    };
     memcpy(buf.data, body, len);
     buf.data[len] = '\0';
-    buf.len       = (int)len;
-    buf.maxlen    = (int)len + 1;
-    buf.cursor    = 0;
-    val =
+    Datum val =
         ReceiveFunctionCall(&col->recvfn, &buf, col->recv_ioparam, col->source_typmod);
     if (buf.cursor != buf.len) {
         ereport(
@@ -210,14 +206,14 @@ ws_receive_datum(WsNativeCol* col, const char* body, uint32 len) {
 static bool
 ws_find_hstore_expander(Oid source_oid, Oid* out) {
     Oid ext = getExtensionOfObject(TypeRelationId, source_oid);
-    CatCList* list;
-    Oid found  = InvalidOid;
-    int nfound = 0;
 
     if (!OidIsValid(ext)) {
         return false;
     }
-    list = SearchSysCacheList1(PROCNAMEARGSNSP, CStringGetDatum(WS_HSTORE_EXPANDER));
+    Oid found  = InvalidOid;
+    int nfound = 0;
+    CatCList* list =
+        SearchSysCacheList1(PROCNAMEARGSNSP, CStringGetDatum(WS_HSTORE_EXPANDER));
     for (int i = 0; i < list->n_members; i++) {
         HeapTuple tup     = &list->members[i]->tuple;
         Form_pg_proc form = (Form_pg_proc)GETSTRUCT(tup);
@@ -243,13 +239,13 @@ static void
 ws_resolve_expander(WsNativeCol* col) {
     const chc_type* root = col->type;
     chc_kind kind;
-    Oid funcid;
 
     while ((kind = chc_type_kind(root)) == CHC_NULLABLE ||
            kind == CHC_LOW_CARDINALITY) {
         root = chc_type_child(root, 0);
     }
 
+    Oid funcid;
     if (kind == CHC_MAP && ws_find_hstore_expander(col->source_oid, &funcid)) {
         fmgr_info_cxt(funcid, &col->expander, CurrentMemoryContext);
     }
@@ -305,10 +301,6 @@ ws_append_default(pgch_writer* w, size_t col, const WsNativeCol* c) {
 static void
 ws_append_cell(pgch_writer* w, size_t col, WsNativeCol* c, StringInfo req) {
     uint8 tag = pq_getmsgbyte(req);
-    const char* body;
-    uint32 len;
-    Datum val;
-    Oid valtype = c->source_oid;
 
     if (tag == WS_CELL_DEFAULT) {
         ws_append_default(w, col, c);
@@ -330,7 +322,7 @@ ws_append_cell(pgch_writer* w, size_t col, WsNativeCol* c, StringInfo req) {
         );
     }
 
-    len = pq_getmsgint(req, 4);
+    uint32 len = pq_getmsgint(req, 4);
     if (len > (uint32)(req->len - req->cursor)) {
         ereport(
             ERROR,
@@ -338,7 +330,7 @@ ws_append_cell(pgch_writer* w, size_t col, WsNativeCol* c, StringInfo req) {
              errmsg("walshadow cell length %u past end of request", len))
         );
     }
-    body = pq_getmsgbytes(req, (int)len);
+    const char* body = pq_getmsgbytes(req, (int)len);
 
     if (tag == WS_CELL_LITERAL) {
         /* Literal bypasses source type conversion */
@@ -347,6 +339,7 @@ ws_append_cell(pgch_writer* w, size_t col, WsNativeCol* c, StringInfo req) {
         );
         return;
     }
+    Datum val;
     switch (tag) {
     case WS_CELL_DISK_RAW:
         val = ws_reconstruct_datum(c, body, len);
@@ -358,7 +351,8 @@ ws_append_cell(pgch_writer* w, size_t col, WsNativeCol* c, StringInfo req) {
         val = ws_input_datum(c, body, len);
         break;
     }
-    val = ws_expand(c, val, &valtype);
+    Oid valtype = c->source_oid;
+    val         = ws_expand(c, val, &valtype);
     pgch_append_datum(w, col, val, valtype, false);
 }
 
@@ -366,15 +360,6 @@ void
 ws_handle_encode_native(StringInfo req, StringInfo resp) {
     uint32 n_rows = pq_getmsgint(req, 4);
     uint32 n_cols = pq_getmsgint(req, 4);
-    WsNativeCol* cols;
-    pgch_col* decls;
-    pgch_writer* w;
-    WsCellContext cellctx      = { NULL, 0, 0 };
-    pgch_checkpoint checkpoint = { 0 };
-    ErrorContextCallback errcb;
-    WsRespIo rio;
-    chc_block_opts opts = { 0 };
-    chc_err err         = { 0 };
 
     if (n_rows == 0 || n_cols == 0) {
         ereport(
@@ -400,17 +385,17 @@ ws_handle_encode_native(StringInfo req, StringInfo resp) {
         );
     }
 
-    cols  = (WsNativeCol*)palloc0(sizeof(WsNativeCol) * n_cols);
-    decls = (pgch_col*)palloc0(sizeof(pgch_col) * n_cols);
+    WsNativeCol* cols = (WsNativeCol*)palloc0(sizeof(WsNativeCol) * n_cols);
+    pgch_col* decls   = (pgch_col*)palloc0(sizeof(pgch_col) * n_cols);
+    chc_err err       = { 0 };
     for (uint32 i = 0; i < n_cols; i++) {
         WsNativeCol* c = &cols[i];
-        const char* type_name;
-        int type_len;
 
         c->source_oid    = (Oid)pq_getmsgint(req, 4);
         c->source_typmod = (int32)pq_getmsgint(req, 4);
         c->name          = ws_get_lenstr(req, &c->name_len);
-        type_name        = ws_get_lenstr(req, &type_len);
+        int type_len;
+        const char* type_name = ws_get_lenstr(req, &type_len);
         if (c->name_len == 0 || type_len == 0) {
             ereport(
                 ERROR,
@@ -434,16 +419,19 @@ ws_handle_encode_native(StringInfo req, StringInfo resp) {
         decls[i].type     = c->type;
     }
 
-    w = pgch_writer_new(CurrentMemoryContext, decls, n_cols);
+    pgch_writer* w = pgch_writer_new(CurrentMemoryContext, decls, n_cols);
     /* CH forbids Nullable(Array) and Nullable(Map), default both to empty */
     pgch_writer_set_null_array(w, PGCH_NULL_ARRAY_EMPTY);
 
     /* n_cols is non-zero, so the callback always has a column to name */
-    cellctx.col         = &cols[0];
-    errcb.callback      = ws_cell_errcontext;
-    errcb.arg           = &cellctx;
-    errcb.previous      = error_context_stack;
-    error_context_stack = &errcb;
+    WsCellContext cellctx      = { .col = &cols[0] };
+    ErrorContextCallback errcb = {
+        .previous = error_context_stack,
+        .callback = ws_cell_errcontext,
+        .arg      = &cellctx,
+    };
+    error_context_stack        = &errcb;
+    pgch_checkpoint checkpoint = { 0 };
     for (uint32 r = 0; r < n_rows; r++) {
         MemoryContext rowctx = CurrentMemoryContext;
 
@@ -473,11 +461,11 @@ ws_handle_encode_native(StringInfo req, StringInfo resp) {
 
     /* Block occupies response remainder */
     pq_sendbyte(resp, WS_STATUS_OK);
-    rio.io.ud           = &rio;
-    rio.io.read         = NULL;
-    rio.io.write        = ws_resp_write;
-    rio.io.check_cancel = NULL;
-    rio.out             = resp;
+    WsRespIo rio = {
+        .io  = { .ud = &rio, .write = ws_resp_write },
+        .out = resp,
+    };
+    chc_block_opts opts = { 0 };
     if (chc_block_write(&rio.io, pgch_writer_build(w), &opts, &err) != CHC_OK) {
         pgch_raise(&err, ERRCODE_FDW_ERROR, "block write: ", NULL);
     }

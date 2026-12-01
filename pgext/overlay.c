@@ -108,10 +108,9 @@ ws_put_name(StringInfo out, const NameData* n) {
 static void
 ws_put_bytes_hex(StringInfo out, const unsigned char* bytes, int len) {
     static const char hexdig[] = "0123456789abcdef";
-    int i;
 
     pq_sendint32(out, (uint32)len * 2);
-    for (i = 0; i < len; i++) {
+    for (int i = 0; i < len; i++) {
         char pair[2] = {
             hexdig[(bytes[i] >> 4) & 0x0F],
             hexdig[bytes[i] & 0x0F],
@@ -204,14 +203,11 @@ ws_tuple_visible(
     bool rel_scoped,
     WsScanStats* stats
 ) {
-    TransactionId xmin;
-    TransactionId xmax;
-
     if (HeapTupleHeaderXminInvalid(th)) {
         return false;
     }
 
-    xmin = HeapTupleHeaderGetXmin(th);
+    TransactionId xmin = HeapTupleHeaderGetXmin(th);
     if (!HeapTupleHeaderXminFrozen(th) && !HeapTupleHeaderXminCommitted(th)) {
         if (TransactionIdIsInProgress(xmin)) {
             if (!ws_xid_is_ours(xmin, top, rel_scoped, stats)) {
@@ -227,8 +223,9 @@ ws_tuple_visible(
         return true;
     }
 
-    xmax = (th->t_infomask & HEAP_XMAX_IS_MULTI) ? HeapTupleHeaderGetUpdateXid(th)
-                                                 : HeapTupleHeaderGetRawXmax(th);
+    TransactionId xmax = (th->t_infomask & HEAP_XMAX_IS_MULTI)
+                             ? HeapTupleHeaderGetUpdateXid(th)
+                             : HeapTupleHeaderGetRawXmax(th);
     if (!TransactionIdIsValid(xmax)) {
         return true;
     }
@@ -279,10 +276,8 @@ ws_emit_attribute(StringInfo out, HeapTuple tup, TupleDesc desc) {
     if (!f->atthasmissing) {
         ws_put_null(out);
     } else {
-        Datum d;
         bool isnull;
-
-        d = heap_getattr(tup, Anum_pg_attribute_attmissingval, desc, &isnull);
+        Datum d = heap_getattr(tup, Anum_pg_attribute_attmissingval, desc, &isnull);
         if (isnull) {
             ws_put_null(out);
         } else {
@@ -420,11 +415,8 @@ ws_scan_emit(
     StringInfo out,
     WsScanStats* stats
 ) {
-    SysScanDesc scan;
     ScanKeyData skey[2];
     int nkeys = 0;
-    HeapTuple tup;
-    TupleDesc desc = RelationGetDescr(rel);
 
     if (rel_scoped) {
         ScanKeyInit(
@@ -450,7 +442,8 @@ ws_scan_emit(
         );
     }
 
-    scan = systable_beginscan(
+    TupleDesc desc   = RelationGetDescr(rel);
+    SysScanDesc scan = systable_beginscan(
         rel,
         rel_scoped ? plan->indexid : InvalidOid,
         rel_scoped,
@@ -458,6 +451,7 @@ ws_scan_emit(
         nkeys,
         skey
     );
+    HeapTuple tup;
     while (HeapTupleIsValid(tup = systable_getnext(scan))) {
         stats->scanned++;
         if (!ws_tuple_visible(tup->t_data, top, rel_scoped, stats)) {
@@ -498,12 +492,8 @@ ws_scan_emit_lockfree(
     StringInfo out,
     WsScanStats* stats
 ) {
-    SysScanDesc scan;
     ScanKeyData skey[1];
     int nkeys = 0;
-    HeapTuple tup;
-    TupleDesc desc = RelationGetDescr(rel);
-    bool scoped    = nsorted > 0;
 
     if (plan->min_attnum != 0) {
         ScanKeyInit(
@@ -515,7 +505,11 @@ ws_scan_emit_lockfree(
         );
     }
 
-    scan = systable_beginscan(rel, InvalidOid, false, SnapshotAny, nkeys, skey);
+    TupleDesc desc = RelationGetDescr(rel);
+    bool scoped    = nsorted > 0;
+    SysScanDesc scan =
+        systable_beginscan(rel, InvalidOid, false, SnapshotAny, nkeys, skey);
+    HeapTuple tup;
     while (HeapTupleIsValid(tup = systable_getnext(scan))) {
         if (scoped) {
             bool isnull;
@@ -551,10 +545,6 @@ ws_overlay_scan(
     WsScanStats* stats
 ) {
     WsCatalogPlan plan;
-    bool rel_scoped;
-    bool locked;
-    Relation rel;
-
     if (!ws_catalog_plan(cat, &plan)) {
         ereport(
             ERROR,
@@ -567,7 +557,7 @@ ws_overlay_scan(
     /* An empty oid list is the whole catalog, which is the only mode
      * pg_namespace and pg_type have. The lock argument comes with the list, so
      * losing the list loses the argument too */
-    rel_scoped = AttributeNumberIsValid(plan.keyattno) && noids > 0;
+    bool rel_scoped = AttributeNumberIsValid(plan.keyattno) && noids > 0;
 
     /*
      * See WsScanLock. A caller that named a replay position never waits here:
@@ -577,6 +567,7 @@ ws_overlay_scan(
      * be where replay is, which is what holds these pages still — together
      * with the shadow being read-only, so no local backend can write either.
      */
+    bool locked;
     if (lock == WS_SCAN_LOCK_WAIT) {
         LockRelationOid(plan.relid, AccessShareLock);
         locked = true;
@@ -605,7 +596,7 @@ ws_overlay_scan(
             );
         }
     }
-    rel = table_open(plan.relid, NoLock);
+    Relation rel = table_open(plan.relid, NoLock);
 
     if (!locked) {
         Oid* sorted = NULL;
@@ -619,9 +610,7 @@ ws_overlay_scan(
             rel, &plan, sorted, rel_scoped ? noids : 0, top, out, stats
         );
     } else if (rel_scoped) {
-        int i;
-
-        for (i = 0; i < noids; i++) {
+        for (int i = 0; i < noids; i++) {
             ws_scan_emit(rel, &plan, oids[i], top, true, out, stats);
         }
     } else {

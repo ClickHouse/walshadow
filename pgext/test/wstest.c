@@ -57,12 +57,6 @@ ws_test_plant_toast_chunk(PG_FUNCTION_ARGS)
 	bool		compressed = PG_GETARG_BOOL(4);
 	Size		len = VARSIZE_ANY_EXHDR(payload);
 	struct varlena *chunk;
-	Relation	toastrel;
-	Relation   *toastidxs;
-	int			num_indexes;
-	Datum		values[3];
-	bool		isnull[3] = {false, false, false};
-	HeapTuple	tup;
 
 	if (compressed)
 	{
@@ -79,13 +73,17 @@ ws_test_plant_toast_chunk(PG_FUNCTION_ARGS)
 		memcpy(VARDATA_SHORT(chunk), VARDATA_ANY(payload), len);
 	}
 
-	toastrel = table_open(toastrelid, RowExclusiveLock);
+	Relation	toastrel = table_open(toastrelid, RowExclusiveLock);
+	Relation   *toastidxs;
+	int			num_indexes;
+
 	toast_open_indexes(toastrel, RowExclusiveLock, &toastidxs, &num_indexes);
 
-	values[0] = ObjectIdGetDatum(valueid);
-	values[1] = Int32GetDatum(seq);
-	values[2] = PointerGetDatum(chunk);
-	tup = heap_form_tuple(RelationGetDescr(toastrel), values, isnull);
+	Datum		values[3] = {
+		ObjectIdGetDatum(valueid), Int32GetDatum(seq), PointerGetDatum(chunk),
+	};
+	bool		isnull[3] = {false, false, false};
+	HeapTuple	tup = heap_form_tuple(RelationGetDescr(toastrel), values, isnull);
 	simple_heap_insert(toastrel, tup);
 	for (int i = 0; i < num_indexes; i++)
 		index_insert(toastidxs[i], values, isnull, &tup->t_self, toastrel,

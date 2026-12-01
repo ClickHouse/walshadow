@@ -3,6 +3,7 @@
 #
 #   make -C pgext/test
 MODULES = wstest
+PG_CFLAGS = -Wno-declaration-after-statement
 PG_CONFIG ?= pg_config
 PGXS := $(shell $(PG_CONFIG) --pgxs)
 include $(PGXS)
