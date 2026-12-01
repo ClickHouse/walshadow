@@ -24,7 +24,7 @@ use crate::atomic_stats::Histogram;
 use crate::toast::fetched::FetchedValue;
 
 /// Frame and op layouts. Must equal `WS_PROTO_VERSION` in `pgext/walshadow.h`
-pub const PROTO_VERSION: u32 = 8;
+pub const PROTO_VERSION: u32 = 9;
 /// Catalog column plans. Must equal `WS_PROJECTION_VERSION`
 pub const PROJECTION_VERSION: u32 = 3;
 
@@ -238,7 +238,27 @@ impl NativeResponse<'_> {
     }
 }
 
-/// One value's chunk run as shadow holds it now
+/// Stored bytes `[offset, offset + len)` of a value of `size` bytes
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ToastRange {
+    pub value_id: u32,
+    pub size: usize,
+    pub offset: usize,
+    pub len: usize,
+}
+
+impl ToastRange {
+    pub fn whole(value_id: u32, size: usize) -> Self {
+        Self {
+            value_id,
+            size,
+            offset: 0,
+            len: size,
+        }
+    }
+}
+
+/// One value range as shadow holds it now
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FetchedChunks {
     pub value: FetchedValue,
@@ -424,17 +444,33 @@ impl Bridge {
 
     /// Read stored TOAST chunks from one shadow relation in one round trip.
     /// `values` contains unique `(value_id, expected stored size)` pairs;
-    /// results come back one per value, in request order.
+    /// results come back one per value, in request order
+    pub async fn fetch_toast(
+        &self,
+        toast_relid: u32,
+        values: &[(u32, usize)],
+        min_replay_lsn: u64,
+    ) -> Result<Vec<FetchedChunks>, BridgeError> {
+        let ranges: Vec<ToastRange> = values
+            .iter()
+            .map(|&(id, size)| ToastRange::whole(id, size))
+            .collect();
+        self.fetch_toast_ranges(toast_relid, &ranges, min_replay_lsn)
+            .await
+    }
+
+    /// Results come back one per range, in request order. Mismatch reports
+    /// value position where chunk run broke.
     ///
     /// `min_replay_lsn` is minimum replay position. Value chunks precede
     /// referring record, so replay only needs to reach referrer. Returned bytes
     /// remain compressed for daemon to decode.
     ///
     /// Include newest chunk `xmin` for comparison with shadow store's xid ceiling
-    pub async fn fetch_toast(
+    pub async fn fetch_toast_ranges(
         &self,
         toast_relid: u32,
-        values: &[(u32, usize)],
+        values: &[ToastRange],
         min_replay_lsn: u64,
     ) -> Result<Vec<FetchedChunks>, BridgeError> {
         if values.is_empty() || values.len() > MAX_FETCH_VALUES {
@@ -443,13 +479,14 @@ impl Bridge {
                 values.len()
             )));
         }
-        let mut frame = request_frame(16 + values.len() * 8);
+        let mut frame = request_frame(16 + values.len() * 16);
         frame.extend_from_slice(&min_replay_lsn.to_be_bytes());
         frame.extend_from_slice(&toast_relid.to_be_bytes());
         frame.extend_from_slice(&(values.len() as u32).to_be_bytes());
-        for &(id, expected) in values {
-            frame.extend_from_slice(&id.to_be_bytes());
-            frame.extend_from_slice(&(expected as u32).to_be_bytes());
+        for r in values {
+            for field in [r.value_id as usize, r.size, r.offset, r.len] {
+                frame.extend_from_slice(&(field as u32).to_be_bytes());
+            }
         }
 
         let body = self.call(Op::FetchToast, frame).await?;

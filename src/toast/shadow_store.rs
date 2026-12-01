@@ -16,12 +16,12 @@ use async_trait::async_trait;
 
 use crate::config::DestEmitter;
 use crate::emit::stats::EmitterStats;
-use crate::ops::bridge::{Bridge, BridgeError, FetchedChunks, MAX_FETCH_VALUES};
+use crate::ops::bridge::{Bridge, BridgeError, FetchedChunks, MAX_FETCH_VALUES, ToastRange};
 use crate::toast::fetched::FetchedValue;
 use crate::toast::xid_ceiling::{XidCeiling, follows};
 use crate::toast::{ChunkStore, ChunkStoreError, ToastResolver};
 
-/// Round-trip payload target. Always allow one value even when it exceeds limit
+/// Round-trip payload cap, a larger value spans requests
 const FETCH_REQUEST_BYTES: usize = 64 << 20;
 
 /// Poll cadence while waiting for shadow replay to cover a read. Reads ahead
@@ -235,11 +235,15 @@ async fn read_values(
     ceiling: u32,
 ) -> Result<Vec<FetchedValue>, BridgeError> {
     let mut out = Vec::with_capacity(values.len());
-    for slice in request_slices(values) {
-        let got = bridge.fetch_toast(toast_relid, slice, floor).await?;
-        out.extend(got.into_iter().map(|c| judge(c, ceiling)));
+    for ranges in request_ranges(values, FETCH_REQUEST_BYTES) {
+        let got = bridge
+            .fetch_toast_ranges(toast_relid, &ranges, floor)
+            .await?;
+        for (range, part) in ranges.into_iter().zip(got) {
+            join(&mut out, range, part);
+        }
     }
-    Ok(out)
+    Ok(out.into_iter().map(|c| judge(c, ceiling)).collect())
 }
 
 /// Detect reused IDs from chunks newer than referring record
@@ -253,26 +257,65 @@ fn judge(c: FetchedChunks, ceiling: u32) -> FetchedValue {
     }
 }
 
-/// Split at first wire limit, always include at least one value
-fn request_slices(values: &[(u32, usize)]) -> impl Iterator<Item = &[(u32, usize)]> {
-    let mut rest = values;
-    std::iter::from_fn(move || {
-        if rest.is_empty() {
-            return None;
-        }
-        let mut n = 0;
-        let mut bytes = 0usize;
-        while n < rest.len() && n < MAX_FETCH_VALUES {
-            bytes += rest[n].1;
-            n += 1;
-            if bytes >= FETCH_REQUEST_BYTES {
+/// Fill each request to `cap` bytes, splitting a value at request boundary
+fn request_ranges(values: &[(u32, usize)], cap: usize) -> Vec<Vec<ToastRange>> {
+    let mut requests = Vec::new();
+    let mut cur = Vec::new();
+    let mut room = cap;
+    for &(value_id, size) in values {
+        let mut offset = 0;
+        loop {
+            if room == 0 || cur.len() == MAX_FETCH_VALUES {
+                requests.push(std::mem::take(&mut cur));
+                room = cap;
+            }
+            let len = (size - offset).min(room);
+            cur.push(ToastRange {
+                value_id,
+                size,
+                offset,
+                len,
+            });
+            offset += len;
+            room -= len;
+            if offset == size {
                 break;
             }
         }
-        let (head, tail) = rest.split_at(n);
-        rest = tail;
-        Some(head)
-    })
+    }
+    if !cur.is_empty() {
+        requests.push(cur);
+    }
+    requests
+}
+
+/// Append a range that starts a value, or extend value it continues.
+/// A value's chunks share one inserting xid, so differing nonzero xmins mean
+/// ID reuse between requests
+fn join(out: &mut Vec<FetchedChunks>, range: ToastRange, mut part: FetchedChunks) {
+    let Some(head) = out.last_mut().filter(|_| range.offset > 0) else {
+        if let FetchedValue::Assembled(bytes) = &mut part.value {
+            bytes.reserve_exact(range.size - bytes.len());
+        }
+        out.push(part);
+        return;
+    };
+    let FetchedValue::Assembled(bytes) = &mut head.value else {
+        return;
+    };
+    let reused = head.xmin != 0 && part.xmin != 0 && head.xmin != part.xmin;
+    if part.xmin != 0 && (head.xmin == 0 || follows(part.xmin, head.xmin)) {
+        head.xmin = part.xmin;
+    }
+    let got = match part.value {
+        FetchedValue::Assembled(more) if !reused => {
+            bytes.extend_from_slice(&more);
+            return;
+        }
+        FetchedValue::Mismatch { got } => got,
+        _ => range.offset,
+    };
+    head.value = FetchedValue::Mismatch { got };
 }
 
 impl ToastResolver {
@@ -470,25 +513,93 @@ mod tests {
     }
 
     #[test]
-    fn slices_respect_both_caps_and_never_drop_a_value() {
+    fn ranges_fill_each_request_and_cover_every_byte() {
         let many: Vec<(u32, usize)> = (0..MAX_FETCH_VALUES as u32 * 2 + 7)
             .map(|i| (i, 1))
             .collect();
-        let slices: Vec<_> = request_slices(&many).collect();
-        assert_eq!(slices.len(), 3);
-        assert_eq!(slices[0].len(), MAX_FETCH_VALUES);
-        assert_eq!(slices[2].len(), 7);
+        let requests = request_ranges(&many, usize::MAX);
+        let lens: Vec<usize> = requests.iter().map(Vec::len).collect();
+        assert_eq!(lens, [MAX_FETCH_VALUES, MAX_FETCH_VALUES, 7]);
+
+        let r = |value_id, size, offset, len| ToastRange {
+            value_id,
+            size,
+            offset,
+            len,
+        };
         assert_eq!(
-            slices.iter().map(|s| s.len()).sum::<usize>(),
-            many.len(),
-            "every value ends up in exactly one request"
+            request_ranges(&[(1, 3), (2, 10), (3, 2), (4, 0)], 4),
+            vec![
+                vec![r(1, 3, 0, 3), r(2, 10, 0, 1)],
+                vec![r(2, 10, 1, 4)],
+                vec![r(2, 10, 5, 4)],
+                vec![r(2, 10, 9, 1), r(3, 2, 0, 2), r(4, 0, 0, 0)],
+            ],
+        );
+        assert!(request_ranges(&[], 4).is_empty());
+    }
+
+    #[test]
+    fn ranges_join_back_into_values() {
+        let r = |offset, len| ToastRange {
+            value_id: 1,
+            size: 6,
+            offset,
+            len,
+        };
+        let part = |value, xmin| FetchedChunks { value, xmin };
+        let bytes = |b: &[u8]| FetchedValue::Assembled(b.to_vec());
+        let joined = |parts: Vec<(ToastRange, FetchedChunks)>| {
+            let mut out = Vec::new();
+            for (range, part) in parts {
+                join(&mut out, range, part);
+            }
+            out
+        };
+
+        let whole = joined(vec![
+            (r(0, 2), part(bytes(b"ab"), 0)),
+            (r(2, 2), part(bytes(b"cd"), 7)),
+            (r(4, 2), part(bytes(b"ef"), 0)),
+        ]);
+        assert_eq!(whole, vec![part(bytes(b"abcdef"), 7)], "frozen pages agree");
+        assert!(
+            matches!(&whole[0].value, FetchedValue::Assembled(b) if b.capacity() == 6),
+            "first range reserves whole value",
         );
 
-        // Send oversized value alone
-        let huge = [(1u32, FETCH_REQUEST_BYTES * 4), (2, 8)];
-        let slices: Vec<_> = request_slices(&huge).collect();
-        assert_eq!(slices, vec![&huge[..1], &huge[1..]]);
-
-        assert_eq!(request_slices(&[]).count(), 0);
+        assert_eq!(
+            joined(vec![
+                (r(0, 3), part(bytes(b"abc"), 7)),
+                (r(3, 3), part(bytes(b"def"), 8))
+            ]),
+            vec![part(FetchedValue::Mismatch { got: 3 }, 8)],
+            "reused id between requests",
+        );
+        assert_eq!(
+            joined(vec![
+                (r(0, 3), part(bytes(b"abc"), 7)),
+                (r(3, 3), part(FetchedValue::Missing, 0))
+            ]),
+            vec![part(FetchedValue::Mismatch { got: 3 }, 7)],
+            "tail reclaimed between requests",
+        );
+        assert_eq!(
+            joined(vec![
+                (r(0, 2), part(bytes(b"ab"), 7)),
+                (r(2, 2), part(FetchedValue::Mismatch { got: 5 }, 7)),
+                (r(4, 2), part(bytes(b"ef"), 7)),
+            ]),
+            vec![part(FetchedValue::Mismatch { got: 5 }, 7)],
+            "later ranges of a broken value are dropped",
+        );
+        assert_eq!(
+            joined(vec![
+                (r(0, 3), part(FetchedValue::Missing, 0)),
+                (r(3, 3), part(bytes(b"def"), 7)),
+                (r(0, 6), part(bytes(b"uvwxyz"), 0)),
+            ]),
+            vec![part(FetchedValue::Missing, 0), part(bytes(b"uvwxyz"), 0)],
+        );
     }
 }

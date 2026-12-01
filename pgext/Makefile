@@ -25,6 +25,9 @@ PGCH_DIR = pg-clickhouse-c
 PG_CPPFLAGS = -isystem $(PGCH_DIR) -isystem $(PGCH_DIR)/clickhouse-c \
 	-DPGCH_MSG_PREFIX='"walshadow oracle: "'
 
+# PGXS warns on C99 mixed declarations, which pgext uses
+PG_CFLAGS = -Wno-declaration-after-statement
+
 ifeq ($(COVERAGE),1)
 PG_CFLAGS += --coverage -fprofile-abs-path
 SHLIB_LINK += --coverage

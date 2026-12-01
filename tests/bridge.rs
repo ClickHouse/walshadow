@@ -1191,15 +1191,14 @@ async fn bridge_fetch_toast_refuses_malformed_frames() {
     let mut raw = UnixStream::connect(&path).expect("raw connect");
 
     // `[op][min_replay_lsn:u64][toast_relid:u32][nvalues:u32]`
-    // then `[value_id:u32][expected:u32]` per value
-    let frame = |nvalues: u32, values: &[(u32, u32)]| {
+    // then `[value_id:u32][size:u32][offset:u32][len:u32]` per range
+    let frame = |nvalues: u32, values: &[[u32; 4]]| {
         let mut body = vec![0x05u8];
         body.extend_from_slice(&0u64.to_be_bytes());
         body.extend_from_slice(&1u32.to_be_bytes());
         body.extend_from_slice(&nvalues.to_be_bytes());
-        for (id, expected) in values {
-            body.extend_from_slice(&id.to_be_bytes());
-            body.extend_from_slice(&expected.to_be_bytes());
+        for field in values.iter().flatten() {
+            body.extend_from_slice(&field.to_be_bytes());
         }
         let mut out = (body.len() as u32).to_be_bytes().to_vec();
         out.extend_from_slice(&body);
@@ -1216,9 +1215,15 @@ async fn bridge_fetch_toast_refuses_malformed_frames() {
         // Declared sizes over the response cap are refused before any read
         (
             2,
-            &[(1u32, u32::MAX / 2), (2, u32::MAX / 2)][..],
+            &[
+                [1, u32::MAX / 2, 0, u32::MAX / 2],
+                [2, u32::MAX / 2, 0, u32::MAX / 2],
+            ][..],
             "over the",
         ),
+        (1, &[[1, 8, 4, 5]][..], "bytes 4+5 from a 8 byte value"),
+        (1, &[[1, 8, 9, 0]][..], "bytes 9+0"),
+        (1, &[[1, 8, 3, 0]][..], "bytes 3+0"),
     ] {
         raw.write_all(&frame(nvalues, values)).expect("write");
         let msg = parse_error_frame(&read_frame(&mut raw));
