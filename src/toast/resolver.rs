@@ -268,8 +268,9 @@ impl ValueRef {
         v
     }
 
-    /// Extend run on dense contiguous file append, else tail (last-wins)
-    pub fn push(&mut self, seq: u32, body: Body) {
+    /// Extend run on dense contiguous file append, else tail (last-wins).
+    /// True when it adds a tail entry
+    pub fn push(&mut self, seq: u32, body: Body) -> bool {
         if let Body::File(r) = body
             && self.tail.is_empty()
             && seq == self.run_chunks
@@ -281,9 +282,9 @@ impl ValueRef {
                 self.run.len += r.len;
             }
             self.run_chunks += 1;
-            return;
+            return false;
         }
-        self.tail.insert(seq, body);
+        self.tail.insert(seq, body).is_none()
     }
 }
 
@@ -2604,12 +2605,13 @@ mod tests {
         let f = |offset, len| Body::File(BodyRef { offset, len });
         // Dense contiguous file appends stay one compact run
         let mut v = ValueRef::new(0, f(0, 4));
-        v.push(1, f(4, 4));
-        v.push(2, f(8, 2));
+        assert!(!v.push(1, f(4, 4)));
+        assert!(!v.push(2, f(8, 2)));
         assert_eq!((v.run.offset, v.run.len, v.run_chunks), (0, 10, 3));
         assert!(v.tail.is_empty());
         // Non-contiguous append (another value interleaved) → tail
-        v.push(3, f(20, 4));
+        assert!(v.push(3, f(20, 4)));
+        assert!(!v.push(3, f(20, 4)), "re-insert replaces its entry");
         assert_eq!(v.run_chunks, 3);
         assert_eq!(v.tail.get(&3), Some(&f(20, 4)));
         // Later dense chunk still lands in tail once degraded

@@ -605,6 +605,18 @@ impl MemoryPermit {
         self.bytes = bytes;
     }
 
+    /// Admit `bytes` from this permit's pool without waiting. Its owner may
+    /// hold units a wait needs, so short capacity overshoots instead
+    pub fn admit_beside(&self, bytes: usize) -> MemoryPermit {
+        let budget = MemoryBudget {
+            inner: self.inner.clone(),
+        };
+        budget.try_admit(bytes).unwrap_or_else(|| {
+            self.inner.overshoots.fetch_add(1, Ordering::Relaxed);
+            budget.permit(bytes, 0, 0)
+        })
+    }
+
     /// Set held bytes to `bytes` once known: shrink, or account growth past
     /// what was reserved as overshoot. Growth never waits, so an owner can
     /// always finish output it already started
@@ -866,6 +878,24 @@ mod tests {
         assert_eq!(b.peak_bytes(), 768 << 10);
         assert_eq!(b.waits_total(), 0);
         assert_eq!(b.overshoots_total(), 0);
+    }
+
+    #[test]
+    fn admit_beside_reserves_or_overshoots_without_waiting() {
+        let b = MemoryBudget::new(4096);
+        let held = b.try_admit(2048).unwrap();
+        let fits = held.admit_beside(1024);
+        assert_eq!(b.resident_bytes(), 3072);
+        assert_eq!(b.overshoots_total(), 0);
+        let over = held.admit_beside(2048);
+        assert_eq!(over.bytes(), 2048);
+        assert_eq!(b.resident_bytes(), 5120);
+        assert_eq!(b.overshoots_total(), 1);
+        drop(over);
+        drop(fits);
+        drop(held);
+        assert_eq!(b.resident_bytes(), 0);
+        assert!(b.try_admit(4096).is_some(), "overshoot held no units");
     }
 
     /// Leaf-only pool: a request above the pool waits for the whole pool
