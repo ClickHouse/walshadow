@@ -23,11 +23,16 @@
 #   CLIENTS=N          pgbench clients (default 32)
 #   CHECKPOINT_S=N     forced checkpoint interval, 0 disables (default 2)
 #   WAL_COMPRESSION=lz4  compression of full-page images
+#   VACUUM_S=N         pause between VACUUM passes over VACUUM_TABLES while
+#                      generating, -1 disables (default -1)
+#   VACUUM_TABLES=ceramic_items  VACUUM_OPTS=  option list such as FREEZE (default none)
 #   BIN, BRIDGE_LIB_DIR  prebuilt daemon and PostgreSQL module directory
 #   PG=18|17           source and shadow major (default 18)
 set -euo pipefail
 # shellcheck source-path=SCRIPTDIR source=common.sh
 . "$(dirname "$0")/common.sh"
+# Bootstrap peaks above the EBS memory cap, and only drains are measured
+EBS_CGROUP=
 TREE=$(cd "${1:-$HERE/../..}" && pwd)
 SCHEMA=${SCHEMA:-$HERE/schema.sql}
 SEED=${SEED:-$HERE/seed.sql}
@@ -48,6 +53,9 @@ TPS=${TPS:-8000}
 CLIENTS=${CLIENTS:-32}
 CHECKPOINT_S=${CHECKPOINT_S:-2}
 WAL_COMPRESSION=${WAL_COMPRESSION:-lz4}
+VACUUM_S=${VACUUM_S:--1}
+VACUUM_TABLES=${VACUUM_TABLES:-ceramic_items}
+VACUUM_OPTS=${VACUUM_OPTS-}
 BIN=${BIN:-$TREE/target/release/walshadow-stream}
 [[ -x $BIN ]] || BIN=$TREE/target/fast/release/walshadow-stream
 BRIDGE=${BRIDGE_LIB_DIR:-$("$HERE/pgext.sh" "$TREE" "$PG")}
@@ -111,6 +119,11 @@ CKPT=
 if [[ $CHECKPOINT_S != 0 ]]; then
   ( while sleep "$CHECKPOINT_S"; do psrc -c CHECKPOINT 2>/dev/null; done ) & CKPT=$!
 fi
+VAC=
+if [[ $VACUUM_S != -1 ]]; then
+  # Each pass also vacuums the TOAST relation and its index
+  ( while sleep "$VACUUM_S"; do psrc -c "VACUUM ${VACUUM_OPTS:+($VACUUM_OPTS)} $VACUUM_TABLES" 2>/dev/null; done ) & VAC=$!
+fi
 pgbench -h "$SRUN/sock" -p "$SRC_PORT" -U postgres -d postgres -n -M prepared -f "$WORKLOAD" \
   -D seed_rows="$SEED_ROWS" -D recent_ids="$RECENT_IDS" -D upd_pm="$UPD_PM" \
   -D rewrite_payload_b="${REWRITE_PAYLOAD_B:-1}" -D inline_end_pm="$INLINE_END_PM" -D ins_pm="$(bc <<<"$UPD_PM / $UPD_REPEAT")" \
@@ -118,10 +131,12 @@ pgbench -h "$SRUN/sock" -p "$SRC_PORT" -U postgres -d postgres -n -M prepared -f
   -D bulk_rows="${BULK_ROWS:-700}" \
   -R "$TPS" -c "$CLIENTS" -j 16 -T "$GEN_SECS" >"$DRUN/pgbench.log" 2>&1 || {
   [[ -z $CKPT ]] || kill "$CKPT"
+  [[ -z $VAC ]] || kill "$VAC"
   tail "$DRUN/pgbench.log"
   exit 1
 }
 [[ -z $CKPT ]] || kill "$CKPT"
+[[ -z $VAC ]] || kill "$VAC"
 grep -E "^(tps|number of transactions actually)" "$DRUN/pgbench.log"
 FPI_SHARE=$(psrc -c "select round(100.0 * wal_fpi / greatest(wal_records, 1), 1) from pg_stat_wal")
 # Idle source during drain, so every run sees the identical WAL
@@ -145,7 +160,7 @@ trap - EXIT
 cat >"$DRUN/meta.env" <<EOF
 BOOT_BUILD='$BUILD'
 GOLD_PG=$PG
-GOLDEN="pg$PG seed=$SEED_ROWS repeat=$UPD_REPEAT updates=$UPD_PM/$INLINE_UPD_PM recent=$UPD_RECENT_FRAC/$RECENT_IDS gen=${GEN_SECS}s tps=$TPS ckpt=${CHECKPOINT_S}s wal_compression=$WAL_COMPRESSION fpi=$FPI_SHARE% $(basename "$WORKLOAD")"
+GOLDEN="pg$PG seed=$SEED_ROWS repeat=$UPD_REPEAT updates=$UPD_PM/$INLINE_UPD_PM recent=$UPD_RECENT_FRAC/$RECENT_IDS gen=${GEN_SECS}s tps=$TPS ckpt=${CHECKPOINT_S}s wal_compression=$WAL_COMPRESSION vacuum=$VACUUM_S/${VACUUM_OPTS:-plain} fpi=$FPI_SHARE% $(basename "$WORKLOAD")"
 START_LSN=$START_LSN
 END_LSN=$END_LSN
 BACKLOG=$BACKLOG

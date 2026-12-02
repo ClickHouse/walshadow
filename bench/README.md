@@ -258,6 +258,32 @@ above holds about 2M row updates and 15M WAL records. Fetches per record run
 about five times the default workload's, and `TOAST-batches/1k-rows` shows
 how many values share a round trip.
 
+To reproduce shadow replay falling behind TOAST reads under vacuum on a small
+machine, put `DISK` on an emulated EBS volume and vacuum while generating:
+
+```bash
+export DISK=/var/tmp/wsc-e SHM=/var/tmp/wsc-e-m
+bench/ceramic/ebs.sh up
+GEN_SECS=20 VACUUM_S=0 bench/ceramic/prepare.sh
+bench/ceramic/run.sh
+bench/ceramic/ebs.sh down
+```
+
+`ebs.sh up` puts ext4 on a sparse loop file behind dm-delay (`EBS_READ_MS`,
+`EBS_WRITE_MS`, default 1 ms) and creates a cgroup with `io.max` (`EBS_RIOPS`,
+`EBS_WIOPS`, `EBS_RBPS`, `EBS_WBPS`, default gp3 baseline 3000 IOPS and
+125 MiB/s) and `memory.max` (`EBS_MEM`, default 1536M). `run.sh` starts the
+daemon and its shadow inside the cgroup and drops the restored files from page
+cache. The memory cap counts page cache, so with the 1.7 GB seeded TOAST
+relation, shadow redo and TOAST reads go to the delayed disk, as on a TOAST
+relation far larger than RAM. `prepare.sh` bootstraps outside the cgroup.
+It needs passwordless sudo and the `dm-delay` module.
+
+`VACUUM_S` is the pause between `VACUUM` passes over `VACUUM_TABLES` (default
+`ceramic_items`, which includes its TOAST relation) while generating. `0` runs
+passes back to back, and `-1` (the default) disables them. `VACUUM_OPTS` takes
+an option list such as `FREEZE`.
+
 `drain` measures from daemon launch to ClickHouse acknowledgment of the fixed
 end LSN. Whole-run metrics include source WAL MiB/s, emitted rows/s, TOAST
 fetch batches/s, WAL KiB per emitted row and TOAST fetch batches per 1,000

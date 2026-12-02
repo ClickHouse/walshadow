@@ -29,6 +29,8 @@ CH_DB=ceramic
 DAEMON_CPUS=${DAEMON_CPUS:-}
 SRC_CPUS=${SRC_CPUS:-}
 CH_CPUS=${CH_CPUS:-}
+# Cgroup of an emulated EBS volume under DISK, see ebs.sh
+EBS_CGROUP=$(cat "$DISK/.ebs" 2>/dev/null || true)
 
 psrc() { PGOPTIONS="-c client_min_messages=warning" psql -h "$SRUN/sock" -p "$SRC_PORT" -U postgres -d postgres -tAXq -v ON_ERROR_STOP=1 "$@"; }
 chq() { clickhouse client --port "$CH_TCP" -q "$@"; }
@@ -104,7 +106,9 @@ EOF
 archive = "file://$DRUN/archive"
 EOF
   fi
-  setsid ${pin:+taskset -c "$pin"} "$bin" \
+  local -a join=()
+  [[ -z $EBS_CGROUP ]] || join=("$HERE/ebs.sh" join)
+  setsid "${join[@]}" ${pin:+taskset -c "$pin"} "$bin" \
     --host "$SRUN/sock" --port "$SRC_PORT" --user postgres --dbname postgres --sslmode disable \
     --out-dir "$DRUN/out" --spill-dir "$DRUN/spill" \
     --shadow-socket-dir "$SRUN/shadow-sock" --shadow-port "$SHADOW_PORT" \

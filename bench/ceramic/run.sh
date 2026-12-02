@@ -12,6 +12,7 @@
 #   WAL_FEED=stream|archive   expose the same WAL through either feed
 #   DRAIN_TIMEOUT_S=600       stop waiting if ClickHouse ack stalls
 #   XACT_BUFFER_MAX=64M INSERTERS=16 DECODERS=16   see common.sh
+#   ebs.sh up     emulate EBS under DISK: latency, IOPS and memory caps
 #   KEEP=1        leave the run dirs and servers up for inspection
 #   TAG=text      free-form label in the results line
 set -euo pipefail
@@ -57,6 +58,11 @@ mkdir -p "$DRUN/srcwal" "$WAL_DIR"
 wait
 # Flush the restore so its writeback does not overlap the drain
 sync -f "$DRUN"
+if [[ -n $EBS_CGROUP ]]; then
+  # Restore left these pages cached outside the cgroup, where its memory cap
+  # cannot evict them
+  find "$DRUN" -type f -exec sh -c 'for f; do dd if="$f" iflag=nocache count=0 status=none; done' sh {} +
+fi
 TR=$(date +%s.%N)
 ch_start
 src_start
