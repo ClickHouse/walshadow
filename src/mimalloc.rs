@@ -27,8 +27,8 @@ unsafe extern "C" {
 }
 
 #[inline]
-fn is_malloc_aligned(size: usize, align: usize) -> bool {
-    align <= MAX_ALIGN_SIZE && align <= size
+fn malloc_aligned_size(size: usize, align: usize) -> Option<usize> {
+    (align <= MAX_ALIGN_SIZE).then(|| size.max(align))
 }
 
 /// Vendored mimalloc global allocator.
@@ -38,14 +38,13 @@ pub struct MiMalloc;
 unsafe impl GlobalAlloc for MiMalloc {
     #[inline]
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let size = layout.size();
         unsafe {
-            if !is_malloc_aligned(size, layout.align()) {
-                mi_malloc_aligned(size, layout.align())
-            } else if size <= SMALL_SIZE_MAX {
-                mi_wmalloc_small(size.div_ceil(size_of::<usize>()))
-            } else {
-                mi_malloc(size)
+            match malloc_aligned_size(layout.size(), layout.align()) {
+                Some(size) if size <= SMALL_SIZE_MAX => {
+                    mi_wmalloc_small(size.div_ceil(size_of::<usize>()))
+                }
+                Some(size) => mi_malloc(size),
+                None => mi_malloc_aligned(layout.size(), layout.align()),
             }
         }
         .cast()
@@ -53,14 +52,13 @@ unsafe impl GlobalAlloc for MiMalloc {
 
     #[inline]
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        let size = layout.size();
         unsafe {
-            if !is_malloc_aligned(size, layout.align()) {
-                mi_zalloc_aligned(size, layout.align())
-            } else if size <= SMALL_SIZE_MAX {
-                mi_wzalloc_small(size.div_ceil(size_of::<usize>()))
-            } else {
-                mi_zalloc(size)
+            match malloc_aligned_size(layout.size(), layout.align()) {
+                Some(size) if size <= SMALL_SIZE_MAX => {
+                    mi_wzalloc_small(size.div_ceil(size_of::<usize>()))
+                }
+                Some(size) => mi_zalloc(size),
+                None => mi_zalloc_aligned(layout.size(), layout.align()),
             }
         }
         .cast()
@@ -81,8 +79,8 @@ unsafe impl GlobalAlloc for MiMalloc {
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         let align = layout.align();
         unsafe {
-            if is_malloc_aligned(new_size, align) {
-                mi_realloc(ptr.cast(), new_size)
+            if let Some(size) = malloc_aligned_size(new_size, align) {
+                mi_realloc(ptr.cast(), size)
             } else {
                 mi_realloc_aligned(ptr.cast(), new_size, align)
             }
