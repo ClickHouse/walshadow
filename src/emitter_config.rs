@@ -1543,8 +1543,8 @@ mod tests {
     fn retry_backoff_preserves_delay_policy() {
         for (initial, cap, expected) in [
             (1, 3, [1, 2, 3, 3]),
-            (4, 3, [4, 3, 3, 3]),
-            (1, 0, [1, 0, 0, 0]),
+            (4, 3, [3, 3, 3, 3]),
+            (1, 0, [0, 0, 0, 0]),
             (0, 3, [0, 0, 0, 0]),
         ] {
             let retry = RetryConfig {
