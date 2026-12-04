@@ -934,6 +934,87 @@ async fn live_table_opt_in_auto_creates_on_reload() {
     }
 }
 
+/// A selection waiting for its table takes later edits to its row, and a
+/// reload resolves a table renamed into its name
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parked_opt_in_follows_reloads() {
+    if !gated() {
+        return;
+    }
+    let mut h = Harness::up(&fx::Ports::alloc())
+        .await
+        .expect("bring up harness");
+
+    let result = async {
+        let exists = |table: &str| {
+            h.ch_get(&format!("EXISTS TABLE demo.{table}"))
+                .unwrap_or_default()
+                == "1"
+        };
+        let tick = |email: &str| {
+            h.psql(&format!(
+                "UPDATE demo.users SET email = '{email}' WHERE id = 1"
+            ))
+        };
+        h.ctl_body(
+            &["apply"],
+            "[table.demo.later]\nreplicate = true\ntarget_table = \"first\"",
+        )?;
+        h.ctl(&["reload"])?;
+        tick("parked@x")?;
+        h.wait_ch(USER_EMAIL, "parked@x", Duration::from_secs(15))
+            .await?;
+        h.ctl_body(
+            &["apply"],
+            "[table.demo.later]\nreplicate = true\ntarget_table = \"second\"",
+        )?;
+        h.ctl(&["reload"])?;
+        tick("edited@x")?;
+        h.wait_ch(USER_EMAIL, "edited@x", Duration::from_secs(15))
+            .await?;
+        h.psql("CREATE TABLE demo.later (id bigint PRIMARY KEY)")?;
+        h.psql("INSERT INTO demo.later VALUES (1)")?;
+        h.wait_ch(
+            "SELECT count() FROM demo.second FINAL WHERE _is_deleted = 0",
+            "1",
+            Duration::from_secs(15),
+        )
+        .await
+        .context("edited row did not decide destination")?;
+        anyhow::ensure!(!exists("first"), "stale parked row created demo.first");
+
+        // Rename emits no schema event, so a later republish resolves it
+        h.ctl_body(
+            &["apply"],
+            "[table.demo.moved]\nreplicate = true\ninitial_load = \"copy\"",
+        )?;
+        h.ctl(&["reload"])?;
+        h.psql(
+            "CREATE TABLE demo.staging (id bigint PRIMARY KEY);\
+             INSERT INTO demo.staging VALUES (7);\
+             ALTER TABLE demo.staging RENAME TO moved",
+        )?;
+        h.ctl(&["reload"])?;
+        tick("reloaded@x")?;
+        h.wait_ch(
+            "SELECT count() FROM demo.demo_moved FINAL WHERE _is_deleted = 0 AND id = 7",
+            "1",
+            Duration::from_secs(20),
+        )
+        .await
+        .context("reload did not opt in renamed table with its rows")?;
+
+        anyhow::ensure!(h.alive(), "daemon exited");
+        Ok::<(), anyhow::Error>(())
+    }
+    .await;
+
+    let stderr = h.teardown();
+    if let Err(e) = result {
+        panic!("{e:#}\n--- daemon stderr ---\n{stderr}");
+    }
+}
+
 /// Rotating the ClickHouse password: the credential the inserter re-dials
 /// with has to come from live config, not from the one it booted on
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
