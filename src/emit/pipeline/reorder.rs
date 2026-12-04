@@ -33,7 +33,7 @@ use crate::emit::ch_ddl::{DdlApplicator, Stamp};
 use crate::emit::stats::EmitterStats;
 use crate::record::{Record, RecordSink, SinkError};
 use crate::schema::{RelDescriptor, RelName, SchemaEvent, TableKey};
-use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
+use foldhash::{HashMap, HashSet, HashSetExt};
 use tracing::Instrument;
 
 use crate::decode::wal_xact::{
@@ -88,112 +88,75 @@ struct ChScope {
     resolver: Arc<ConfigResolver>,
     /// Live-reload receiver; see [`ReorderSink::maybe_apply_reload`]
     reload_rx: watch::Receiver<Arc<ResolvedConfig>>,
+    /// Includes opt-ins parked until their `CREATE TABLE` arrives
     applied_opt_ins: HashSet<RelName>,
-    /// Opt-ins whose descriptor the shadow catalog can't resolve yet — a table
-    /// created just before `ctl tables select` races the CREATE's replay into
-    /// the shadow. Retried each commit until it resolves, then created +
-    /// backfilled (moves to `applied_opt_ins`).
-    pending_opt_ins: HashMap<RelName, TableRow>,
 }
 
 impl ChScope {
-    /// Republished config to diff or opt-ins to retry
     fn reload_due(&self) -> bool {
-        !self.pending_opt_ins.is_empty() || self.reload_rx.has_changed().unwrap_or(false)
+        self.reload_rx.has_changed().unwrap_or(false)
     }
 
     async fn apply_reload(&mut self, source: &SourceDb, commit_lsn: u64) -> Result<(), SinkError> {
         // On a republish, re-diff `table_opt_ins`: opt-outs drain now, new
-        // opt-ins queue as pending, dropped intents leave the queue.
-        if self.reload_rx.has_changed().unwrap_or(false) {
-            let desired: Vec<(RelName, TableRow)> = {
-                let log = source.desc_log.clone();
-                let applied = &self.applied_opt_ins;
-                let config_schema = self.applicator.config().runtime_config_schema.clone();
-                let snap = self.reload_rx.borrow_and_update();
-                // Keep prior pattern opt-ins in desired set
-                let scoped = snap.rules.pattern_scoped(
-                    || log.user_rel_names_at(commit_lsn, config_schema.as_deref()),
-                    |rel| snap.tables.contains_key(rel) && !applied.contains(rel),
-                );
-                snap.table_opt_ins
-                    .iter()
-                    .map(|(rel, row)| (rel.clone(), row.clone()))
-                    .chain(scoped)
-                    .collect()
-            };
-            let desired_in: HashSet<RelName> = desired
-                .iter()
-                .filter(|(_, row)| row.replicate == Some(true))
-                .map(|(rel, _)| rel.clone())
-                .collect();
-            let stale: Vec<RelName> = self
-                .applied_opt_ins
-                .iter()
-                .filter(|rel| !desired_in.contains(*rel))
-                .cloned()
-                .collect();
-            for rel in stale {
-                self.resolver.exclude_table(&rel).await;
-                self.backfiller.note_opt_out(&rel).await;
-                self.applied_opt_ins.remove(&rel);
-            }
-            self.pending_opt_ins
-                .retain(|rel, _| desired_in.contains(rel));
-            for (rel, row) in desired {
-                if row.replicate == Some(true) && !self.applied_opt_ins.contains(&rel) {
-                    self.pending_opt_ins.insert(rel, row);
-                }
-            }
-            tracing::info!(
-                target: "walshadow::config",
-                pending = self.pending_opt_ins.len(),
-                applied = self.applied_opt_ins.len(),
-                "reload diff applied",
+        // opt-ins apply or park as forward declarations
+        let desired: Vec<(RelName, TableRow)> = {
+            let log = source.desc_log.clone();
+            let applied = &self.applied_opt_ins;
+            let config_schema = self.applicator.config().runtime_config_schema.clone();
+            let snap = self.reload_rx.borrow_and_update();
+            // Keep prior pattern opt-ins in desired set
+            let scoped = snap.rules.pattern_scoped(
+                || log.user_rel_names_at(commit_lsn, config_schema.as_deref()),
+                |rel| snap.tables.contains_key(rel) && !applied.contains(rel),
             );
-        }
-        // Each commit, apply any pending opt-in the shadow catalog can now
-        // resolve — a table created just before `select` races the CREATE's
-        // replay, so retry until the descriptor lands, then create + backfill.
-        if self.pending_opt_ins.is_empty() {
-            return Ok(());
-        }
-        let candidates: Vec<(RelName, TableRow)> = self
-            .pending_opt_ins
+            snap.table_opt_ins
+                .iter()
+                .map(|(rel, row)| (rel.clone(), row.clone()))
+                .chain(scoped)
+                .collect()
+        };
+        let desired_in: HashSet<RelName> = desired
             .iter()
-            .map(|(rel, row)| (rel.clone(), row.clone()))
+            .filter(|(_, row)| row.replicate == Some(true))
+            .map(|(rel, _)| rel.clone())
             .collect();
-        for (rel, row) in candidates {
-            let known = source
-                .catalog
-                .lock()
-                .await
-                .descriptor_by_name(&rel)
-                .await
-                .map_err(SinkError::ctx("opt-in descriptor lookup"))?
-                .is_some();
-            if !known {
-                tracing::debug!(
-                    target: "walshadow::config",
-                    qname = %rel,
-                    "opt-in retry: descriptor unknown",
-                );
-                continue;
-            }
-            crate::backfill::opt_in::apply_table_opt_in(
-                &self.resolver,
-                &mut self.applicator,
-                &source.catalog,
-                &self.backfiller,
-                &rel,
-                &row,
-                commit_lsn,
-            )
-            .await
-            .map_err(SinkError::ctx("reload opt-in"))?;
-            self.pending_opt_ins.remove(&rel);
-            self.applied_opt_ins.insert(rel);
+        let stale: Vec<RelName> = self
+            .applied_opt_ins
+            .iter()
+            .filter(|rel| !desired_in.contains(*rel))
+            .cloned()
+            .collect();
+        for rel in stale {
+            self.resolver.exclude_table(&rel).await;
+            self.backfiller.note_opt_out(&rel).await;
+            self.applied_opt_ins.remove(&rel);
         }
+        for (rel, row) in desired {
+            // Retry parked opt-ins so row edits apply and renamed-in tables resolve
+            if row.replicate == Some(true)
+                && (self.resolver.take_pending_decl(&rel).await.is_some()
+                    || !self.applied_opt_ins.contains(&rel))
+            {
+                crate::backfill::opt_in::apply_table_opt_in(
+                    &self.resolver,
+                    &mut self.applicator,
+                    &source.catalog,
+                    &self.backfiller,
+                    &rel,
+                    &row,
+                    commit_lsn,
+                )
+                .await
+                .map_err(SinkError::ctx("reload opt-in"))?;
+                self.applied_opt_ins.insert(rel);
+            }
+        }
+        tracing::info!(
+            target: "walshadow::config",
+            applied = self.applied_opt_ins.len(),
+            "reload diff applied",
+        );
         Ok(())
     }
 
@@ -553,7 +516,6 @@ impl ReorderSink {
                         resolver: ddl.resolver,
                         reload_rx,
                         applied_opt_ins: HashSet::new(),
-                        pending_opt_ins: HashMap::new(),
                     }
                 });
                 let scope = DbScope { db: db.clone(), ch };
