@@ -131,6 +131,7 @@ impl Migration {
     }
 
     async fn copy_mirrors(&self, mirror: &ClickHouseChunkStore) -> Result<u64> {
+        let seed = self.store.seeding();
         for (db, rel) in mirror.mirrors().await? {
             self.store.register(db, rel).await?;
             let mut after = None;
@@ -140,7 +141,7 @@ impl Migration {
             let _seeding = self.store.seed_gate(db, rel).await;
             loop {
                 let page = mirror.scan(db, rel, after, SEED_PAGE_ROWS).await?;
-                self.store.put(&page).await?;
+                seed.put(&page).await?;
                 rows += page.len();
                 after = page.last().map(|r| (r.blkno, r.offnum, r.lsn));
                 if page.len() < SEED_PAGE_ROWS {
@@ -160,7 +161,8 @@ impl Migration {
     }
 
     async fn copy_heaps(&self, databases: &[SeedDatabase], held: &ShadowHeld) -> Result<u64> {
-        let resolver = ToastResolver::with_store(Arc::new(self.store.clone()), self.stats.clone());
+        let resolver =
+            ToastResolver::with_store(Arc::new(self.store.seeding()), self.stats.clone());
         let held: HashSet<(u32, u32)> = held
             .nodes()
             .into_iter()

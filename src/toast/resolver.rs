@@ -1220,6 +1220,10 @@ struct PendingMirror {
     bytes: usize,
     permits: Vec<crate::budget::MemoryPermit>,
     tids: HashSet<(u32, u32, u32, u16)>,
+    /// Pending TOAST values keyed by database, table and value ID
+    values: HashSet<(u32, u32, u32)>,
+    /// Tables with pending deletes. TOAST deletes give only a row location
+    tombstoned: HashSet<(u32, u32)>,
     /// First INSERT error, returned by every later flush
     failed: Option<String>,
 }
@@ -1229,6 +1233,16 @@ impl PendingMirror {
         batch.iter().any(|r| self.tids.contains(&tid_of(r)))
     }
 
+    /// PG reuses a TID only after pruning a deleted tuple, whose tombstone
+    /// came first. Rewrites keep value IDs (PG `toast_save_datum`), so a
+    /// value's newer copy outranks its chunks at TIDs a new birth reuses
+    fn affects(&self, db: u32, rel: u32, values: &[(u32, usize)]) -> bool {
+        self.tombstoned.contains(&(db, rel))
+            || values
+                .iter()
+                .any(|&(id, _)| self.values.contains(&(db, rel, id)))
+    }
+
     fn push(
         &mut self,
         batch: Vec<ToastRow>,
@@ -1236,6 +1250,13 @@ impl PendingMirror {
         permit: Option<crate::budget::MemoryPermit>,
     ) {
         self.tids.extend(batch.iter().map(tid_of));
+        for r in &batch {
+            if r.is_tombstone() {
+                self.tombstoned.insert((r.db_oid, r.toast_relid));
+            } else {
+                self.values.insert((r.db_oid, r.toast_relid, r.chunk_id));
+            }
+        }
         self.rows.extend(batch);
         self.bytes += bytes;
         self.permits.extend(permit);
@@ -1245,6 +1266,8 @@ impl PendingMirror {
         self.rows.clear();
         self.permits.clear();
         self.tids.clear();
+        self.values.clear();
+        self.tombstoned.clear();
         self.bytes = 0;
     }
 }
@@ -1821,8 +1844,9 @@ impl ToastResolver {
         Ok(Some(v.into_iter().next().unwrap_or(FetchedValue::Missing)))
     }
 
-    /// Fetch `values` from the store, results aligned with it; `None` without
-    /// store. Value ids must be unique
+    /// Fetch values in request order. Each value ID must be unique.
+    /// Return `None` if there is no store. Write pending rows first if they
+    /// could change what the read returns
     pub async fn fetch_values(
         &self,
         db_oid: u32,
@@ -1830,7 +1854,12 @@ impl ToastResolver {
         values: &[(u32, usize)],
         max_lsn: u64,
     ) -> Result<Option<Vec<FetchedValue>>, ChunkStoreError> {
-        self.flush_mirror().await?;
+        if self.reads_own_chunks() {
+            let mut pending = self.pending.lock().await;
+            if pending.affects(db_oid, toast_relid, values) {
+                self.flush_locked(&mut pending).await?;
+            }
+        }
         self.fetch_stored(db_oid, toast_relid, values, max_lsn)
             .await
     }
@@ -3120,6 +3149,92 @@ mod tests {
             2,
             "flushing an empty buffer issues nothing"
         );
+    }
+
+    /// During migration, reads can use a different store from writes
+    struct WriteOnly(MemChunkStore);
+
+    #[async_trait]
+    impl ChunkStore for WriteOnly {
+        fn accepts_writes(&self) -> bool {
+            true
+        }
+
+        fn reads_own_writes(&self) -> bool {
+            false
+        }
+
+        async fn put(&self, rows: &[ToastRow]) -> Result<(), ChunkStoreError> {
+            self.0.put(rows).await
+        }
+
+        async fn fetch_many(
+            &self,
+            db_oid: u32,
+            toast_relid: u32,
+            values: &[(u32, usize)],
+            max_lsn: u64,
+        ) -> Result<Vec<FetchedValue>, ChunkStoreError> {
+            self.0
+                .fetch_many(db_oid, toast_relid, values, max_lsn)
+                .await
+        }
+    }
+
+    #[tokio::test]
+    async fn reads_flush_only_rows_they_could_see() {
+        let stats = Arc::new(EmitterStats::default());
+        let store = Arc::new(MemChunkStore::new());
+        let mirrors = [(0, 16500), (0, 16501), (1, 16500)].map(|(db_oid, toast_relid)| ToastRow {
+            db_oid,
+            toast_relid,
+            blkno: 0,
+            offnum: 1,
+            chunk_id: 99,
+            chunk_seq: 0,
+            chunk_data: Bytes::from_static(b"x"),
+            lsn: 1,
+        });
+        store.put(&mirrors).await.unwrap();
+        let r = ToastResolver::with_store(store, stats.clone());
+        let puts = || stats.toast_chunk_puts.load(Ordering::Relaxed);
+        r.put_row_refs(None, &mirror_ref(0, b"ab")).await.unwrap();
+        for (db, rel, id) in [(0, 16500, 8), (0, 16501, 7), (1, 16500, 7)] {
+            r.fetch_values(db, rel, &[(id, 2)], u64::MAX).await.unwrap();
+        }
+        assert_eq!(
+            puts(),
+            0,
+            "reads for a different value, table or database leave writes queued"
+        );
+
+        let death = ToastRowRef::tombstone(&ToastDelete {
+            db_oid: 0,
+            toast_relid: 16500,
+            blkno: 9,
+            offnum: 1,
+            source_lsn: 0x2000,
+        });
+        r.put_row_refs(None, &[death]).await.unwrap();
+        r.fetch_values(0, 16501, &[(8, 2)], u64::MAX).await.unwrap();
+        assert_eq!(puts(), 0);
+        r.fetch_values(0, 16500, &[(8, 2)], u64::MAX).await.unwrap();
+        assert_eq!(
+            puts(),
+            1,
+            "reading a TOAST table with a pending delete flushes writes"
+        );
+        r.put_row_refs(None, &mirror_ref(1, b"cd")).await.unwrap();
+        r.fetch_values(0, 16500, &[(8, 2)], u64::MAX).await.unwrap();
+        assert_eq!(puts(), 1, "the earlier flush cleared the pending delete");
+
+        let write_only = WriteOnly(MemChunkStore::new());
+        write_only.put(&mirrors).await.unwrap();
+        let r = ToastResolver::with_store(Arc::new(write_only), stats.clone());
+        assert!(r.stores_chunks() && !r.reads_own_chunks());
+        r.put_row_refs(None, &mirror_ref(0, b"ab")).await.unwrap();
+        r.fetch_values(0, 16500, &[(7, 2)], u64::MAX).await.unwrap();
+        assert_eq!(puts(), 1, "reads from a separate store leave writes queued");
     }
 
     #[tokio::test]

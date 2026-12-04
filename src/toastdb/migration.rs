@@ -53,6 +53,15 @@ impl ToastDb {
             .await
     }
 
+    /// Handle whose puts yield to every other put, so a seed copy leaves
+    /// replication the writer
+    pub fn seeding(&self) -> Self {
+        Self {
+            seed: true,
+            ..self.clone()
+        }
+    }
+
     /// Hold off migrating rewrites of one mirror while a seed copies it
     pub async fn seed_gate(&self, db: u32, rel: u32) -> tokio::sync::OwnedMutexGuard<()> {
         let gate = self
@@ -393,6 +402,44 @@ mod tests {
                 FetchedValue::Assembled(vec![1, 0, 10, 0]),
                 FetchedValue::Assembled(vec![9, 0, 60, 0]),
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn seed_puts_yield_to_other_puts_and_flusher_backlog() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = ToastDb::open(dir.path()).unwrap();
+        db.urgent_puts
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let seed = db.seeding();
+        let put = tokio::spawn(async move { seed.put(&[birth(0, 1, 10)]).await });
+        db.put(&[birth(1, 2, 20)]).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert_eq!(
+            fetch(&db, 1, 20).await,
+            FetchedValue::Missing,
+            "a put waits"
+        );
+
+        let notify = |frozen| {
+            let mut pending = db.pending.lock().unwrap();
+            *pending = frozen;
+            db.urgent_puts
+                .store(0, std::sync::atomic::Ordering::Relaxed);
+            db.flushed.notify_all();
+        };
+        notify(super::super::MAX_FROZEN);
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert_eq!(
+            fetch(&db, 1, 20).await,
+            FetchedValue::Missing,
+            "flusher full"
+        );
+        notify(0);
+        put.await.unwrap().unwrap();
+        assert_eq!(
+            fetch(&db, 1, 20).await,
+            FetchedValue::Assembled(vec![1, 0, 10, 0])
         );
     }
 

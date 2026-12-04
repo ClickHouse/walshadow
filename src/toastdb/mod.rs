@@ -21,7 +21,7 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock, RwLock, Weak};
 use std::thread::JoinHandle;
@@ -158,6 +158,9 @@ pub struct Inner {
     seeding: Mutex<HashMap<(u32, u32), SeedGate>>,
     /// Frozen memtables not yet written
     pending: Mutex<usize>,
+    /// Puts other than a seed's that wait for or hold the writer. Changes
+    /// to zero happen under `pending` and notify `flushed`
+    urgent_puts: AtomicUsize,
     flushed: Condvar,
     flush_tx: Mutex<Option<Sender<Arc<Frozen>>>>,
     poked: Mutex<bool>,
@@ -206,13 +209,17 @@ impl Drop for Owner {
 
 /// Shared handle, see [`ToastDb::open`]
 #[derive(Clone)]
-pub struct ToastDb(Arc<Owner>);
+pub struct ToastDb {
+    owner: Arc<Owner>,
+    /// Puts yield to other handles' puts, see [`ToastDb::seeding`]
+    seed: bool,
+}
 
 impl std::ops::Deref for ToastDb {
     type Target = Inner;
 
     fn deref(&self) -> &Inner {
-        &self.0.core
+        &self.owner.core
     }
 }
 
@@ -232,8 +239,8 @@ impl ToastDb {
         std::fs::create_dir_all(dir)?;
         let dir = std::fs::canonicalize(dir)?;
         let mut open = OPEN.lock().expect("toastdb stores poisoned");
-        if let Some(inner) = open.get(&dir).and_then(Weak::upgrade) {
-            return Ok(Self(inner));
+        if let Some(owner) = open.get(&dir).and_then(Weak::upgrade) {
+            return Ok(Self { owner, seed: false });
         }
         let (core, rx) = Inner::open(dir.clone())?;
         let core = Arc::new(core);
@@ -250,9 +257,9 @@ impl ToastDb {
         if !core.damaged() {
             core.maybe_freeze(&mut core.writer(), false);
         }
-        let inner = Arc::new(Owner { core, workers });
-        open.insert(dir, Arc::downgrade(&inner));
-        Ok(Self(inner))
+        let owner = Arc::new(Owner { core, workers });
+        open.insert(dir, Arc::downgrade(&owner));
+        Ok(Self { owner, seed: false })
     }
 
     /// Make every completed put durable and return intact log position
@@ -389,7 +396,7 @@ impl ToastDb {
         &self,
         f: impl FnOnce(&Inner) -> Result<T, E> + Send + 'static,
     ) -> Result<T, ChunkStoreError> {
-        let core = self.0.core.clone();
+        let core = self.owner.core.clone();
         tokio::task::spawn_blocking(move || f(&core))
             .await
             .map_err(io::Error::other)?
@@ -636,6 +643,7 @@ impl Inner {
             files: RwLock::new(files),
             seeding: Mutex::default(),
             pending: Mutex::new(0),
+            urgent_puts: AtomicUsize::new(0),
             flushed: Condvar::new(),
             flush_tx: Mutex::new(Some(tx)),
             // Merges append to the log, so wait for repair.
@@ -897,6 +905,34 @@ impl Inner {
 
     fn write(&self, entries: &[Entry<'_>]) -> io::Result<()> {
         self.append_apply(&mut self.writer(), entries)
+    }
+
+    /// Seed puts take the writer only while no other put wants it and the
+    /// flusher has room. Only the writer raises `pending`, so a seed's
+    /// freeze never waits and other puts never queue behind backpressure
+    fn put(&self, seed: bool, entries: &[Entry<'_>]) -> io::Result<()> {
+        if seed {
+            loop {
+                let mut w = self.writer();
+                let pending = self.pending.lock().expect("toastdb flusher poisoned");
+                if self.urgent_puts.load(Relaxed) == 0 && *pending < MAX_FROZEN {
+                    drop(pending);
+                    return self.append_apply(&mut w, entries);
+                }
+                drop(w);
+                drop(
+                    self.flushed
+                        .wait(pending)
+                        .expect("toastdb flusher poisoned"),
+                );
+            }
+        }
+        self.urgent_puts.fetch_add(1, Relaxed);
+        let put = self.write(entries);
+        let _pending = self.pending.lock().expect("toastdb flusher poisoned");
+        self.urgent_puts.fetch_sub(1, Relaxed);
+        self.flushed.notify_all();
+        put
     }
 
     /// Hand a full memtable to the flusher, or with `force` any log no
@@ -1337,7 +1373,8 @@ impl ChunkStore for ToastDb {
             return Ok(());
         }
         let rows = rows.to_vec();
-        self.blocking(move |s| s.write(&rows.iter().map(Entry::Chunk).collect::<Vec<_>>()))
+        let seed = self.seed;
+        self.blocking(move |s| s.put(seed, &rows.iter().map(Entry::Chunk).collect::<Vec<_>>()))
             .await
     }
 
@@ -1792,7 +1829,10 @@ mod tests {
         let id = db.id().unwrap().unwrap();
         db.put(&[birth(0, 1, 1, 0, 10)]).await.unwrap();
         let again = ToastDb::open(dir.path()).unwrap();
-        assert!(Arc::ptr_eq(&db.0, &again.0), "one handle per directory");
+        assert!(
+            Arc::ptr_eq(&db.owner, &again.owner),
+            "one handle per directory"
+        );
         drop((db, again));
         let intact = std::fs::metadata(&log).unwrap().len();
         let file = OpenOptions::new().write(true).open(&log).unwrap();
