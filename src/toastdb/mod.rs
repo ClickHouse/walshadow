@@ -1073,10 +1073,10 @@ impl Inner {
         }
     }
 
-    /// Merge runs while a size tier is full
+    /// Merge runs while a size tier is full, letting compaction in between
     fn merge_due(&self) -> io::Result<()> {
-        let _merging = self.merging.lock().expect("toastdb merging poisoned");
         loop {
+            let _merging = self.merging.lock().expect("toastdb merging poisoned");
             let runs = self.view().runs.clone();
             let Some(range) = merge::pick(&runs) else {
                 return Ok(());

@@ -14,7 +14,7 @@ use super::run::{Cursor, Run, RunWriter, SK, SLOT_PREFIX, SV, VK, merge, write_r
 
 /// Memtable entries before it freezes into a run
 pub(super) const MEMTABLE: usize = if cfg!(test) { 64 } else { 1 << 20 };
-/// Runs of one size tier merged at once
+/// Number of runs to merge at once
 const FANOUT: usize = 4;
 /// Unlinks buffered before logging
 const UNLINK_BATCH: usize = if cfg!(test) { 2 } else { 1 << 16 };
@@ -41,10 +41,12 @@ impl Merged {
     }
 }
 
-/// Oldest-first runs of one size tier once `FANOUT` share it, sizes counted
-/// in memtables
+/// Pick `FANOUT` neighboring runs in the same size tier.
+/// If none qualify and runs outnumber the `FANOUT - 1` per tier a healthy
+/// layout holds up to the top tier, prefer groups within two neighboring
+/// tiers, then pick the group with the fewest entries
 pub(super) fn pick(runs: &[Arc<Run>]) -> Option<Range<usize>> {
-    let tier = |r: &Run| {
+    let tier = |r: &Arc<Run>| {
         let mut n = r.entries() / MEMTABLE as u64;
         let mut t = 0;
         while n >= FANOUT as u64 {
@@ -53,16 +55,25 @@ pub(super) fn pick(runs: &[Arc<Run>]) -> Option<Range<usize>> {
         }
         t
     };
-    let mut start = 0;
-    for (i, r) in runs.iter().enumerate() {
-        if tier(r) != tier(&runs[start]) {
-            start = i;
-        }
-        if i + 1 - start >= FANOUT {
-            return Some(start..i + 1);
-        }
-    }
-    None
+    let tiers: Vec<u32> = runs.iter().map(tier).collect();
+    let full = tiers
+        .windows(FANOUT)
+        .position(|w| w.iter().all(|&t| t == w[0]));
+    let start = full.or_else(|| {
+        let healthy = (FANOUT - 1) * (*tiers.iter().max()? as usize + 1);
+        let cost = |i: usize| {
+            let w = &tiers[i..i + FANOUT];
+            let (lo, hi) = w
+                .iter()
+                .fold((u32::MAX, 0), |(l, h), &t| (l.min(t), h.max(t)));
+            let entries: u64 = runs[i..i + FANOUT].iter().map(|r| r.entries()).sum();
+            (hi - lo > 1, entries)
+        };
+        (runs.len() > healthy)
+            .then(|| (0..=runs.len() - FANOUT).min_by_key(|&i| cost(i)))
+            .flatten()
+    })?;
+    Some(start..start + FANOUT)
 }
 
 /// Write run `id` at `path` merging `inputs`, newest first. `bottom` marks a
@@ -187,5 +198,30 @@ mod tests {
             .collect();
         assert_eq!(pick(&runs), Some(2..6));
         assert_eq!(pick(&runs[..5]), None);
+    }
+
+    /// Above three runs per tier, prefer two neighboring tiers even if a group
+    /// spanning more tiers has fewer entries
+    #[test]
+    fn interleaved_tiers_merge_across_adjacent_tiers() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = |id: u64, entries: usize| {
+            let path = dir.path().join(id.to_string());
+            let run = write_run(&path, id, false, [0, 0], |w| {
+                for lsn in 0..entries as u64 {
+                    w.slot(slot_key((0, 0, 0, 0), 0, lsn), BIRTH, &[0; SV])?;
+                }
+                Ok(())
+            });
+            Arc::new(run.unwrap())
+        };
+        let (t1, t2) = (FANOUT * MEMTABLE, FANOUT * FANOUT * MEMTABLE);
+        let runs: Vec<_> = [1, 1, 1, t2, t1, t2, t1, t2, t1, t2]
+            .into_iter()
+            .enumerate()
+            .map(|(id, entries)| run(id as u64, entries))
+            .collect();
+        assert_eq!(pick(&runs[..9]), None);
+        assert_eq!(pick(&runs), Some(3..7));
     }
 }
