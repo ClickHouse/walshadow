@@ -87,7 +87,7 @@ pub(super) fn merge_runs(
         let mut unlinks = Vec::new();
         let cursors = inputs
             .iter()
-            .map(|r| Cursor::run(&r.file, &r.slot, &[0; SK], &[0xff; SK], cancel))
+            .map(|r| Cursor::run(&r.file, &r.slot, &[0; SK], cancel))
             .collect::<io::Result<_>>()?;
         merge(cursors, &[0xff; SK], |k, tag, v, superseded| {
             if superseded {
@@ -112,7 +112,7 @@ pub(super) fn merge_runs(
         }
         let cursors = inputs
             .iter()
-            .map(|r| Cursor::run(&r.file, &r.value, &[0; VK], &[0xff; VK], cancel))
+            .map(|r| Cursor::run(&r.file, &r.value, &[0; VK], cancel))
             .collect::<io::Result<_>>()?;
         merge(cursors, &[0xff; VK], |k, tag, _, superseded| {
             let (t, generation, _, _, lsn) = value_of(&k);

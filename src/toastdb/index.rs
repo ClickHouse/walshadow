@@ -18,6 +18,8 @@ pub(super) type Tid = (u32, u32, u32, u16);
 /// Chunks to read for one value, in sequence order
 pub(super) type Plan = Vec<(u32, Body)>;
 type Table<const K: usize, const V: usize> = BTreeMap<[u8; K], (u8, [u8; V])>;
+/// WAL position, tag and data for one slot version
+type Rec = (u64, u8, [u8; SV]);
 
 pub(super) use super::run::{BIRTH, DEAD, ERASED};
 
@@ -338,8 +340,12 @@ impl View {
             }
             cursors.push(Cursor::mem(data));
         }
+        let probe = self.runs.first().map(|r| section(r).probe(lo, hi));
         for r in &self.runs {
-            cursors.push(Cursor::run(&r.file, section(r), lo, hi, &NEVER)?);
+            if probe.as_ref().is_some_and(|p| section(r).rejects(p)) {
+                continue;
+            }
+            cursors.push(Cursor::run(&r.file, section(r), lo, &NEVER)?);
         }
         merge(cursors, hi, |k, t, v, superseded| {
             if !superseded {
@@ -359,13 +365,50 @@ impl View {
         self.range(|m| &m.slot, |r| &r.slot, lo, hi, sink)
     }
 
-    /// Newest slot version of `t` at or below `max_lsn`
-    fn slot_at(&self, t: Tid, g: u32, max_lsn: u64) -> io::Result<Option<(u64, u8, [u8; SV])>> {
-        let mut last = None;
-        let (lo, hi) = (slot_key(t, g, 0), slot_key(t, g, max_lsn));
-        let keep = |k, tag, v| last = Some((slot_of(&k).2, tag, v));
-        self.slots(&lo, &hi, keep)?;
-        Ok(last)
+    /// Given sorted TIDs, find each slot's latest version at or before `max_lsn`.
+    /// Move cursors only forward so nearby lookups can share one block read
+    fn slots_at(&self, tids: &[Tid], g: u32, max_lsn: u64) -> io::Result<Vec<Option<Rec>>> {
+        let mut cursors: Vec<Option<Cursor<'_, SK, SV>>> = self.runs.iter().map(|_| None).collect();
+        let mut out = Vec::with_capacity(tids.len());
+        for &t in tids {
+            let (lo, hi) = (slot_key(t, g, 0), slot_key(t, g, max_lsn));
+            // Visit newest sources first so their records win ties
+            let mut last: Option<([u8; SK], u8, [u8; SV])> = None;
+            let mut keep = |k: [u8; SK], tag, v| {
+                if last.is_none_or(|(l, ..)| k > l) {
+                    last = Some((k, tag, v));
+                }
+            };
+            for m in std::iter::once(&self.active).chain(&self.frozen) {
+                let m = m.read().expect("toastdb memtable poisoned");
+                if let Some((k, (tag, v))) = m.slot.range(lo..=hi).next_back() {
+                    keep(*k, *tag, *v);
+                }
+            }
+            let probe = self.runs.first().map(|r| r.slot.probe(&lo, &hi));
+            for (r, c) in self.runs.iter().zip(&mut cursors) {
+                if probe.as_ref().is_some_and(|p| r.slot.rejects(p)) {
+                    continue;
+                }
+                let c = match c {
+                    Some(c) => {
+                        c.seek(&lo)?;
+                        c
+                    }
+                    None => c.insert(Cursor::run(&r.file, &r.slot, &lo, &NEVER)?),
+                };
+                while let Some(rec) = c.head().filter(|rec| rec[..SK] <= hi[..]) {
+                    keep(
+                        rec[..SK].try_into().unwrap(),
+                        rec[SK],
+                        rec[SK + 1..].try_into().unwrap(),
+                    );
+                    c.advance()?;
+                }
+            }
+            out.push(last.map(|(k, tag, v)| (slot_of(&k).2, tag, v)));
+        }
+        Ok(out)
     }
 
     /// Entry under one slot key
@@ -384,7 +427,7 @@ impl View {
         values: &[(u32, usize)],
         max_lsn: u64,
     ) -> io::Result<Vec<Plan>> {
-        let mut out = Vec::with_capacity(values.len());
+        let mut births = Vec::with_capacity(values.len());
         for &(id, _) in values {
             let lo = value_key((db, rel, 0, 0), g, id, 0, 0);
             let hi = value_key((db, rel, u32::MAX, u16::MAX), g, id, u32::MAX, u64::MAX);
@@ -396,9 +439,23 @@ impl View {
                 }
             };
             self.range(|m| &m.value, |r| &r.value, &lo, &hi, keep)?;
+            births.push((id, cands));
+        }
+        let mut tids: Vec<Tid> = births
+            .iter()
+            .flat_map(|(_, c)| c.iter().map(|c| c.0))
+            .collect();
+        tids.sort_unstable();
+        tids.dedup();
+        let slots = self.slots_at(&tids, g, max_lsn)?;
+        let mut out = Vec::with_capacity(values.len());
+        for (id, cands) in births {
             let mut plan = Plan::new();
             for (t, seq, lsn) in cands {
-                let Some((at_lsn, BIRTH, v)) = self.slot_at(t, g, max_lsn)? else {
+                let at = tids
+                    .binary_search(&t)
+                    .expect("TOAST chunk location missing from lookup batch");
+                let Some((at_lsn, BIRTH, v)) = slots[at] else {
                     continue;
                 };
                 let (vid, vseq, body) = slot_parts(&v);
