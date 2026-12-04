@@ -103,21 +103,20 @@ impl Bloom {
         }
     }
 
-    fn probes(&self, p: &[u8]) -> impl Iterator<Item = u64> + use<> {
-        let (h1, h2) = clickhouse_c::cityhash128(p);
+    fn probes(&self, (h1, h2): (u64, u64)) -> impl Iterator<Item = u64> + use<> {
         let h2 = h2 | 1;
         let m = self.words.len() as u64 * 64;
         (0..BLOOM_K).map(move |i| h1.wrapping_add(i.wrapping_mul(h2)) % m)
     }
 
     fn insert(&mut self, p: &[u8]) {
-        for b in self.probes(p) {
+        for b in self.probes(clickhouse_c::cityhash128(p)) {
             self.words[(b / 64) as usize] |= 1 << (b % 64);
         }
     }
 
-    fn may_contain(&self, p: &[u8]) -> bool {
-        self.probes(p)
+    fn may_contain(&self, hash: (u64, u64)) -> bool {
+        self.probes(hash)
             .all(|b| self.words[(b / 64) as usize] & (1 << (b % 64)) != 0)
     }
 }
@@ -129,6 +128,9 @@ struct Fence<const K: usize> {
     len: u32,
     crc: u32,
 }
+
+/// Lookup prefix hash, if both bounds share the prefix
+pub(super) struct Probe(Option<(u64, u64)>);
 
 /// One sorted key space of a run
 pub(super) struct Section<const K: usize, const V: usize> {
@@ -150,6 +152,20 @@ impl<const K: usize, const V: usize> Section<K, V> {
             .filter(|d| crc32c::crc32c(d) == f.crc)
             .and_then(|d| bits::decode(d, self.layout, BLOCK))
             .ok_or_else(|| corrupt(format!("toastdb index block at {} is corrupt", f.at)))
+    }
+
+    /// Hash a shared prefix once so all runs can reuse it
+    pub(super) fn probe(&self, lo: &[u8; K], hi: &[u8; K]) -> Probe {
+        let p = self.prefix;
+        Probe((lo[..p] == hi[..p]).then(|| clickhouse_c::cityhash128(&lo[..p])))
+    }
+
+    /// Check whether the Bloom filter rules out this prefix
+    pub(super) fn rejects(&self, probe: &Probe) -> bool {
+        probe
+            .0
+            .zip(self.bloom.as_ref())
+            .is_some_and(|(h, b)| !b.may_contain(h))
     }
 
     fn ram(&self) -> usize {
@@ -440,35 +456,45 @@ impl<'a, const K: usize, const V: usize> Cursor<'a, K, V> {
         }
     }
 
-    /// Records of `sec` from `lo`, none when its bloom rules out the prefix
-    /// `lo` and `hi` share. Fails with `Interrupted` once `cancel` holds
+    /// Open a cursor at the first record at or after `lo`. Return `Interrupted`
+    /// if canceled while loading a block
     pub(super) fn run(
         file: &'a File,
         sec: &'a Section<K, V>,
         lo: &[u8; K],
-        hi: &[u8; K],
         cancel: &'a dyn Fn() -> bool,
     ) -> io::Result<Self> {
-        let p = sec.prefix;
-        let skip = sec
-            .bloom
-            .as_ref()
-            .is_some_and(|b| lo[..p] == hi[..p] && !b.may_contain(&lo[..p]));
         let mut c = Self {
-            run: (!skip).then_some((file, sec)),
+            run: Some((file, sec)),
             cancel,
-            next: sec
-                .fences
-                .partition_point(|f| f.key <= *lo)
-                .saturating_sub(1),
+            next: block_of(sec, lo),
             data: Vec::new(),
             pos: 0,
         };
         c.load()?;
-        while c.head().is_some_and(|r| r[..K] < lo[..]) {
-            c.advance()?;
-        }
+        c.seek(lo)?;
         Ok(c)
+    }
+
+    /// Move forward to the first record at or after `key`. Search the block
+    /// index only if `key` is past the current block
+    pub(super) fn seek(&mut self, key: &[u8; K]) -> io::Result<()> {
+        let past = self
+            .data
+            .len()
+            .checked_sub(Self::REC)
+            .is_some_and(|last| self.data[last..last + K] < key[..]);
+        if past && let Some((_, sec)) = self.run {
+            let at = block_of(sec, key);
+            if at >= self.next {
+                self.next = at;
+                self.load()?;
+            }
+        }
+        while self.head().is_some_and(|r| r[..K] < key[..]) {
+            self.advance()?;
+        }
+        Ok(())
     }
 
     fn load(&mut self) -> io::Result<()> {
@@ -486,17 +512,24 @@ impl<'a, const K: usize, const V: usize> Cursor<'a, K, V> {
         Ok(())
     }
 
-    fn head(&self) -> Option<&[u8]> {
+    pub(super) fn head(&self) -> Option<&[u8]> {
         self.data.get(self.pos..self.pos + Self::REC)
     }
 
-    fn advance(&mut self) -> io::Result<()> {
+    pub(super) fn advance(&mut self) -> io::Result<()> {
         self.pos += Self::REC;
         if self.pos >= self.data.len() {
             self.load()?;
         }
         Ok(())
     }
+}
+
+/// Find the first block to check for `key`
+fn block_of<const K: usize, const V: usize>(sec: &Section<K, V>, key: &[u8; K]) -> usize {
+    sec.fences
+        .partition_point(|f| f.key <= *key)
+        .saturating_sub(1)
 }
 
 /// Visit records of newest-first `cursors` up to `hi` in key order. Among
@@ -558,8 +591,8 @@ mod tests {
         assert!(run.ram() > 0 && run.slot.fences.len() > 1);
         let lookup = |prefix: u8| {
             let (lo, hi) = (key(prefix, 0), key(prefix, 0xff));
-            let c = Cursor::run(&run.file, &run.slot, &lo, &hi, &NEVER).unwrap();
-            let skipped = c.run.is_none();
+            let skipped = run.slot.rejects(&run.slot.probe(&lo, &hi));
+            let c = Cursor::run(&run.file, &run.slot, &lo, &NEVER).unwrap();
             let mut n = 0;
             merge(vec![c], &hi, |_, _, _, _| {
                 n += 1;
@@ -590,7 +623,7 @@ mod tests {
             bloom.insert(&prefix(id)[..VALUE_PREFIX]);
         }
         let hits = (KEYS..2 * KEYS)
-            .filter(|&id| bloom.may_contain(&prefix(id)[..VALUE_PREFIX]))
+            .filter(|&id| bloom.may_contain(clickhouse_c::cityhash128(&prefix(id)[..VALUE_PREFIX])))
             .count();
         assert!(hits <= KEYS as usize / 100, "{hits} false positives");
     }
@@ -611,8 +644,7 @@ mod tests {
         drop(run);
 
         let run = Run::open(&path, 1).unwrap();
-        let hi = [0xff; SK];
-        let err = Cursor::run(&run.file, &run.slot, &[0; SK], &hi, &NEVER)
+        let err = Cursor::run(&run.file, &run.slot, &[0; SK], &NEVER)
             .err()
             .unwrap();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
