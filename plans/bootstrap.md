@@ -13,13 +13,13 @@ See [initial-load architecture](../architecture/bootstrap.md),
 
 Define recovery when required transaction status ages out. Pending copies receive
 neither vacuum's frozen hints nor removal of aborted tuples, so missing status
-leaves rows unpublished indefinitely. Include pending rows in
-[TOAST reclamation](shadow_toast.md) safety accounting
+leaves rows unpublished indefinitely. Keep value history available until pending
+rows settle, including across restart
 
-`XLOG_RUNNING_XACTS` could bound outstanding xids, as in PostgreSQL hot standby.
-Extend `parse_running_xacts_next_xid` to read xid array and respect
-`subxid_overflow`. Records arrive from bgwriter and checkpoints; do not depend on
-forcing one
+Investigate using `XLOG_RUNNING_XACTS` to bound outstanding xids. Extend
+[`parse_running_xacts`](../src/filter/main_data.rs) to read the xid array and
+respect `subxid_overflow`. Absence from a snapshot cannot distinguish commit
+from abort. Records arrive from bgwriter and checkpoints
 
 Coordinate [parallel bootstrap decode](performance.md) completion with pending
 rows and deferred TOAST. Scratch writes alone cannot acknowledge deferred tuples

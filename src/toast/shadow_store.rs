@@ -2,9 +2,7 @@
 //!
 //! Shadow stores physical TOAST heaps and indexes while replaying source WAL,
 //! so external values can use local index lookups without ClickHouse chunk
-//! mirror. Select with `[toast] mode = "shadow"`; see
-//! `plans/shadow_toast.md`. Greenfield bootstrap and live CDC both use this
-//! store.
+//! mirror. See `architecture/shadow-toast.md` for deprecated `shadow` mode.
 //!
 //! Store is read-only. Shadow receives data through WAL replay, so write methods
 //! reject decoded `ToastRow` values.

@@ -1,10 +1,8 @@
 //! Does PostgreSQL still hand back a TOAST value after the row that referred
 //! to it is gone?
 //!
-//! `plans/shadow_toast.md` proposes reading external values out of shadow's
-//! physical TOAST heaps instead of the ClickHouse chunk mirror. The design
-//! requires `HeapTupleSatisfiesToast` to ignore xmax so values remain readable
-//! until physical reclamation. Tests identify which operations reclaim chunks.
+//! `HeapTupleSatisfiesToast` ignores xmax, so values remain readable until
+//! PostgreSQL reclaims their chunks.
 //!
 //! Opportunistic pruning (`heap_page_prune_opt`) can remove chunks as soon as
 //! cleanup horizon passes deleting transaction, without VACUUM. Shadow does

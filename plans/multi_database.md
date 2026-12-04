@@ -26,8 +26,9 @@ bootstrap. Assert row contents and durable progress across handoff to live WAL
 ## Backup-based table loads
 
 Support `initial_load = "base_backup"` and `initial_load = "object_store"` for
-each followed database. [Backup backfill](../src/backfill/backup_backfill.rs)
-currently requires one target database per request set through `target_db_oid`
+each followed database. Config rejects backup modes under `[database.*]`, and
+[object-store gap replay](../src/backfill/backup_backfill.rs) requires one target
+database per pass
 
 Partition requests by database or explicitly extend that contract. Preserve
 per-database catalog-skew checks, descriptor lookup, physical locators, and route

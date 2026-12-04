@@ -78,11 +78,10 @@ reads and copying every mirror row with its version. See
 [local store](../src/toastdb/mod.rs) and
 [migration](../src/backfill/toast_migration.rs)
 
-Shadow mode reads external values from PostgreSQL's own TOAST heaps instead of
-writing chunks to a mirror. See
-[shadow TOAST architecture](shadow-toast.md),
-[large-value limitations](../docs/limitations.md#shadow-value-mode) and
-[shadow TOAST plan](../plans/shadow_toast.md)
+Deprecated shadow mode reads external values from PostgreSQL's own TOAST heaps.
+See [shadow TOAST architecture](shadow-toast.md),
+[large-value limitations](../docs/limitations.md#shadow-value-mode), and
+[migration to local mode](../docs/configuration.md#migrate-from-shadow-to-local)
 
 Disabled mode keeps no value store. A value can still be restored when its
 chunks appear in same transaction's WAL. Otherwise, it becomes NULL, or column

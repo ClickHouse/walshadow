@@ -79,7 +79,7 @@ CPU, memory, and part tradeoffs; do not claim gains from wire compression alone
 | Filter CRC consumes a core | Parallelize independent record work while preserving output order |
 | Per-record allocation dominates | Evaluate inline storage for small block-reference lists |
 | Catalog refresh work dominates | Narrow invalidation only after measuring recapture and cache cost |
-| TOAST fetch or materialization dominates | Compare ClickHouse and [shadow modes](../architecture/shadow-toast.md) |
+| TOAST fetch or materialization dominates | Compare ClickHouse and [local value modes](../docs/configuration.md#value-mode) |
 | Oracle cells dominate output memory | Pack one column's cells into a shared buffer instead of one allocation each |
 | Open transaction inputs dominate RSS | Compress raw transaction segments in memory; keep spill regardless of ratio |
 | Commit-time encoding dominates latency | Encode before commit, after defining unresolved-value and rollback state |
@@ -139,7 +139,7 @@ External-pointer detection happens after decode, so workers become concurrent
 writers to deferred storage. Choose serialized spool writer or per-worker spools
 with deterministic merge and restart ownership. Preserve
 [rows awaiting transaction outcomes](bootstrap.md) and
-[shadow TOAST readiness](shadow_toast.md), bound both queued bytes and jobs
+[deferred value read bounds](bootstrap_ordering.md). Bound queued bytes and jobs
 
 Tune fetch/decompress concurrency, decode workers, and inserter connections
 independently. Estimate inserter demand from batch production rate and measured
@@ -149,11 +149,10 @@ Parallel spilled transactions need concurrent readers or separate file handles
 ## Shared ordering and deferred investigations
 
 Re-prove byte-before-record replay reachability when splitting pump and worker
-Current independent walsender progress cannot resolve a wait for bytes a new
-[replay callback](custom_rmgr.md) or [TOAST fence](shadow_toast.md) withholds
+Include waits introduced by a [replay callback](custom_rmgr.md)
 
 Hot-table sharding must keep stable key ownership and compose inserter completion
-counts with future [destination](extensions.md#multiple-clickhouse-destinations)
+counts with future [destination](extensions.md#independent-destination-progress)
 counts. For weaker DDL barriers, distinguish seal/epoch changes from destructive
 drains and prove mapping changes cannot overtake rows under old schema
 

@@ -299,8 +299,9 @@ Nullable, and increments `toast_values_filled_default`. Bootstrap skips TOAST
 relations, so existing external values load as NULL. Use this when ClickHouse
 does not need large values and their storage cost is not justified
 
-`mode = "shadow"` stores large values in shadow PostgreSQL instead of
-ClickHouse. Choose it only when limits below are acceptable
+`mode = "shadow"` is deprecated. Use `mode = "local"` to keep large values on
+local disk. Existing deployments can [migrate to local](#migrate-from-shadow-to-local)
+without a fresh bootstrap
 
 **Costs and constraints:**
 
@@ -338,8 +339,7 @@ The switch is one-way: in `local` mode shadow stops replaying TOAST heaps.
 Restarting in plain `shadow` mode before step 3 discards the local store, so
 a later migration starts over. A fresh bootstrap restarts it too
 
-See [limitations](limitations.md#shadow-value-mode) before enabling
-this mode
+See [shadow value mode limitations](limitations.md#shadow-value-mode)
 
 ### Value size cap
 

@@ -11,17 +11,16 @@ At `1267db7`, PostgreSQL 18.6 / ClickHouse 26.8.1.951 WAL probes preserve
 `repeat('x', n)` TEXT at 8 KiB, 32 MiB, and 128 MiB under defaults, with exact
 lengths and MD5s. An explicit 64 MiB cap substitutes NULL for 128 MiB under
 default overflow policy; `error` returns decoded size `134217728` and cap
-`67108864`. `numeric(10,2)` NaN returns an unsupported-value error naming column
-and available policies. These are pipeline outcomes, not daemon crash evidence
+`67108864`. The old Decimal NaN default rejected the value and named the column
+and available policies. These probes exercise the pipeline
 
 Test daemon exit and restart for those rejection cases with recorded config,
 exit diagnostics, and durable positions. Keep incompressible values, other load
 modes, and [recovery matrix](verification.md) separate from successful TEXT case
 
-Keep rejection as default for non-finite Decimal values. PostgreSQL constrained
-numeric accepts NaN; ClickHouse Decimal cannot represent it. Existing String
-mapping and explicit `nan` substitutes provide policy choices. Do not silently
-skip a row or acknowledge failed work to keep pipeline running
+Set `nan = "reject"` for recovery drills. Non-finite numeric values mapped to
+Decimal default to zero. String mapping preserves source text. See
+[replacement options](../docs/table-selection.md#replace-nan-and-infinity)
 
 Report relation, column, reason, effective policy, and blocked WAL position
 without raw payload. For size rejection include decoded bytes and configured
@@ -34,8 +33,7 @@ rejected WAL by itself
 Review default oversize substitution explicitly: NULL/type-default output is
 lossy even if process stays alive. Surface effective policy and substitution
 counts to operators; distinguish intentional substitution from full-value
-success. Keep [large-value tests](verification.md#verify-value-fidelity-and-recovery)
-independent of [TOAST reclamation](shadow_toast.md)
+success. See [large-value tests](verification.md#verify-value-fidelity-and-recovery)
 
 ## Remaining work
 
@@ -51,13 +49,6 @@ Native insert-tail probes using
 These probes submit decoded cells directly; add source configuration/WAL tests
 before claiming every override reaches this path. Wire-width checks already
 reject larger physical overflows and do not replace declared-domain checks
-
-Live fast-default probe also diverges: create keyed table, insert one row, then
-`ADD COLUMN v numeric DEFAULT 'NaN'` and insert another row with `v = 1.25`.
-Automatic `Nullable(String)` stores old row as `nan`, unlike source text `NaN`;
-new finite row remains `1.25`. Render non-finite String defaults as quoted source
-text before applying Decimal-specific rejection or substitutes. Current renderer
-returns bare `nan` regardless of target
 
 1. Validate finite date/timestamp values against supported destination calendar
    ranges, accounting for precision and timezone. Choose and document supported
@@ -75,7 +66,7 @@ returns bare `nan` regardless of target
 5. Extend existing aggregate `toast_values_filled_oversize_total` with relation
    and reason attribution and non-finite substitution counts. Include column
    and effective policy in errors without logging raw values. Keep default substitutions
-   separate from row counts; document possible recounting on retries
+separate from row counts; document possible recounting on retries
 
 Apply checks across streaming, COPY, heap-page, and backup loads. Document
 changes from implicit truncation or default substitution in

@@ -25,9 +25,7 @@ All cases below drain successfully despite different final rows
 
 Drop/recreate under default retain also leaves both generations' rows. Treat
 that as selected retention policy, not unexplained loss; test explicit warn/drop
-policies separately. Column rename/drop without target-name overrides, `CLUSTER`,
-and automatic nullable widening converged in these probes. Keep mapped-column, pinned-type,
-restart, and combined-transaction cases below
+policies separately
 
 ## Relation renames
 
@@ -70,9 +68,10 @@ stops replication
 Restart replays schema event from `emitter_ack`. Each column `ALTER` uses
 `IF [NOT] EXISTS`, so manually rebuilding destination with new schema should
 let replay skip completed changes. Verify this for `MODIFY COLUMN`: ClickHouse
-also rejects replaying it on a rebuilt key column. Operator docs cover only
-type changes; document drops and renames too. Type changes report rebuild
-instructions, but drops and renames report raw server errors
+also rejects replaying it on a rebuilt key column. Extend the
+[operator procedure](../docs/schema-changes.md#migrate-a-rejected-key-type-change)
+to cover recovery after drops and renames. Report rebuild instructions in
+those errors
 
 When whole row acts as key, changing its columns changes row identity.
 Rewriting stored rows is required to update their keys. Handle each operation:
@@ -127,16 +126,12 @@ warning followed by incomplete routing is not rejection
 | Transition | Required decision or test |
 |---|---|
 | Drop NOT NULL, then insert NULL | Pinned destination type only warns, and emitter writes type default for NULL into non-Nullable columns. Reject instead of substituting |
-| Create an unlogged table or switch to unlogged | Persistence never reaches schema diff. Reject replication scope that cannot receive its row changes |
+| Create an unlogged ordinary table or switch to unlogged | Reject replication scope that cannot receive its row changes. Partition checks already reject unlogged leaves |
 | Drop and recreate a name | Verify warn/drop policies and restart preserve chosen generation policy |
 | Drop with CASCADE or a refused RESTRICT | Apply chosen dependent-object policy and preserve unaffected mappings |
 
-Column DDL must address destination columns by mapped name. `DROP COLUMN`
-resolves destination name by attribute number. `RENAME COLUMN` renames to new
-source name while mapping takes column rule's target name
-
-Cover configured target names through column rename/drop, including restart
-Compare schema-change tests against canonical source rows, not literals
+Verify mapped column rename and drop across restart, including a rule keyed
+only by the old source column name. Compare against canonical source rows
 
 ## Column retype
 

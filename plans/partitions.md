@@ -64,6 +64,5 @@ including `_leaf_oid`, for each case below. Include restart during a transaction
   `ReplacingMergeTree`
 - `DROP TABLE` of a whole tree under each drop policy
 - foreign partitions skipped by streaming and root load
-- root load configured for backup uses `copy` instead
-- bootstrap from scratch with transactions open across backup end and pending
-  rows staged separately for each partition
+- abort and restart with pending partition rows after greenfield bootstrap,
+  extending [commit coverage](../tests/bootstrap_partition_ch.rs)

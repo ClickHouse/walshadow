@@ -16,21 +16,6 @@ shadow, even when every other column encodes locally
 `ENCODE_NATIVE` round trip, with daemon and shadow CPU. Extend it per family
 before opening gates, and before widening element coverage
 
-## Local array path
-
-`ColumnBuf::Array` holds row end offsets and a child buffer; merges rebase
-offsets by child element count. `ArrayBody` walks borrowed on-disk `ArrayType`
-bodies against `ARRAY_ELEMS`, a static layout table of element length,
-alignment, and by-value flag taken from PostgreSQL
-`src/include/catalog/pg_type.dat`. `local_array` admits a column only when
-source element and target element kind agree; other pairs keep oracle. COPY
-stores `array_send` through `array_from_send`, so every input path reaches the
-same walk. `with_roots` builds each wrapper level in its own stack frame,
-because `clickhouse-c-rs` wrappers borrow their child builder
-
-New families reuse this path: vectors feed the array buffer, maps add tuple
-children
-
 ## Remaining work
 
 | Area | Change |
@@ -46,14 +31,11 @@ Version transaction or deferred-load formats only if their representation change
 
 ### Domains
 
-Array bodies carry original element OIDs, including domain OIDs after
-descriptor normalization, so arrays of domains miss `ARRAY_ELEMS` and stay on
-oracle. Separate `domain` branch resolves domain base OIDs and typmods during
-catalog construction and reads `typelem`, but does not carry element layout
-into `RelAttr`. Reuse that resolution when composing changes, retaining enough
-metadata to resolve element identities at record boundary. Cover domains over
-arrays and arrays of domains separately. Keep pinned worker, SQL snapshot, and
-source bootstrap metadata consistent
+Arrays of domains stay on the oracle path. Reuse `RelAttr::domain_elem`
+when extending local codecs. Validate the original element OID in the array
+header and use the base type for conversion. Cover domains over arrays and
+arrays of domains separately. Keep pinned worker, SQL snapshot, and source
+bootstrap metadata consistent
 
 ### Null and empty semantics
 

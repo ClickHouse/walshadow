@@ -38,9 +38,9 @@ Extend existing TOAST and type suites with:
   and MD5s after WAL replay. Test incompressible bodies, cap boundaries, explicit
   native JSON mapping, and restart. Do not infer native JSON semantics from
   automatic String mapping or row count
-- Compressed external, unchanged, and same-transaction values under shadow and
-  disabled modes, matching ClickHouse-mode cases in
-  [TOAST harness](../tests/toast_e2e.rs)
+- Compare remaining compressed, unchanged, and same-transaction cases across
+  [ClickHouse](../tests/toast_e2e.rs) and [local storage](../tests/toastdb_ch.rs).
+  Verify default fills in disabled mode when WAL lacks the chunks
 - One fixture loaded by COPY, direct bootstrap, base backup, and object store,
   with pending transactions, deferred TOAST, and restart; compare destination
   rows across modes as well as against source
@@ -92,9 +92,9 @@ committed-spill recovery path without a failing case demonstrating need
 
 Extend [restart harness](../tests/kill_restart.rs) with ClickHouse outage through
 retry exhaustion, supervisor restart, and recovery after connectivity returns
-Cover a transaction spanning WAL segments, partial batch success, and later
-inserts completing before an earlier insert. Compare final rows and durable
-progress with uninterrupted execution. Verify missing retained WAL fails clearly
+Cover partial batch success and later inserts completing before an earlier
+insert during outage. Compare final rows and durable progress with uninterrupted
+execution. Verify missing retained WAL fails clearly
 Add crash points while a spilled plan is written and while it replays, then
 assert restart clears scratch and converges
 
