@@ -164,9 +164,10 @@ old values until merges finish
 
 ### Shadow value mode
 
-`[toast] mode = "shadow"` (see
-[configuration](configuration.md#value-mode)) serves both a greenfield
-bootstrap and live CDC. It has three important limitations:
+`[toast] mode = "shadow"` is deprecated. Existing deployments can
+[migrate to local mode](configuration.md#migrate-from-shadow-to-local)
+without a fresh bootstrap. Shadow mode serves greenfield bootstrap and live CDC
+with these limitations:
 
 - **Partial reclamation fence.** `[toast] source_horizon_pin` holds source
   xmin so prune and vacuum keep values pending rows reference. It does not
@@ -179,8 +180,8 @@ bootstrap and live CDC. It has three important limitations:
 - **Shadow stores required data, not only catalog state.** Losing shadow does
   not lose a ClickHouse chunk mirror, but it does lose values stored by this
   mode. Recovery requires a fresh bootstrap
-- **No migration path.** Modes store different history. Switching an
-  existing deployment requires a fresh bootstrap
+- **One-way migration.** After switching to `local`, returning to `shadow`
+  requires a fresh bootstrap
 
 Shadow reads current generation directly, avoiding mirror's mixed-generation
 ambiguity described above. A reused value ID can still return a newer value.

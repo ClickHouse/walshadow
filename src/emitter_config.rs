@@ -359,13 +359,13 @@ pub struct BootstrapSettings {
 ///
 /// `Clickhouse` mirrors every chunk into a per-relation `ReplacingMergeTree`
 /// keyed by physical tuple location. `Local` keeps the same TID-keyed history
-/// in an append-only log under `local_dir`. `Shadow` reads PostgreSQL TOAST
-/// heaps and writes no chunks. `Disabled` keeps no store. Values can still be
+/// in an append-only log under `local_dir`. Deprecated `Shadow` reads
+/// PostgreSQL TOAST heaps. `Disabled` keeps no store. Values can still be
 /// restored from chunks in the same transaction's WAL. Other values become
 /// NULL, or target type's default when not Nullable, and increment
 /// `toast_values_filled_default`. Switching mode requires fresh bootstrap
 /// because each mode stores different history, except `shadow` or
-/// `clickhouse` to `local` through `new_mode`. See `plans/shadow_toast.md`
+/// `clickhouse` to `local` through `new_mode`. See `docs/configuration.md`
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToastMode {

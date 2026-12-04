@@ -23,9 +23,8 @@ Keep existing commit hold and durable descriptor promotion
 ## Required constraints
 
 Negotiate capability, PostgreSQL major, protocol, and custom ID before rewriting
-Never send custom records to an unprepared shadow. External shadows require
-explicit opt-in. Preserve record length, body, alignment, and following LSNs,
-and recompute CRC
+Send custom records only to a managed shadow that confirmed support. Preserve
+record length, body, alignment, and following LSNs. Recompute CRC
 
 Keep original record classification recoverable when reading filtered archives
 A custom record without required provenance must not disappear as an unknown
@@ -87,13 +86,11 @@ Discard provisional reads and misses on abort. A timeout may release
 redo. Require a matching replay position for any catalog scan.
 
 Filtered archive may run ahead of pending capture only under descriptor recovery
-rules. When combined with [shadow TOAST](shadow_toast.md), archive publication
-also obeys reclamation gate. Include both gates in [wait-dependency audit](coordination.md)
+rules. Include archive publication in [wait-dependency audit](coordination.md)
 
 ## Implementation sequence
 
-1. Measure current holds; evaluate direct bridge replay-position reads as smaller
-   latency improvement while retaining successor-byte withholding
+1. Measure command-boundary hold frequency and cost.
 2. Prove protocol, shared ring, callback placement, timeout, and unarmed replay
    with synthetic records before filter can rewrite live traffic
 3. Add pre-wire arm, original-classification manifest, archive interpretation,
@@ -105,9 +102,9 @@ also obeys reclamation gate. Include both gates in [wait-dependency audit](coord
 
 ## Completion
 
-Measure boundary frequency and stall cost first. Prove callback placement with
-same-transaction DDL/DML and catalog reads. Inject daemon, worker, socket, and
-postmaster failure before and after arm, receipt, capture, and release
+Prove callback placement with same-transaction DDL/DML and catalog reads.
+Inject daemon, worker, socket, and postmaster failure before and after arm,
+receipt, capture, and release
 
 Test ring exhaustion, stale sessions, timeout, archive replay, missing module,
 and restart with retained custom records. Keep fallback available per boundary

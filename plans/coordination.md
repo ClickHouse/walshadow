@@ -5,28 +5,26 @@ plans; these contracts identify changes that cannot be designed independently
 
 | Shared seam | Workstreams | Contract to preserve |
 |---|---|---|
-| WAL publication before decoder dispatch | [Replay callback](custom_rmgr.md), [shadow TOAST](shadow_toast.md), [performance](performance.md) | Arm or classify before publishing bytes, then prove every decoder replay wait remains reachable under backpressure |
-| Filtered archives and manifests | [Replay callback](custom_rmgr.md), [shadow TOAST](shadow_toast.md), [failover](failover.md) | Recover original record meaning, gate destructive bytes on every recovery path, validate branch and fork prefix before publication |
-| Durable resume floor | [Bootstrap](bootstrap.md), [verification](verification.md), [shadow TOAST](shadow_toast.md), [destinations](extensions.md#multiple-clickhouse-destinations) | Account for unresolved transactions, pending rows, deferred reads, queued work, and every required destination before retention or cleanup advances |
-| Full physical identity | [Catalog](catalog.md), [shadow TOAST](shadow_toast.md) | Key by tablespace, database, and filenode; preserve relation OID and generation separately for logical ownership and retirement |
-| Schema planning and route snapshots | [Schema](schema.md), [runtime config](runtime_config.md), [fuzzing](fuzzing.md), [destinations](extensions.md#multiple-clickhouse-destinations) | Validate transaction before effects, retain source baseline separately from destination projection, publish mapping after successful application |
-| Bootstrap jobs and deferred storage | [Performance](performance.md), [bootstrap](bootstrap.md), [shadow TOAST](shadow_toast.md) | Assign completion identity before parallel decode, retain original load version, make deferral safe for concurrent writers and restart |
+| WAL publication before decoder dispatch | [Replay callback](custom_rmgr.md), [performance](performance.md) | Arm or classify before publishing bytes, then prove every decoder replay wait remains reachable under backpressure |
+| Filtered archives and manifests | [Replay callback](custom_rmgr.md), [failover](failover.md) | Recover original record meaning and validate branch and fork prefix before publication |
+| Durable resume floor | [Bootstrap](bootstrap.md), [verification](verification.md), [destinations](extensions.md#independent-destination-progress) | Account for unresolved transactions, pending rows, deferred reads, queued work, and every required destination before retention or cleanup advances |
+| Full physical identity | [Catalog](catalog.md) | Key by tablespace, database, and filenode; preserve relation OID and generation separately for logical ownership and retirement |
+| Schema planning and route snapshots | [Schema](schema.md), [runtime config](runtime_config.md), [fuzzing](fuzzing.md), [destinations](extensions.md#independent-destination-progress) | Validate transaction before effects, retain source baseline separately from destination projection, publish mapping after successful application |
+| Bootstrap jobs and deferred storage | [Performance](performance.md), [bootstrap](bootstrap.md), [bootstrap ordering](bootstrap_ordering.md) | Assign completion identity before parallel decode, retain original load version, make deferral safe for concurrent writers and restart |
 | Timeline crossing | [Failover](failover.md), [runtime config](runtime_config.md), [verification](verification.md) | Fence abandoned ordinary state, retain prepared state when supported, compare positions through lineage |
 | Recovery evidence | [Bootstrap](bootstrap.md), [fuzzing](fuzzing.md), all storage changes | Test crashes around persistence and publication, assert rows and durable progress, retain minimized regressions |
 
 ## Resolve before composing publication gates
 
-Current byte-before-record ordering allows decoder waits to observe WAL already
-sent to shadow. A replay callback permits receipt ahead while holding redo;
-TOAST reclamation saves affected values before sending those bytes. Both need
-a hook before publication and a fresh check for deadlocks
+Current byte-before-record ordering lets the decoder wait for WAL already sent
+to shadow. Arm a replay callback before publishing its record. Let receipt run
+ahead while holding redo within bounded buffers
 
-Holding destructive records can deadlock: advancing resolved floor requires
-pump progress, while catalog capture stops pump until shadow replays past each
-boundary. See [shadow TOAST](shadow_toast.md) for details
+Check wait dependencies before changing publication order. Catalog capture
+waits for shadow replay, and advancing resolved floor requires pump progress
 
-Bound arm slots, record queues, staged archives, spilled values, and deferred
-tuples independently, then measure combined memory and disk budgets
+Bound arm slots, record queues, staged archives, and deferred tuples
+independently, then measure combined memory and disk budgets
 
 Keep raw witness WAL separate from filtered shadow WAL. Witness durability,
 shadow replay, destination acknowledgement, and resume safety prove different

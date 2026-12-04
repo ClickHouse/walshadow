@@ -28,17 +28,10 @@ remain errors
 
 ## Archives and backups
 
-Do not reimplement archive lineage or ancestor-backup replay. PostgreSQL 18.6 /
-ClickHouse 26.8.1.951 tests at `1267db7` pass for ancestor-backup bootstrap,
-[backup gap replay across promotion](../tests/backfill_gap_across_promotion.rs),
-and [control-plane recovery](../tests/control_plane_e2e.rs): descendant copies
-when ancestor segments are partial, two forks within one segment, source slot
-ahead of replay, archive history discovery after source death, and restart inside
-fork barrier
-
-Archive discovery after source death proves recovery within already accepted
-branch; it does not authorize crossing onto an unproved live source. Retain that
-distinction when extending recovery
+Archive history can locate descendant copies of ancestor segments. Adopting a
+new branch still requires live source proof. Extend
+[control-plane recovery tests](../tests/control_plane_e2e.rs) and
+[backup gap replay tests](../tests/backfill_gap_across_promotion.rs)
 
 Prove slotless pause resumes after source recycles WAL. Add restart with an
 unsealed descendant segment and archive-only shadow recovery, verifying either
@@ -65,8 +58,7 @@ alone cannot make shadow cross safely. Test failure without shadow PANIC/FATAL,
 then enable only after source and shadow agree on overwritten LSN
 
 Keep fork-prefix durability explicit when descendant segment is unsealed
-Coordinate atomic archive publication with [TOAST gate](shadow_toast.md) and
-custom-record [provenance](custom_rmgr.md)
+Coordinate atomic archive publication with custom-record [provenance](custom_rmgr.md)
 
 Sequence ordinary-state fence, overwritten-continuation support, and remaining
 fork-prefix durability proofs. Keep refusal until each enabled case advances

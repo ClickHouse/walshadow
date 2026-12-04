@@ -21,14 +21,14 @@ writes. A documented limitation does not imply code rejects it
 
 | Plan | Next step |
 |---|---|
-| [Value coercion](value_coercion.md) | Reject Decimal precision loss and signedness corruption; fix String NaN defaults; prove rejection recovery |
+| [Value coercion](value_coercion.md) | Reject Decimal precision loss and signedness corruption; align default and row encoding; prove rejection recovery |
 | [Runtime configuration](runtime_config.md) | Locate owning UI and reproduce stale/dead state; expose existing controls there |
 | [Schema changes](schema.md) | Fix routing after renames and handling of replica identity changes; define policy for sort key changes; reject unlogged tables before destination changes |
 | [Catalog completeness](catalog.md) | Stop when a surviving relation has lost buffered payload |
 | [Bootstrap visibility](bootstrap.md) | Prove pending-row recovery across load modes and restart |
 | [Bootstrap ordering](bootstrap_ordering.md) | Extend TOAST reads at page LSN and replacement evidence to per-table and pending loads |
 | [Verification](verification.md) | Prove value fidelity and restart without skipping WAL |
-| [Observability model](observability.md) | Migrate pre-existing families into the classes, add the debug exposition flag, fix the three alerts the model exposes |
+| [Observability model](observability.md) | Migrate metric families, add a debug flag, verify health and lag alerts |
 
 ## Further work
 
@@ -39,7 +39,6 @@ writes. A documented limitation does not imply code rejects it
 | [Fuzzing](fuzzing.md) | Find parser and schema-transition interactions beyond fixed regressions |
 | [Performance](performance.md) | Establish healthy sustained WAL baseline with exact reconciliation before tuning |
 | [Failover](failover.md) | Fence unplanned promotion and prove remaining archive/restart fault cases |
-| [Shadow TOAST reclamation](shadow_toast.md) | Keep historical values readable under lag and restart |
 | [Replay callback](custom_rmgr.md) | Reduce measured command-boundary capture stalls |
 | [Dependencies](dependencies.md) | Replace generic protocol code when an adapter preserves behavior |
 | [Tier 2 containers](tier2.md) | Remove shadow round trips for array, map, and vector columns |

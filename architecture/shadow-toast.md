@@ -1,5 +1,8 @@
 # Shadow TOAST storage
 
+Shadow TOAST is deprecated. See
+[migration to local mode](../docs/configuration.md#migrate-from-shadow-to-local)
+
 ![Shadow TOAST data and replay paths](shadow-toast.svg)
 
 Shadow value mode keeps PostgreSQL TOAST heaps and indexes in shadow instead of
@@ -22,8 +25,7 @@ Adding a relation later requires shadow to already hold its TOAST heap.
 Relations created after bootstrap qualify through their file creation records.
 Older relations must be included in bootstrap, since a running standby cannot
 be seeded later. Admission rejects relations with missing TOAST heaps, whether
-added by opt-in or config. Re-bootstrap with relation included, or use
-ClickHouse mirror mode
+added by opt-in or config
 
 ## Reads and retention
 
@@ -51,9 +53,6 @@ value ID, compare the newest chunk's `xmin` with the highest transaction ID
 assigned when the row's WAL record was written. A newer chunk belongs to a
 replacement. If some chunks are missing and the rest are older, PostgreSQL
 removed part of the original value.
-
-See how walshadow could save values before shadow removes them in the
-[safe reclamation plan](../plans/shadow_toast.md)
 
 ## Source horizon pin
 

@@ -147,9 +147,10 @@ replicated values. Document syntax and migration behavior once implemented
 
 ## Additional settings
 
-Evaluate per-query ClickHouse settings, column exclusion, and
-per-table truncate policy only where current rules cannot express required
-behavior. Creation-time settings must not pretend to migrate existing tables
+Evaluate per-query ClickHouse settings, column exclusions in auto-discovered
+projections, and per-table truncate policy. Set truncate policy globally through
+[`truncate_strategy`](../docs/schema-changes.md#keep-clickhouse-rows-after-truncate).
+Creation-time settings apply to new tables
 Validate unsupported changes before routing new rows
 
 If config workloads become large, batch resolver publication for one transaction
@@ -191,6 +192,6 @@ and relevant commit boundary. Track delivery health separately from last config
 write. Test old/new config-table schema compatibility, bulk config writes in one
 transaction, and abandoned-branch settings with [failover](failover.md)
 
-Keep destination connection definitions local if [fan-out](extensions.md#multiple-clickhouse-destinations)
-lands, allow logical route rules in source overlay. Freeze resolved route/schema
-snapshot for backfill and coordinate changes through [schema planning](schema.md)
+Keep named destination connections local. If source config gains route rules
+for named connections, reference logical names there. Freeze route and schema
+for backfill. Coordinate changes through [schema planning](schema.md)

@@ -1,12 +1,10 @@
 # Observability model
 
-Problem: metric families grew one incident at a time. Main carries about 190
-families and 24 `_seconds` wall clocks, nothing documents what belongs in a
-metric versus a span versus a log, and the production surface (dashboards in
-`data-plane-application/o11y/dashboarding/pkg/dashboards/walshadow`, alerts in
-`helm-charts/lighthouse-base/templates/rules/datagres.yaml`) reads about a third
-of them. The rules below fix what belongs where; the migration of the
-pre-existing families is the open work.
+Consolidate overlapping metrics and move incident-only signals to debug
+exposition, spans, or logs. Update dashboards under
+`data-plane-application/o11y/dashboarding/pkg/dashboards/walshadow` and alerts
+under `data-plane-application/helm-charts/lighthouse-base/templates/rules/datagres.yaml`
+alongside exporter changes.
 
 ## Tiers
 
@@ -72,13 +70,13 @@ family they read.
 | `bootstrap_bytes_tapped`, `backfill_backup_bytes_total`, `backfill_copy_bytes_total`, `timeline_prefix_bytes_verified_total` | `wal_bytes_total{flow}` |
 | `archive_wal_segments_total` | `wal_bytes_total{flow="archive_fetched"}` in bytes |
 | `xact_bytes_in_memory`, `spill_bytes_active`, `drain_resident_bytes`, `drain_chunk_resident_bytes`, `drain_row_resident_bytes`, `toast_xact_spool_bytes`, `resident_payload_bytes`, `resident_payload_peak_bytes`, `raw_pending_bytes`, `desc_log_tail_bytes` | `buffer_bytes{buffer}` |
-| `bootstrap_deferred_bytes`, `bootstrap_deferred_spool_bytes`, `bootstrap_deferred_replay_bytes`, `bootstrap_deferred_replayed_bytes` | derive: `stage_progress` for bootstrap_deferred already carries the replay ratio; the spool byte gauges also wrap below zero (u64 underflow in the deferred footprint), fix or drop |
+| `bootstrap_deferred_bytes`, `bootstrap_deferred_spool_bytes`, `bootstrap_deferred_replay_bytes`, `bootstrap_deferred_replayed_bytes` | use `stage_progress` for the replay ratio, keep byte footprints for debug |
 | `bootstrap_parts_total`, `bootstrap_parts_done`, `bootstrap_tuples_emitted`, `bootstrap_pages_walked`, `bootstrap_files_walked`, `bootstrap_files_skipped_unmapped`, `bootstrap_replay_covered_rows_total` | derive from `stage_progress`; pages and files walked to debug |
 | `bootstrap_gate_chunks_gated_total`, `bootstrap_gate_multixact_emitted_total` | debug |
 | `emitter_retries_attempted_total`, `emitter_reconnects_total`, `bridge_errors_by_op`, `bridge_reconnects_total`, `oracle_errors_total`, `oracle_conversion_errors_total`, `timeline_switch_failures_by_reason`, `source_endpoint_swap_failures_total`, `catalog_boundary_hold_failures_total`, `toast_fetch_miss_total` | `errors_total{component,kind}` |
 | `inserter_ch_seconds_total`, `archive_fetch_seconds_total` | `request_duration_seconds{target}` histograms; the counters go once the histograms exist |
 | `resident_seal_seconds_total`, `archive_wait_seconds_total`, `archive_replay_seconds_total`, `oracle_resolve_seconds_total`, `toast_chunk_put_seconds`, `toast_value_fetch_seconds`, `toast_value_wait_seconds`, `decoder_buffer_lock_wait_seconds_total`, `catalog_boundary_hold_seconds_total`, `pending_hold_seconds_total`, `desc_capture_seconds_total`, `timeline_transition_seconds_total`, `bridge_request_seconds_by_op`, `bridge_lock_wait_seconds_by_op`, `bridge_service_seconds_by_op` | debug; `worker_seconds_total` and the histograms carry the operator view |
-| `xacts_committed_total`, `xacts_aborted_total`, `emitter_xacts_total`, `decoder_decoded_total`, `decoder_records_by_op`, `raw_decode_records_by_kind_op`, `raw_decode_rows_by_op`, `queue_records_out_total`, `queue_jobs_out_total`, `decode_jobs_in_total`, `decode_rows_out_total`, `insertbatch_rows_in_total`, `insertbatch_batches_out_total`, `inserter_batches_in_total`, `emitter_blocks_total`, `resident_raw_bytes_total`, `resident_stored_bytes_total`, `xact_plan_rows`, `xact_plan_bytes_by_storage`, `xact_plan_failures_by_reason` | debug: pipeline internals; `queue_records_out_total` stays in the user tier as the WAL record throughput until `wal_bytes_total{flow="received"}` exists |
+| `xacts_committed_total`, `xacts_aborted_total`, `emitter_xacts_total`, `decoder_decoded_total`, `decoder_records_by_op`, `raw_decode_records_by_kind_op`, `raw_decode_rows_by_op`, `queue_records_out_total`, `queue_jobs_out_total`, `decode_jobs_in_total`, `decode_rows_out_total`, `insertbatch_rows_in_total`, `insertbatch_batches_out_total`, `inserter_batches_in_total`, `emitter_blocks_total`, `resident_raw_bytes_total`, `resident_stored_bytes_total`, `xact_plan_rows`, `xact_plan_bytes_by_storage`, `xact_plan_failures_by_reason` | debug: pipeline internals; keep WAL throughput visible via `position_lsn{at="received"}` |
 | `pump_queue_depth` | keep |
 | `shadow_stream_active_connections`, `bridge_up`, `crossing_wedged`, `config_backfills_pending_by_mode`, `uptime_seconds_total`, `process_cpu_seconds_total`, `process_resident_memory_bytes`, `process_threads` | keep |
 | `source_endpoint_swaps_total`, `source_endpoint_swap_pending`, `timeline_switches_total`, `source_timeline`, `floor_timeline`, `shadow_served_timeline`, `shadow_replay_timeline`, `source_info`, `promotion_*`, `pause_refrozen` | keep as failover state; candidates for one `timeline{role}` gauge class |
@@ -89,25 +87,20 @@ with the debug tier available on a flag.
 
 ## Alert work the model needs
 
-- `WalshadowNotReplicating` signal 1 reads `position_lsn{at="received"} == bool
-  0`; the member is omitted at LSN 0, so the signal cannot fire. Replace
-  it with `source_mode{mode="reconnecting"} == 1` held for the window.
-- `WalshadowNotReplicating` signal 3 (`shadow_stream_active_connections == 0`)
-  fires through every archive catch-up after a bootstrap; suppress on
-  `source_mode{mode="archive"}` as well as on the bootstrap
-  and copy stages, or export one health gauge with a reason label.
-- `WalshadowClickHouseLag` on `commit_timestamp_seconds{at="source"} -
-  ignoring(at) commit_timestamp_seconds{at="ack"}` is blind during an archive
-  catch-up, when both members are hours old and a minute apart. The SLI needs a
-  wall-clock side: ack age with an idle-source caveat, or the source head's
-  commit time fetched out of band.
+- Migrate alert queries that still read `source_received_lsn`. For receipt stalls,
+  use `source_mode` and compare movement in `position_lsn{at="received"}` with
+  source WAL movement. The exporter omits unknown positions.
+- Check alerts for zero shadow connections during archive catch-up. Suppress
+  expected disconnects while replay advances and retain detection of stalls.
+- Verify ClickHouse lag alerting during archive catch-up. Source and acknowledged
+  commit timestamps can both be old and close together. Use source head commit
+  time or acknowledgement age with an idle-source guard. The replication
+  latency histogram observes commits once delivered.
 - `WalshadowApplyLagSeconds` keeps its `< +Inf` workaround until the shadow
   replay commit-time member exists.
 
 ## Open
 
 - Debug exposition flag for the debug tier.
-- `docker/grafana` dashboard: make it the in-tree reference of the metrics
-  that matter: one panel per class and user-tier family above, nothing from
-  the debug tier, and a new family is not admitted until it has a panel
-  there. The data-plane-application Go source stays the operator view.
+- Bring `docker/grafana` panels in line with the default exposition and keep
+  `data-plane-application` dashboards current as families change.
