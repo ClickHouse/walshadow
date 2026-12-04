@@ -141,6 +141,23 @@ impl ChunkStore for MigratingStore {
             .await
     }
 
+    fn mixed_bounds(&self) -> bool {
+        self.read.mixed_bounds()
+    }
+
+    async fn replayed_through(&self) -> Option<u64> {
+        self.read.replayed_through().await
+    }
+
+    async fn fetch_bounded(
+        &self,
+        db_oid: u32,
+        toast_relid: u32,
+        values: &[(u32, usize, u64)],
+    ) -> Result<Vec<FetchedValue>, ChunkStoreError> {
+        self.read.fetch_bounded(db_oid, toast_relid, values).await
+    }
+
     async fn truncate_mirror(&self, db_oid: u32, toast_relid: u32) -> Result<(), ChunkStoreError> {
         let _seeding = self.local.seed_gate(db_oid, toast_relid).await;
         self.both(|s| s.truncate_mirror(db_oid, toast_relid)).await
@@ -195,7 +212,8 @@ mod tests {
         store.fetch(1, 2, id, max_lsn, 4).await.unwrap()
     }
 
-    /// Serves reads without taking writes, as shadow does
+    /// Serves reads without taking writes and judges each value at its own
+    /// bound, as shadow does
     struct ReadOnly(MemChunkStore);
 
     #[async_trait]
@@ -210,6 +228,27 @@ mod tests {
             self.0
                 .fetch_many(db_oid, toast_relid, values, max_lsn)
                 .await
+        }
+
+        fn mixed_bounds(&self) -> bool {
+            true
+        }
+
+        async fn replayed_through(&self) -> Option<u64> {
+            Some(u64::MAX)
+        }
+
+        async fn fetch_bounded(
+            &self,
+            db_oid: u32,
+            toast_relid: u32,
+            values: &[(u32, usize, u64)],
+        ) -> Result<Vec<FetchedValue>, ChunkStoreError> {
+            let mut out = Vec::with_capacity(values.len());
+            for &(id, size, lsn) in values {
+                out.push(self.0.fetch(db_oid, toast_relid, id, lsn, size).await?);
+            }
+            Ok(out)
         }
     }
 
@@ -333,6 +372,28 @@ mod tests {
         store.put(&[birth(3, 4, 50)]).await.unwrap();
         store.truncate_mirror(1, 2).await.unwrap();
         assert_eq!(fetch(&local, 4, 50).await, FetchedValue::Missing);
+
+        // Read-ahead batches only when the read store judges mixed bounds
+        assert!(store.mixed_bounds());
+        assert_eq!(store.replayed_through().await, Some(u64::MAX));
+        let death = ToastRow::tombstone(&crate::xact::spill::ToastDelete {
+            db_oid: 1,
+            toast_relid: 2,
+            blkno: 0,
+            offnum: 1,
+            source_lsn: 60,
+        });
+        read.0.put(&[death, birth(5, 9, 60)]).await.unwrap();
+        assert_eq!(
+            store
+                .fetch_bounded(1, 2, &[(1, 4, 59), (9, 4, 60)])
+                .await
+                .unwrap(),
+            [
+                FetchedValue::Assembled(vec![1, 0, 10, 0]),
+                FetchedValue::Assembled(vec![9, 0, 60, 0]),
+            ]
+        );
     }
 
     /// No replay feeds a ClickHouse mirror, so it takes every write too
