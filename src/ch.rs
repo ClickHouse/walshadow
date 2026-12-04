@@ -50,6 +50,17 @@ pub enum EmitterError {
     ServerException { code: i32, message: String },
 }
 
+impl EmitterError {
+    /// ClickHouse error code, or 0 if none was reported
+    pub fn server_code(&self) -> i32 {
+        match self {
+            Self::ServerException { code, .. } => *code,
+            Self::Client(e) => e.server_code,
+            _ => 0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CompressionChoice {
     None,

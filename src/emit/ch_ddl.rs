@@ -1797,8 +1797,15 @@ mod tests {
     async fn ddl_retry_includes_failed_reconnect() {
         let sql = "CREATE DATABASE IF NOT EXISTS retry_test";
         for (retries, idle) in [(0, false), (1, false), (2, false), (1, true)] {
-            let (config, server) =
-                crate::ch::test_support::retry_server(retries, sql, true, 0, idle, None).await;
+            let (config, server) = crate::ch::test_support::retry_server(
+                retries,
+                sql,
+                crate::ch::test_support::DDL_SETTINGS,
+                0,
+                idle,
+                None,
+            )
+            .await;
             let resolved = Arc::new(ResolvedConfig::default());
             let ddl = DdlConfig::from_resolved(
                 &resolved,

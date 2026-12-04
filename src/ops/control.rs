@@ -659,6 +659,26 @@ async fn stream_status(ctx: &SharedCtx) -> Result<String> {
         })
         .collect();
     out.insert("skipped_relations".into(), Value::Array(skipped));
+    let insert_failures: Vec<Value> = snap
+        .insert_failures
+        .iter()
+        .map(|f| {
+            let mut row = Table::new();
+            row.insert(
+                "source_table".into(),
+                format!("{}.{}.{}", f.database, f.table.namespace, f.table.name).into(),
+            );
+            row.insert(
+                "destination_instance".into(),
+                f.instance.as_deref().unwrap_or("default").into(),
+            );
+            row.insert("code".into(), i64::from(f.code).into());
+            row.insert("message".into(), f.message.clone().into());
+            row.insert("failing_since".into(), (f.since as i64).into());
+            Value::Table(row)
+        })
+        .collect();
+    out.insert("insert_failures".into(), Value::Array(insert_failures));
     out.insert(
         "lag_bytes".into(),
         (snap.shadow_apply_lag_bytes as i64).into(),
@@ -1029,6 +1049,15 @@ mod tests {
                     reason: "not_covered",
                     records: 3,
                 }];
+                snap.insert_failures = vec![crate::metrics::InsertFailureRow {
+                    database: "app".into(),
+                    table: RelName::new("public", "orders"),
+                    instance: Some("west".into()),
+                    code: 72,
+                    message: "while pushing to view".into(),
+                    since: 1_700_000_000,
+                    seconds: 61,
+                }];
             })
             .await;
         let _h = serve(sock.clone(), ctx).unwrap();
@@ -1040,6 +1069,13 @@ mod tests {
         let [skip] = &skipped[..] else { panic!() };
         assert_eq!(skip["rel_node"].as_str(), Some("16400"));
         assert_eq!(skip["records"].as_integer(), Some(3));
+        let failures = parsed["insert_failures"].as_array().unwrap();
+        let [failure] = &failures[..] else { panic!() };
+        assert_eq!(failure["source_table"].as_str(), Some("app.public.orders"));
+        assert_eq!(failure["destination_instance"].as_str(), Some("west"));
+        assert_eq!(failure["code"].as_integer(), Some(72));
+        assert_eq!(failure["message"].as_str(), Some("while pushing to view"));
+        assert_eq!(failure["failing_since"].as_integer(), Some(1_700_000_000));
     }
 
     #[tokio::test]

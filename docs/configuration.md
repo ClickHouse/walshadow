@@ -130,6 +130,8 @@ Apply live:
 - whether a source `TRUNCATE` clears ClickHouse rows
 - pause state
 - batch sizes, flush timeout, compression, and retry count
+- `[ch] materialized_views_ignore_errors`, lets new streaming `INSERT`s
+  succeed when a dependent materialized view fails. Defaults to `false`
 - source and ClickHouse endpoints
 - `[stream] skip_attribution` (default `false`): count expected skips and
   filter-dropped records per relation in

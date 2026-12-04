@@ -6,6 +6,7 @@ use std::time::Instant;
 
 use backon::BackoffBuilder;
 use clickhouse_c::BoxedAsyncClient;
+use futures::FutureExt;
 
 use crate::ch::{
     CompressionChoice, ConnectionConfig, EmitterError, UNKNOWN_DATABASE, connect_client,
@@ -146,15 +147,43 @@ impl ChConn {
         self.retry_when(is_retryable, op, on_retry).await
     }
 
-    /// Resend `op` until it succeeds, `when` rejects the error, or `backoff`
-    /// runs out. Each resend gets a fresh connection, so a failed dial is
-    /// itself a retryable attempt.
+    /// Retry `op` up to `retry.max_attempts` times if `when` accepts the error
+    pub async fn retry_when<T, Fut>(
+        &mut self,
+        when: impl Fn(&EmitterError) -> bool,
+        op: impl FnMut(BoxedAsyncClient) -> Fut,
+        on_retry: impl FnMut(&EmitterError, u32),
+    ) -> Result<T, EmitterError>
+    where
+        Fut: Future<Output = (BoxedAsyncClient, Result<T, EmitterError>)>,
+    {
+        self.retry_until(std::future::ready(()), when, op, on_retry)
+            .await
+    }
+
+    /// Retry without a limit until `stop` is ready. Then skip the current
+    /// delay and apply the `retry.max_attempts` limit
+    pub async fn retry_insert<T, Fut>(
+        &mut self,
+        stop: impl Future<Output = ()>,
+        op: impl FnMut(BoxedAsyncClient) -> Fut,
+        on_retry: impl FnMut(&EmitterError, u32),
+    ) -> Result<T, EmitterError>
+    where
+        Fut: Future<Output = (BoxedAsyncClient, Result<T, EmitterError>)>,
+    {
+        self.retry_until(stop, is_retryable, op, on_retry).await
+    }
+
+    /// Each retry opens a new connection. A failed connection attempt also
+    /// counts as a retry.
     ///
     /// `op` owns the client for one attempt and hands it back: a closure
     /// lending `&mut` client can't promise a `Send` future on stable, and the
     /// inserter pool spawns.
-    pub async fn retry_when<T, Fut>(
+    async fn retry_until<T, Fut>(
         &mut self,
+        stop: impl Future<Output = ()>,
         when: impl Fn(&EmitterError) -> bool,
         mut op: impl FnMut(BoxedAsyncClient) -> Fut,
         mut on_retry: impl FnMut(&EmitterError, u32),
@@ -162,7 +191,15 @@ impl ChConn {
     where
         Fut: Future<Output = (BoxedAsyncClient, Result<T, EmitterError>)>,
     {
-        let mut backoff = self.config().retry.backoff().build();
+        let retry = self.config().retry.clone();
+        let mut stop = std::pin::pin!(stop);
+        let mut stopped = stop.as_mut().now_or_never().is_some();
+        let mut backoff = if stopped {
+            retry.backoff()
+        } else {
+            retry.backoff().without_max_times()
+        }
+        .build();
         let mut attempt = 0u32;
         loop {
             let error = match self.take_ready().await {
@@ -188,7 +225,13 @@ impl ChConn {
             on_retry(&error, attempt);
             attempt += 1;
             self.active.client = None;
-            tokio::time::sleep(delay).await;
+            tokio::select! {
+                () = tokio::time::sleep(delay) => {}
+                () = stop.as_mut(), if !stopped => {
+                    stopped = true;
+                    backoff = retry.backoff().build();
+                }
+            }
         }
     }
 

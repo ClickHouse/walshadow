@@ -232,8 +232,24 @@ than skipping data
 
 ## ClickHouse interruptions
 
-walshadow retries bounded ClickHouse failures with reconnect and backoff. Once
-retry budget expires, daemon exits and relies on process supervisor restart
+If a streaming `INSERT` fails, walshadow reconnects and resends the batch
+with increasing delays. Replication progress waits for the batch to succeed.
+On shutdown, walshadow switches to the `retry_max_attempts` limit and exits
+with an error if the batch still fails. Other ClickHouse operations use
+that limit from the start
+
+Check `ctl status` under `insert_failures` for the source table, destination
+instance, error code, error message, and when the failure started
+(`failing_since`, in Unix seconds). For each source database and error code,
+`walshadow_insert_failing_seconds{database,code}` shows how long the oldest
+current failure has lasted. Code `0` means there was no ClickHouse error code.
+Retry attempts pick up changes to ClickHouse connection settings, such as a
+corrected password
+
+By default, an error in a dependent materialized view fails the `INSERT`, so
+replication waits. Set `[ch] materialized_views_ignore_errors = true` to let
+new streaming `INSERT`s succeed even if a failing view misses rows.
+Fix the view to unblock an `INSERT` already retrying
 
 Restart replays from durable floor, and generated `ReplacingMergeTree` tables
 converge duplicate row versions by `_lsn`

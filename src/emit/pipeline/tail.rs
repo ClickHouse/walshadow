@@ -14,6 +14,7 @@
 use std::sync::Arc;
 
 use tokio::sync::{mpsc, oneshot, watch};
+use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::ch::EmitterError;
@@ -34,6 +35,7 @@ pub struct TailParts {
     batcher: AbortOnDropHandle<()>,
     resolvers: Vec<AbortOnDropHandle<()>>,
     inserters: Vec<AbortOnDropHandle<()>>,
+    stop: CancellationToken,
 }
 
 impl TailParts {
@@ -45,8 +47,13 @@ impl TailParts {
         self.join().await;
     }
 
+    pub(super) fn stop_retrying(&self) {
+        self.stop.cancel();
+    }
+
     /// Await the drain cascade once every producer handle has dropped
     pub(super) async fn join(self) {
+        self.stop_retrying();
         let _ = self.batcher.await;
         for h in self.resolvers {
             let _ = h.await;
@@ -263,6 +270,7 @@ pub fn spawn_null(
             batcher: AbortOnDropHandle::new(batcher),
             resolvers: Vec::new(),
             inserters: Vec::new(),
+            stop: CancellationToken::new(),
         },
     )
 }
@@ -299,6 +307,7 @@ pub fn spawn_discard(
             batcher: AbortOnDropHandle::new(batcher),
             resolvers: Vec::new(),
             inserters: vec![AbortOnDropHandle::new(discard)],
+            stop: CancellationToken::new(),
         },
     )
 }
@@ -328,6 +337,7 @@ pub async fn spawn_with_config(
     let (resolved_tx, resolved_rx) = async_channel::bounded::<ResolvedBatch>(n);
 
     let emitter = dest.current();
+    let stop = CancellationToken::new();
     let inserters = inserter::spawn_pool(
         n,
         dest,
@@ -335,6 +345,7 @@ pub async fn spawn_with_config(
         ack.clone(),
         stats.clone(),
         fatal.clone(),
+        stop.clone(),
     )
     .await?;
 
@@ -385,6 +396,7 @@ pub async fn spawn_with_config(
             batcher: AbortOnDropHandle::new(batcher),
             resolvers: resolvers.into_iter().map(AbortOnDropHandle::new).collect(),
             inserters: inserters.into_iter().map(AbortOnDropHandle::new).collect(),
+            stop,
         },
     ))
 }

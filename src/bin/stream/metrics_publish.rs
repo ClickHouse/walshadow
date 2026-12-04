@@ -564,6 +564,26 @@ pub(crate) fn stage_gauges_on(v: &StageCounters<'_>, base: MetricsSnapshot) -> M
     };
     let mut unmapped_rows_by_table = by_table(|s| &s.unmapped_rows_by_table);
     unmapped_rows_by_table.truncate(UNMAPPED_STATUS_ROWS);
+    let now = std::time::SystemTime::now();
+    let insert_failures = v.emitter.map_or_else(Vec::new, |s| {
+        s.insert_failures
+            .snapshot()
+            .into_iter()
+            .map(|f| walshadow::metrics::InsertFailureRow {
+                database: (v.db_name)(f.table.db_oid),
+                seconds: now.duration_since(f.since).unwrap_or_default().as_secs(),
+                since: f
+                    .since
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs(),
+                table: f.table.rel,
+                instance: f.instance,
+                code: f.code,
+                message: f.message,
+            })
+            .collect()
+    });
     let emitter = |pick: fn(&EmitterStats) -> &AtomicU64| -> u64 {
         v.emitter.map_or(0, |s| pick(s).load(Ordering::Relaxed))
     };
@@ -686,6 +706,7 @@ pub(crate) fn stage_gauges_on(v: &StageCounters<'_>, base: MetricsSnapshot) -> M
         emitter_unsupported_relations: emitter(|s| &s.unsupported_relations),
         emitter_deletes_discarded: emitter(|s| &s.deletes_discarded),
         unmapped_rows_by_table,
+        insert_failures,
         rows_inserted_by_table: by_table(|s| &s.rows_inserted_by_table),
         cells_inserted_by_type: v.emitter.map_or_else(Vec::new, |s| {
             s.cells_inserted_by_type
@@ -1007,6 +1028,15 @@ mod tests {
             .unmapped_rows_by_table
             .counter(&noise)
             .fetch_add(3, Ordering::Relaxed);
+        emitter.insert_failures.fail(
+            0,
+            &orders,
+            Some("east"),
+            &walshadow::ch::EmitterError::ServerException {
+                code: 72,
+                message: "while pushing to view".into(),
+            },
+        );
         let snap = stage_gauges(&StageCounters {
             db_name: &|oid| match oid {
                 5 => "app".to_owned(),
@@ -1027,6 +1057,16 @@ mod tests {
             vec![("db9".to_owned(), "public.noise".to_owned(), 3)],
             "an oid the config does not name still has to be reportable",
         );
+        let [failure] = &snap.insert_failures[..] else {
+            panic!("{:?}", snap.insert_failures)
+        };
+        assert_eq!(failure.database, "app");
+        assert_eq!(failure.table, RelName::new("public", "orders"));
+        assert_eq!(
+            (failure.instance.as_deref(), failure.code),
+            (Some("east"), 72)
+        );
+        assert!(failure.since > 0 && failure.seconds < 60, "{failure:?}");
     }
 
     #[test]

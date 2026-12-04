@@ -7,13 +7,15 @@ use tokio::task::JoinHandle;
 use crate::ch::CompressionChoice;
 use crate::emitter_config::{EmitterConfig, InstanceConfig, RetryConfig};
 
-/// Server expecting `sql` then `blocks` one-row Data blocks per attempt.
-/// First attempt drops connection without reply, after `cut` blocks when set.
-/// `ddl` expects settings `ch::exec_drain` sends
+/// Settings `ch::exec_drain` sends
+pub(crate) const DDL_SETTINGS: &[(&str, &str)] = &[("enable_time_time64_type", "1")];
+
+/// Expect `sql` with `settings`, followed by `blocks` one-row data packets.
+/// Drop the first connection without replying, after `cut` packets if set
 pub(crate) async fn retry_server(
     max_attempts: u32,
     sql: &str,
-    ddl: bool,
+    settings: &[(&str, &str)],
     blocks: usize,
     idle: bool,
     cut: Option<usize>,
@@ -43,10 +45,11 @@ pub(crate) async fn retry_server(
     expected.extend_from_slice(&[1, 0, 0, 19]);
     expected.extend_from_slice(b"clickhouse-c client");
     expected.extend_from_slice(&[0, 0, 0xc1, 0xa9, 0x03, 0, 0, 0, 0, 0, 0, 0]);
-    if ddl {
-        expected.push(23);
-        expected.extend_from_slice(b"enable_time_time64_type");
-        expected.extend_from_slice(&[0, 1, b'1']);
+    for (name, value) in settings {
+        expected.push(name.len() as u8);
+        expected.extend_from_slice(name.as_bytes());
+        expected.extend_from_slice(&[0, value.len() as u8]);
+        expected.extend_from_slice(value.as_bytes());
     }
     expected.extend_from_slice(&[0, 0, 2, 0, sql.len() as u8]);
     expected.extend_from_slice(sql.as_bytes());
