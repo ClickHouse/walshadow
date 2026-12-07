@@ -1366,7 +1366,8 @@ async fn shadow_store_read_survives_worker_restart() {
     let bridge = Arc::new(
         walshadow::bridge::connect_with_budget(&sock, 1, Duration::from_secs(5))
             .await
-            .expect("stand-in bridge"),
+            .expect("stand-in bridge")
+            .with_restart_wait(Duration::from_secs(1)),
     );
     let store = Arc::new(
         ShadowToastStore::new(bridge.clone()).with_replay_wait_max(Duration::from_secs(5)),

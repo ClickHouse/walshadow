@@ -26,7 +26,7 @@ mod ports;
 pub use ports::{PG_SHADOW_PORT, PG_SOURCE_PORT, Ports, pg_cfg, reserve_port, reserve_span};
 
 use std::fs;
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::net::TcpStream;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
@@ -166,6 +166,7 @@ pub fn enable_recovery(data_dir: &Path, restore_from: &Path, walsender_port: u16
 pub struct ChServer {
     child: Child,
     pub port: u16,
+    http_port: u16,
     #[allow(dead_code)]
     tmp: tempfile::TempDir,
 }
@@ -231,6 +232,7 @@ impl ChServer {
         let s = Self {
             child,
             port: tcp_port,
+            http_port,
             tmp,
         };
         s.wait_for_listen(Duration::from_secs(60))?;
@@ -252,45 +254,32 @@ impl ChServer {
         bail!("clickhouse server failed to accept queries within {deadline:?}");
     }
 
+    /// Over HTTP, since each `clickhouse client` spawn loads the binary's
+    /// symbol index, costing ~40 ms of CPU. HTTP/1.0 so the server closes
+    /// after an unchunked body. Default output format is TabSeparated, as with
+    /// `clickhouse client --query`
     pub fn query(&self, sql: &str) -> Result<String> {
-        let out = Command::new("clickhouse")
-            .args([
-                "client",
-                "--host",
-                "127.0.0.1",
-                "--port",
-                &self.port.to_string(),
-                "--query",
-                sql,
-            ])
-            .output()
-            .context("spawn clickhouse client")?;
-        if !out.status.success() {
-            bail!(
-                "clickhouse query failed: {} (stderr={})",
-                sql,
-                String::from_utf8_lossy(&out.stderr)
-            );
+        let mut s =
+            TcpStream::connect(("127.0.0.1", self.http_port)).context("connect clickhouse http")?;
+        write!(
+            s,
+            "POST / HTTP/1.0\r\nContent-Length: {}\r\n\r\n{sql}",
+            sql.len()
+        )?;
+        let mut resp = String::new();
+        s.read_to_string(&mut resp)
+            .context("read clickhouse http")?;
+        let (head, body) = resp.split_once("\r\n\r\n").unwrap_or((&resp, ""));
+        if !head.starts_with("HTTP/1.0 200") {
+            bail!("clickhouse query failed: {sql} ({})", body.trim());
         }
-        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+        Ok(body.trim().to_string())
     }
 }
 
 impl Drop for ChServer {
     fn drop(&mut self) {
-        let _ = Command::new("clickhouse")
-            .args([
-                "client",
-                "--host",
-                "127.0.0.1",
-                "--port",
-                &self.port.to_string(),
-                "--query",
-                "SYSTEM SHUTDOWN",
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        let _ = self.query("SYSTEM SHUTDOWN");
         for _ in 0..50 {
             match self.child.try_wait() {
                 Ok(Some(_)) => return,
