@@ -319,7 +319,8 @@ impl Drill {
         let mut body = fs::read_to_string(&ch_config_path).unwrap();
         // Local TOAST store has to survive each resume with the extraction
         body.push_str(&format!(
-            "\n[toast]\nmode = \"local\"\n\n[backup]\narchive = \"file://{}\"\n",
+            "\n[toast]\nmode = \"local\"\n{}\n[backup]\narchive = \"file://{}\"\n",
+            fx::toast_rocksdb(),
             storage_root.display()
         ));
         fs::write(&ch_config_path, body).unwrap();

@@ -23,7 +23,7 @@ const BODY_REPEAT: u32 = 700;
 /// Live writes, `TRUNCATE` then insert in one transaction, rewrites
 const TABLES: [&str; 3] = ["t", "tr", "rw"];
 
-fn write_config(path: &Path, ch_port: u16) -> Result<()> {
+fn write_config(path: &Path, ch_port: u16, rocks: bool) -> Result<()> {
     let mut body = format!(
         "[ch]\n\
          host = \"127.0.0.1\"\n\
@@ -36,6 +36,9 @@ fn write_config(path: &Path, ch_port: u16) -> Result<()> {
          [toast]\n\
          mode = \"local\"\n",
     );
+    if rocks {
+        body.push_str(fx::toast_rocksdb());
+    }
     for table in TABLES {
         body.push_str(&format!(
             "\n\
@@ -118,7 +121,7 @@ async fn toastdb_serves_values_across_restart() {
     }
 
     let config = tmp.path().join("ch-config.toml");
-    write_config(&config, slot.ch_tcp).expect("write config");
+    write_config(&config, slot.ch_tcp, false).expect("write config");
     let daemon = fx::DaemonRun::prepare(tmp.path(), slot.metrics).expect("daemon layout");
     let child = daemon
         .spawn(&source, &config, slot.walsender, &["--slot", SLOT])
@@ -190,6 +193,7 @@ async fn toastdb_serves_values_across_restart() {
             .context("SIGKILL daemon after floor publication")?;
         first.wait().context("reap daemon")?;
         daemon.stop_shadow();
+        write_config(&config, slot.ch_tcp, true)?;
         guard.child = Some(daemon.spawn(&source, &config, slot.walsender, &["--slot", SLOT])?);
         fx::wait_for_listen(daemon.metrics_addr, Duration::from_secs(30))?;
 
@@ -218,6 +222,44 @@ async fn toastdb_serves_values_across_restart() {
             !daemon.stderr().contains("superseded"),
             "a value was filled instead of read"
         );
+        if cfg!(feature = "rocksdb") {
+            ensure!(
+                daemon
+                    .stderr()
+                    .contains("toastdb rocks index attached rebuilt=true"),
+                "rocks index was not built from the existing store"
+            );
+            let mut second = guard.child.take().context("daemon already stopped")?;
+            second.kill().context("SIGKILL daemon with a rocks index")?;
+            second.wait().context("reap daemon")?;
+            daemon.stop_shadow();
+            guard.child =
+                Some(daemon.spawn(&source, &config, slot.walsender, &["--slot", SLOT])?);
+            fx::wait_for_listen(daemon.metrics_addr, Duration::from_secs(30))?;
+            source.psql_one(&format!(
+                "UPDATE {SCHEMA}.t SET n = 2 WHERE id IN (1, 3, 4, 5); \
+                 UPDATE {SCHEMA}.tr SET n = 2; UPDATE {SCHEMA}.rw SET n = 2"
+            ))?;
+            for (table, ids) in [("t", &[1, 3, 4, 5][..]), ("tr", &[4, 5]), ("rw", &[1, 2, 3])] {
+                let rows = ids.len().to_string();
+                fx::wait_for_ch_value(
+                    &ch,
+                    &live(table, " AND n = 2"),
+                    &rows,
+                    Duration::from_secs(60),
+                )?;
+                same_bodies(&source, &ch, table, ids)?;
+            }
+            let log = daemon.stderr();
+            ensure!(
+                log.contains("toastdb rocks index attached rebuilt=false"),
+                "rocks index did not survive the kill"
+            );
+            ensure!(
+                !log.contains("rocks index disagrees") && !log.contains("rocks index stopped"),
+                "rocks index diverged"
+            );
+        }
         Ok(())
     }
     .await;
@@ -248,9 +290,10 @@ async fn toastdb_rejects_local_dir_inside_scratch() {
         &config,
         format!(
             "[ch]\nhost = \"127.0.0.1\"\nport = {}\ndatabase = \"default\"\n\
-             [toast]\nmode = \"local\"\nlocal_dir = {:?}\n",
+             [toast]\nmode = \"local\"\nlocal_dir = {:?}\n{}",
             slot.ch_tcp,
-            local.to_str().unwrap()
+            local.to_str().unwrap(),
+            fx::toast_rocksdb()
         ),
     )
     .unwrap();

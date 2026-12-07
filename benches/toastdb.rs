@@ -20,8 +20,6 @@ use walshadow::toastdb::ToastDb;
 #[global_allocator]
 static GLOBAL: walshadow::mimalloc::MiMalloc = walshadow::mimalloc::MiMalloc;
 
-/// PG `TOAST_MAX_CHUNK_SIZE` at 8 KiB pages
-const CHUNK: usize = 1996;
 /// PG `TOAST_TUPLES_PER_PAGE`
 const PER_PAGE: u64 = 4;
 const DB: u32 = 5;
@@ -54,6 +52,130 @@ struct Args {
     /// Bodies from a small word list, so lz4 has something to find
     #[arg(long)]
     text: bool,
+    /// Chunk body bytes, PG `TOAST_MAX_CHUNK_SIZE` at 8 KiB pages by default
+    #[arg(long, default_value_t = 1996)]
+    chunk_bytes: usize,
+    /// Shadow the index with RocksDB, unset tuning flags take `[toast.rocksdb]` defaults
+    #[cfg(feature = "rocksdb")]
+    #[arg(long)]
+    rocks: bool,
+    #[cfg(feature = "rocksdb")]
+    #[arg(long, default_value_t = 0)]
+    rocks_cache_mib: usize,
+    #[cfg(feature = "rocksdb")]
+    #[arg(long, default_value_t = 0)]
+    rocks_block_kib: usize,
+    #[cfg(feature = "rocksdb")]
+    #[arg(long, default_value_t = 0)]
+    rocks_buffer_mib: usize,
+    #[cfg(feature = "rocksdb")]
+    #[arg(long, default_value_t = 0)]
+    rocks_width: u32,
+    #[cfg(feature = "rocksdb")]
+    #[arg(long)]
+    rocks_lz4: bool,
+    /// Keep the built-in index serving reads and compare RocksDB against it
+    #[cfg(feature = "rocksdb")]
+    #[arg(long)]
+    rocks_shadow: bool,
+}
+
+fn open(dir: &Path, args: &Args) -> ToastDb {
+    #[cfg(feature = "rocksdb")]
+    if args.rocks {
+        use std::num::{NonZeroU32, NonZeroUsize};
+        use walshadow::emitter_config::{RocksCompression, RocksSettings};
+        let rocks = RocksSettings {
+            cache_bytes: NonZeroUsize::new(args.rocks_cache_mib << 20),
+            block_bytes: NonZeroUsize::new(args.rocks_block_kib << 10),
+            write_buffer_bytes: NonZeroUsize::new(args.rocks_buffer_mib << 20),
+            merge_width: NonZeroU32::new(args.rocks_width),
+            shadow: args.rocks_shadow,
+            compression: if args.rocks_lz4 {
+                RocksCompression::Lz4
+            } else {
+                RocksCompression::Zstd
+            },
+        };
+        return ToastDb::open_indexed(dir, &rocks).unwrap();
+    }
+    #[cfg(not(feature = "rocksdb"))]
+    let _ = args;
+    ToastDb::open(dir).unwrap()
+}
+
+fn runs_bytes(dir: &Path) -> u64 {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".run"))
+        .filter_map(|e| e.metadata().ok())
+        .map(|m| m.len())
+        .sum()
+}
+
+fn index_report(store: &ToastDb, dir: &Path, what: &str, births: u64, base: &mut Base) {
+    let written = store.index_written();
+    println!(
+        "  {what} index lsm: wrote {:.1} MiB, {:.1} B/chunk, disk {:.1} MiB",
+        mib(written - base.lsm),
+        (written - base.lsm) as f64 / births.max(1) as f64,
+        mib(runs_bytes(dir)),
+    );
+    base.lsm = written;
+    #[cfg(feature = "rocksdb")]
+    if let Some(r) = store.shadow_stats() {
+        let wrote = r.flush_bytes + r.compaction_bytes;
+        println!(
+            "  {what} index rocks: wrote {:.1} MiB (flush {:.1}, compaction {:.1}), {:.1} B/chunk, disk {:.1} MiB, cache {:.1} MiB, released {}, unlinked {}, freed {:.0} MiB",
+            mib(wrote - base.rocks),
+            mib(r.flush_bytes - base.flush),
+            mib(r.compaction_bytes - base.compaction),
+            (wrote - base.rocks) as f64 / births.max(1) as f64,
+            mib(r.disk_bytes),
+            mib(r.cache_bytes),
+            r.released,
+            r.unlinked,
+            mib(r.freed_bytes),
+        );
+        println!(
+            "  {what} plans {} mismatched {} relocated {}, candidates {} rejected {}, plan time lsm {:.2?} rocks {:.2?}",
+            r.plans - base.plans,
+            r.mismatches,
+            r.moved,
+            r.candidates,
+            r.rejected,
+            r.lsm_plan - base.lsm_plan,
+            r.rocks_plan - base.rocks_plan,
+        );
+        base.rocks = wrote;
+        base.flush = r.flush_bytes;
+        base.compaction = r.compaction_bytes;
+        println!(
+            "  {what} rocks cache: data hits {} misses {}",
+            r.data_hits, r.data_misses,
+        );
+        base.plans = r.plans;
+        base.lsm_plan = r.lsm_plan;
+        base.rocks_plan = r.rocks_plan;
+    }
+}
+
+#[derive(Default)]
+struct Base {
+    lsm: u64,
+    #[cfg(feature = "rocksdb")]
+    rocks: u64,
+    #[cfg(feature = "rocksdb")]
+    flush: u64,
+    #[cfg(feature = "rocksdb")]
+    compaction: u64,
+    #[cfg(feature = "rocksdb")]
+    plans: u64,
+    #[cfg(feature = "rocksdb")]
+    lsm_plan: Duration,
+    #[cfg(feature = "rocksdb")]
+    rocks_plan: Duration,
 }
 
 async fn put_durable(db: &ToastDb, rows: &[ToastRow]) {
@@ -204,6 +326,8 @@ struct Workload {
     /// Slots a death freed, reusable once vacuum would have pruned them
     free: std::collections::VecDeque<(u64, (u32, u16))>,
     chunks: u64,
+    chunk: usize,
+    births: u64,
     text: bool,
 }
 
@@ -214,10 +338,11 @@ impl Workload {
         for (seq, &tid) in tids.iter().enumerate() {
             self.lsn += 64;
             let data = if self.text {
-                self.rng.text(CHUNK)
+                self.rng.text(self.chunk)
             } else {
-                self.rng.body(CHUNK)
+                self.rng.body(self.chunk)
             };
+            self.births += 1;
             out.push(birth(tid, id, seq as u32, self.lsn, data));
         }
         self.live.push((id, tids));
@@ -278,7 +403,7 @@ async fn fetch_round(store: &ToastDb, ids: &[u32], size: usize, max_lsn: u64) ->
 }
 
 async fn fetch_phase(store: &ToastDb, w: &mut Workload, args: &Args, what: &str) {
-    let size = (args.chunks_per_value as usize) * CHUNK;
+    let size = (args.chunks_per_value as usize) * args.chunk_bytes;
     let mut lat = Lat::default();
     let mut assembled = 0;
     for _ in 0..args.fetches {
@@ -296,7 +421,8 @@ async fn fetch_phase(store: &ToastDb, w: &mut Workload, args: &Args, what: &str)
 async fn bench(args: &Args) {
     let dir = &args.dir.join("toastdb");
     let _ = std::fs::remove_dir_all(dir);
-    let mut store = ToastDb::open(dir).unwrap();
+    let mut store = open(dir, args);
+    let mut base = Base::default();
     let mut w = Workload {
         rng: Rng(0x9E37_79B9_7F4A_7C15),
         lsn: 0,
@@ -305,9 +431,11 @@ async fn bench(args: &Args) {
         live: Vec::new(),
         free: Default::default(),
         chunks: args.chunks_per_value,
+        chunk: args.chunk_bytes,
+        births: 0,
         text: args.text,
     };
-    let chunk_bytes = |rows: u64| rows * CHUNK as u64;
+    let chunk_bytes = |rows: u64| rows * args.chunk_bytes as u64;
     println!(
         "{} values x {} chunks ({:.0} MiB), batch {} rows",
         args.values,
@@ -338,11 +466,14 @@ async fn bench(args: &Args) {
         (written() - io0) as f64 / load as f64,
         mib(dir_bytes(dir)),
     );
+    store.checkpoint().await.unwrap();
+    index_report(&store, dir, "load", w.births, &mut base);
 
     if args.fetches != 0 {
         fetch_phase(&store, &mut w, args, "fetch warm").await;
         drop(store);
-        store = ToastDb::open(dir).unwrap();
+        store = open(dir, args);
+        base = Base::default();
         evict(dir);
         fetch_phase(&store, &mut w, args, "fetch cold").await;
     }
@@ -355,7 +486,10 @@ async fn bench(args: &Args) {
         .map(|r| {
             let (store, stop, head, ids) =
                 (store.clone(), stop.clone(), head.clone(), live_ids.clone());
-            let (size, batch) = (args.chunks_per_value as usize * CHUNK, args.fetch_batch);
+            let (size, batch) = (
+                args.chunks_per_value as usize * args.chunk_bytes,
+                args.fetch_batch,
+            );
             tokio::spawn(async move {
                 let mut rng = Rng(0xD1B5_4A32_D192_ED03 ^ (r as u64 + 1));
                 let mut lat = Lat::default();
@@ -378,16 +512,23 @@ async fn bench(args: &Args) {
         })
         .collect();
     let io0 = written();
+    let births0 = w.births;
     let started = Instant::now();
     let mut lat = Lat::default();
     let mut release = Lat::default();
     let mut floors = std::collections::VecDeque::new();
     let mut lag_bytes = 0;
+    let mut peak = dir_bytes(dir);
+    let mut puts = 0u64;
     for step in 0..args.updates {
         w.update(step, 64, &mut rows);
         if rows.len() >= args.batch {
             lag_bytes += rows.iter().map(|r| r.chunk_data.len() as u64).sum::<u64>();
             put(&store, &mut rows, &mut lat).await;
+            puts += 1;
+            if puts.is_multiple_of(16) {
+                peak = peak.max(dir_bytes(dir));
+            }
             if args.readers != 0 {
                 head.store(w.lsn, Ordering::Release);
                 *live_ids.lock().unwrap() = w.live.iter().map(|v| v.0).collect();
@@ -425,10 +566,17 @@ async fn bench(args: &Args) {
         (written() - io0) as f64 / lag_bytes.max(1) as f64,
         mib(dir_bytes(dir)),
     );
+    store.checkpoint().await.unwrap();
+    index_report(&store, dir, "churn", w.births - births0, &mut base);
+    println!(
+        "  churn peak disk {:.0} MiB, live bodies {:.0} MiB",
+        mib(peak),
+        mib(w.live.len() as u64 * args.chunks_per_value * args.chunk_bytes as u64),
+    );
 
     drop(store);
     let started = Instant::now();
-    store = ToastDb::open(dir).unwrap();
+    store = open(dir, args);
     println!("  reopen {:.2?}", started.elapsed());
     if args.fetches != 0 {
         fetch_phase(&store, &mut w, args, "fetch reopen").await;

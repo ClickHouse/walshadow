@@ -590,6 +590,15 @@ pub fn parse_metric(body: &str, name: &str) -> Option<u64> {
 /// gate for `walshadow-stream`'s metrics endpoint — by the time it's
 /// listening, bootstrap, shadow startup, and WAL pump setup have all
 /// finished and bootstrap rows have drained to CH.
+/// `[toast.rocksdb]` table for a local store config, empty without the feature
+pub fn toast_rocksdb() -> &'static str {
+    if cfg!(feature = "rocksdb") {
+        "\n[toast.rocksdb]\ncache_bytes = 33554432\nwrite_buffer_bytes = 262144\n"
+    } else {
+        ""
+    }
+}
+
 pub fn wait_for_listen(addr: std::net::SocketAddr, deadline: Duration) -> Result<()> {
     let start = Instant::now();
     while start.elapsed() < deadline {

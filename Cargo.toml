@@ -43,6 +43,7 @@ brotli = ["wal-rus/brotli"]
 lzma = ["wal-rus/lzma"]
 gzip = ["wal-rus/gzip"]
 test-support = []
+rocksdb = ["dep:rust-rocksdb"]
 
 [lints.rust]
 # cargo-llvm-cov passes --cfg=coverage
@@ -64,6 +65,7 @@ backon = { version = "1", features = ["tokio-sleep"] }
 bytes = "1"
 clap = { version = "4", features = ["derive", "env"] }
 crc32c = "0.6"
+rust-rocksdb = { version = "0.54", default-features = false, features = ["lz4", "zstd", "bindgen-runtime"], optional = true }
 fearless_simd = "1.2"
 fearless_simd_macros = "0.1"
 futures = "0.3"

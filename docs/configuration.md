@@ -226,6 +226,23 @@ Tune chunk-store buffering independently of inserter count, restart daemon to ap
 | `read_ahead` | `true` | Fetch and decode external values ahead of planning |
 | `source_horizon_pin` | `true` | In `shadow` mode, hold source vacuum horizon for values still pending |
 
+Builds with cargo feature `rocksdb` accept `[toast.rocksdb]`. Its presence makes
+RocksDB under `<local_dir>/index.rocksdb` the index of the `local` store: puts
+and lookups skip the built-in index, and body compaction learns freed bytes
+from RocksDB compactions. An existing store is converted on first start. The
+conversion is one way: without the table, or with `shadow`, a converted store
+refuses to open. Remove `local_dir` and bootstrap again to go back. Other builds
+reject the table
+
+| `[toast.rocksdb]` setting | Default | Effect |
+|---|---:|---|
+| `cache_bytes` | 1,073,741,824 | Block cache, lookups slow once the decompressed index outgrows it |
+| `block_bytes` | 4,096 | Data block size, larger blocks compress better and cost more per cache miss |
+| `write_buffer_bytes` | 268,435,456 | Memtable size per column family, two families, larger buffers write fewer index bytes |
+| `merge_width` | 4 | Runs merged at once, wider merges write less and release old versions later |
+| `compression` | `zstd` | `zstd` or `lz4` |
+| `shadow` | `false` | Keep the built-in index serving reads and compare every lookup against RocksDB, for testing |
+
 Both seals apply to bootstrap and WAL chunk writes. Each bootstrap drain holds
 its own batch, so more lanes can multiply buffered chunk bodies. A byte seal
 can overshoot by one chunk. Smaller seals reduce buffering and create more

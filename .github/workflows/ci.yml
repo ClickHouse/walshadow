@@ -386,6 +386,101 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  # Local TOAST store tests with the RocksDB index copy on, which the
+  # instrumented build leaves out
+  rocksdb:
+    name: rocksdb index (pg18)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout walshadow
+        uses: actions/checkout@v7
+        with:
+          path: walshadow
+          submodules: recursive
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+
+      - name: Cargo cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: walshadow
+          key: rocksdb
+
+      # bindgen for librocksdb-sys loads libclang at build time
+      - name: Install C deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential liblz4-dev libzstd-dev libclang-dev curl gnupg lsb-release
+
+      - name: Install PostgreSQL 18 (PGDG)
+        run: |
+          sudo systemctl stop postgresql 2>/dev/null || true
+          curl -fsSL --retry 5 --retry-all-errors https://www.postgresql.org/media/keys/ACCC4CF8.asc \
+            | sudo gpg --dearmor -o /usr/share/keyrings/postgres-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/postgres-archive-keyring.gpg] https://apt.postgresql.org/pub/repos/apt/ $(lsb_release -cs)-pgdg main" \
+            | sudo tee /etc/apt/sources.list.d/pgdg.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            postgresql-18 postgresql-client-18 postgresql-server-dev-18
+          sudo systemctl stop postgresql 2>/dev/null || true
+          echo /usr/lib/postgresql/18/bin >> "$GITHUB_PATH"
+
+      - name: Install ClickHouse
+        run: |
+          sudo apt-get install -y apt-transport-https ca-certificates
+          curl -fsSL --retry 5 --retry-all-errors https://packages.clickhouse.com/rpm/lts/repodata/repomd.xml.key \
+            | sudo gpg --dearmor -o /usr/share/keyrings/clickhouse-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/clickhouse-keyring.gpg] https://packages.clickhouse.com/deb stable main" \
+            | sudo tee /etc/apt/sources.list.d/clickhouse.list
+          sudo apt-get update
+          DEBIAN_FRONTEND=noninteractive sudo -E apt-get install -y \
+            -o Dpkg::Options::="--force-confdef" \
+            -o Dpkg::Options::="--force-confold" \
+            clickhouse-server clickhouse-client clickhouse-common-static
+          clickhouse --version
+
+      - name: Build walshadow PG module
+        working-directory: walshadow
+        run: make -C pgext test-deps PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config
+
+      - name: Set TMPDIR to /mnt
+        run: |
+          sudo mkdir -p /mnt/tmp && sudo chmod 1777 /mnt/tmp
+          echo "TMPDIR=/mnt/tmp" >> "$GITHUB_ENV"
+
+      - name: cargo clippy
+        working-directory: walshadow
+        run: cargo clippy --workspace --all-targets --locked --features rocksdb -- -D warnings
+
+      - name: Test local TOAST store with RocksDB
+        working-directory: walshadow
+        env:
+          WALSHADOW_ARTIFACT_DIR: ${{ github.workspace }}/test-artifacts
+          WALSHADOW_REQUIRE_TOOLS: "1"
+        run: |
+          cargo nextest run --locked --features rocksdb --no-fail-fast \
+            -E 'test(/toast/) | binary(/toast/) | binary(bootstrap_object_store_retry_ch)'
+
+      - name: Upload test artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-artifacts-rocksdb
+          path: ${{ github.workspace }}/test-artifacts
+          if-no-files-found: ignore
+          retention-days: 7
+
   lint:
     name: lint
     runs-on: ubuntu-latest
