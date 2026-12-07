@@ -13,6 +13,8 @@ mod index;
 mod log;
 mod merge;
 pub mod migration;
+#[cfg(feature = "rocksdb")]
+mod rocks;
 mod run;
 mod state;
 
@@ -45,9 +47,14 @@ use merge::{MEMTABLE, Unlinked};
 use run::{Run, SK, SLOT_PREFIX, VALUE_PREFIX, distinct};
 use state::LocalState;
 
+#[cfg(feature = "rocksdb")]
+pub use rocks::RocksStats;
+
 const MANIFEST: &str = "toast.manifest";
 /// Held while open, so two processes never share a store
 const LOCK: &str = "toast.lock";
+/// Present once a RocksDB index replaced the built-in one
+const ROCKS_INDEX: &str = "toast.rocks";
 /// Active log rolls into a sealed segment past this offset
 const SEGMENT_BYTES: u64 = if cfg!(test) { 4096 } else { 256 << 20 };
 /// Log growth between body compactions
@@ -58,6 +65,10 @@ const COMPACT_BYTES: u64 = if cfg!(test) { 64 } else { 256 << 20 };
 const RELOCATE_BATCH: u64 = if cfg!(test) { 256 } else { 4 << 20 };
 /// Memtables waiting for the flusher before puts wait too
 const MAX_FROZEN: usize = 2;
+/// Least log growth a RocksDB index may see without a compaction releasing
+/// versions, larger indexes wait for 64 times their size
+#[cfg(feature = "rocksdb")]
+const RELEASE_EVERY: u64 = if cfg!(test) { 1 << 20 } else { 4 << 30 };
 /// Retry delay when compaction fails and the floor hasn't moved
 const RETRY_MIN: Duration = Duration::from_millis(if cfg!(test) { 1 } else { 1000 });
 const RETRY_MAX: Duration = Duration::from_secs(60);
@@ -184,6 +195,15 @@ pub struct Inner {
     syncing: Mutex<()>,
     /// Slot versions merges dropped
     released: AtomicU64,
+    index_written: AtomicU64,
+    #[cfg(feature = "rocksdb")]
+    shadow: OnceLock<rocks::Rocks>,
+    /// Log bytes appended since open, and the compaction count and
+    /// appended bytes when the index last released
+    #[cfg(feature = "rocksdb")]
+    appended: AtomicU64,
+    #[cfg(feature = "rocksdb")]
+    release_seen: Mutex<(u64, u64)>,
 }
 
 /// Owner of the background threads, joined on drop
@@ -203,6 +223,13 @@ impl Drop for Owner {
         self.core.wake();
         for t in self.workers.drain(..) {
             drop(t.join());
+        }
+        #[cfg(all(test, feature = "rocksdb"))]
+        if !std::thread::panicking()
+            && let Some(shadow) = self.core.shadow_stats()
+        {
+            assert!(!shadow.broken, "rocks index stopped");
+            assert_eq!(shadow.mismatches, 0, "rocks index disagrees");
         }
     }
 }
@@ -236,10 +263,39 @@ impl ToastDb {
     /// Replays logs past the manifest, drops a torn tail and removes files
     /// nothing references
     pub fn open(dir: &Path) -> Result<Self, ChunkStoreError> {
+        #[cfg(all(test, feature = "rocksdb"))]
+        return Self::open_indexed(
+            dir,
+            &crate::emitter_config::RocksSettings {
+                cache_bytes: std::num::NonZeroUsize::new(8 << 20),
+                write_buffer_bytes: std::num::NonZeroUsize::new(64 << 10),
+                shadow: true,
+                ..Default::default()
+            },
+        );
+        #[cfg(not(all(test, feature = "rocksdb")))]
+        Self::open_with(dir, Inner::refuse_rocks_index)
+    }
+
+    /// [`Self::open`] with a RocksDB index, attached before any memtable
+    /// freezes so replayed entries reach it
+    #[cfg(feature = "rocksdb")]
+    pub fn open_indexed(
+        dir: &Path,
+        rocks: &crate::emitter_config::RocksSettings,
+    ) -> Result<Self, ChunkStoreError> {
+        Self::open_with(dir, |core| core.shadow_rocks(rocks))
+    }
+
+    fn open_with(
+        dir: &Path,
+        attach: impl FnOnce(&Inner) -> Result<(), ChunkStoreError>,
+    ) -> Result<Self, ChunkStoreError> {
         std::fs::create_dir_all(dir)?;
         let dir = std::fs::canonicalize(dir)?;
         let mut open = OPEN.lock().expect("toastdb stores poisoned");
         if let Some(owner) = open.get(&dir).and_then(Weak::upgrade) {
+            attach(&owner.core)?;
             return Ok(Self { owner, seed: false });
         }
         let (core, rx) = Inner::open(dir.clone())?;
@@ -254,10 +310,11 @@ impl ToastDb {
                 .name("toastdb merge".into())
                 .spawn(move || merger.merger())?,
         ];
-        if !core.damaged() {
-            core.maybe_freeze(&mut core.writer(), false);
-        }
         let owner = Arc::new(Owner { core, workers });
+        attach(&owner.core)?;
+        if !owner.core.damaged() {
+            owner.core.maybe_freeze(&mut owner.core.writer(), false);
+        }
         open.insert(dir, Arc::downgrade(&owner));
         Ok(Self { owner, seed: false })
     }
@@ -432,6 +489,8 @@ impl ToastDb {
     /// Keep compaction due after a failure even if the log stops growing
     async fn compact_due(&self) -> Result<(), ChunkStoreError> {
         self.blocking(|s| {
+            #[cfg(feature = "rocksdb")]
+            s.release_index()?;
             let grown = s.writer().grown;
             if grown >= COMPACT_EVERY {
                 s.compact()?;
@@ -659,6 +718,13 @@ impl Inner {
             failed: OnceLock::new(),
             syncing: Mutex::new(()),
             released: AtomicU64::new(0),
+            index_written: AtomicU64::new(0),
+            #[cfg(feature = "rocksdb")]
+            shadow: OnceLock::new(),
+            #[cfg(feature = "rocksdb")]
+            appended: AtomicU64::new(0),
+            #[cfg(feature = "rocksdb")]
+            release_seen: Mutex::default(),
         };
         Ok((core, rx))
     }
@@ -715,7 +781,24 @@ impl Inner {
             frozen: 0,
         };
         state::renew_id(&self.dir)?;
+        #[cfg(feature = "rocksdb")]
+        if let Some(shadow) = self.shadow.get() {
+            shadow.clear(state::read_id(&self.dir)?.unwrap_or(0))?;
+            shadow.set_durable(&Meta::default());
+        }
         Ok(state::write(&self.dir, next)?)
+    }
+
+    /// Refuse a store whose index lives in RocksDB, the built-in index of
+    /// such a store is empty
+    fn refuse_rocks_index(&self) -> Result<(), ChunkStoreError> {
+        if !self.dir.join(ROCKS_INDEX).exists() {
+            return Ok(());
+        }
+        Err(ChunkStoreError::Local(format!(
+            "{} keeps its index in RocksDB. Set `[toast.rocksdb]` without `shadow`, or remove the directory and bootstrap again.",
+            self.dir.display()
+        )))
     }
 
     /// Fence and bloom bytes, memtable entries and runs of the index
@@ -725,7 +808,111 @@ impl Inner {
 
     /// Slot versions merges dropped since open
     pub fn released(&self) -> u64 {
-        self.released.load(Relaxed)
+        #[cfg(feature = "rocksdb")]
+        let rocks = self.rocks().map_or(0, rocks::Rocks::released);
+        #[cfg(not(feature = "rocksdb"))]
+        let rocks = 0;
+        self.released.load(Relaxed) + rocks
+    }
+
+    pub fn index_written(&self) -> u64 {
+        self.index_written.load(Relaxed)
+    }
+
+    #[cfg(feature = "rocksdb")]
+    fn shadow_rocks(
+        &self,
+        cfg: &crate::emitter_config::RocksSettings,
+    ) -> Result<(), ChunkStoreError> {
+        let _merging =
+            (!cfg.shadow).then(|| self.merging.lock().expect("toastdb merging poisoned"));
+        let w = self.writer();
+        if self.shadow.get().is_some() {
+            return Ok(());
+        }
+        if cfg.shadow {
+            self.refuse_rocks_index()?;
+        } else {
+            self.drain();
+            self.healthy()?;
+        }
+        let mut published = self.published();
+        let attached = rocks::Rocks::attach(
+            &self.dir.join("index.rocksdb"),
+            cfg,
+            state::read_id(&self.dir)?.unwrap_or(0),
+            published.covered,
+            w.len,
+            &self.view(),
+        );
+        let rocks = match attached {
+            Err(e) if cfg.shadow => {
+                tracing::warn!(target: "walshadow::toast", error = %e, "toastdb rocks shadow index not attached");
+                return Ok(());
+            }
+            attached => attached?,
+        };
+        rocks.set_durable(&published.meta);
+        self.shadow
+            .set(rocks)
+            .map_err(|_| ChunkStoreError::Local("toastdb already has a rocks index".into()))?;
+        if !cfg.shadow {
+            File::create(self.dir.join(ROCKS_INDEX))?.sync_all()?;
+            File::open(&self.dir)?.sync_all()?;
+            let next = published.clone();
+            self.publish(&mut published, next, Vec::new(), None)?;
+            self.swap_view(|v| v.active = Arc::default());
+        }
+        Ok(())
+    }
+
+    /// Compact a RocksDB index whose own compactions have not run while
+    /// the log grew, so a small store still releases versions
+    #[cfg(feature = "rocksdb")]
+    fn release_index(&self) -> io::Result<()> {
+        let Some(rocks) = self.rocks() else {
+            return Ok(());
+        };
+        let appended = self.appended.load(Relaxed);
+        let mut seen = self.release_seen.lock().expect("toastdb release poisoned");
+        if rocks.compactions() != seen.0 {
+            *seen = (rocks.compactions(), appended);
+            return Ok(());
+        }
+        if appended - seen.1 < RELEASE_EVERY.max(64 * rocks.disk_bytes()) {
+            return Ok(());
+        }
+        self.checkpoint()?;
+        rocks.compact();
+        *seen = (rocks.compactions(), appended);
+        drop(seen);
+        let mut published = self.published();
+        let mut next = published.clone();
+        let held = self.files.read().expect("toastdb files poisoned");
+        for (file, bytes) in rocks.take_freed() {
+            if held.contains_key(&file) {
+                *next.freed.entry(file).or_default() += bytes;
+            }
+        }
+        drop(held);
+        let runs = self.view().runs.clone();
+        self.publish(&mut published, next, runs, None)
+    }
+
+    #[cfg(feature = "rocksdb")]
+    fn rocks(&self) -> Option<&rocks::Rocks> {
+        self.shadow.get().filter(|r| r.primary())
+    }
+
+    #[cfg(feature = "rocksdb")]
+    pub fn shadow_stats(&self) -> Option<RocksStats> {
+        self.shadow.get().map(rocks::Rocks::stats)
+    }
+
+    fn count_run(&self, run: &Run) -> io::Result<()> {
+        self.index_written
+            .fetch_add(run.file.metadata()?.len(), Relaxed);
+        Ok(())
     }
 
     fn writer(&self) -> MutexGuard<'_, Writer> {
@@ -837,6 +1024,12 @@ impl Inner {
         self.healthy()?;
         self.maybe_freeze(&mut self.writer(), true);
         self.drain();
+        #[cfg(feature = "rocksdb")]
+        if let Some(shadow) = self.shadow.get()
+            && !shadow.primary()
+        {
+            shadow.flush();
+        }
         self.healthy()
     }
 
@@ -884,6 +1077,8 @@ impl Inner {
         let before = w.len;
         let ats = log::append(&w.active, &mut w.len, entries)?;
         w.grown += w.len - before;
+        #[cfg(feature = "rocksdb")]
+        self.appended.fetch_add(w.len - before, Relaxed);
         Ok(ats)
     }
 
@@ -891,12 +1086,34 @@ impl Inner {
     /// versions resolve in put order
     fn append_apply(&self, w: &mut Writer, entries: &[Entry<'_>]) -> io::Result<()> {
         let mut ats = self.append(w, entries)?.into_iter();
+        #[cfg(feature = "rocksdb")]
+        let mut staged = self
+            .shadow
+            .get()
+            .map(|s| (s, rust_rocksdb::WriteBatch::default()));
         {
             let mut meta = self.meta.write().expect("toastdb meta poisoned");
             let view = self.view();
             let mut mem = view.active.write().expect("toastdb memtable poisoned");
+            #[cfg(feature = "rocksdb")]
+            let mut scratch = Mem::default();
             for e in entries {
-                meta.apply(&mut mem, log::op(e, &mut ats));
+                let op = log::op(e, &mut ats);
+                #[cfg(feature = "rocksdb")]
+                if let Some((shadow, batch)) = &mut staged {
+                    shadow.stage(batch, &meta, &op);
+                    if shadow.primary() {
+                        meta.apply(&mut scratch, op);
+                        continue;
+                    }
+                }
+                meta.apply(&mut mem, op);
+            }
+            #[cfg(feature = "rocksdb")]
+            if let Some((shadow, batch)) = staged {
+                shadow
+                    .write(batch, w.len)
+                    .inspect_err(|e| self.fail("rocks index write", e))?;
             }
         }
         self.maybe_freeze(w, false);
@@ -940,6 +1157,8 @@ impl Inner {
     fn maybe_freeze(&self, w: &mut Writer, force: bool) {
         let view = self.view();
         let full = view.active.read().expect("toastdb memtable poisoned").len() >= MEMTABLE;
+        #[cfg(feature = "rocksdb")]
+        let full = full || self.rocks().is_some_and(rocks::Rocks::full);
         if !full && !(force && w.len > w.frozen) {
             return;
         }
@@ -952,6 +1171,12 @@ impl Inner {
         }
         *pending += 1;
         drop(pending);
+        #[cfg(feature = "rocksdb")]
+        if let Some(rocks) = self.rocks()
+            && let Err(e) = self.sync_active(w).and_then(|()| rocks.switch())
+        {
+            self.fail("rocks index flush", &e);
+        }
         let frozen = Arc::new(Frozen {
             mem: view.active.clone(),
             covered: w.len,
@@ -983,6 +1208,13 @@ impl Inner {
     /// covering its log position
     fn flush(&self, f: &Frozen) -> io::Result<()> {
         self.sync_log(&f.log)?;
+        #[cfg(feature = "rocksdb")]
+        let mut freed = HashMap::default();
+        #[cfg(feature = "rocksdb")]
+        if let Some(rocks) = self.rocks() {
+            rocks.settle()?;
+            freed = rocks.take_freed();
+        }
         let run = {
             let mem = f.mem.read().expect("toastdb memtable poisoned");
             let counts = [
@@ -1005,6 +1237,9 @@ impl Inner {
                 })
                 .transpose()?
         };
+        if let Some(run) = &run {
+            self.count_run(run)?;
+        }
         let mut published = self.published();
         if f.epoch != self.epoch.load(Relaxed) {
             run.map_or(Ok(()), |r| {
@@ -1014,10 +1249,22 @@ impl Inner {
         }
         let mut runs = self.view().runs.clone();
         runs.splice(0..0, run.map(Arc::new));
+        let total = published.freed.clone();
+        #[cfg(feature = "rocksdb")]
+        let total = {
+            let mut total = total;
+            let held = self.files.read().expect("toastdb files poisoned");
+            for (file, bytes) in freed {
+                if held.contains_key(&file) {
+                    *total.entry(file).or_default() += bytes;
+                }
+            }
+            total
+        };
         let next = Manifest {
             covered: f.covered,
             meta: f.meta.clone(),
-            freed: published.freed.clone(),
+            freed: total,
             ..Manifest::default()
         };
         self.publish(&mut published, next, runs, Some(&f.mem))?;
@@ -1040,6 +1287,10 @@ impl Inner {
         next.runs = runs.iter().map(|r| r.id).collect();
         log::write_manifest(&self.dir, MANIFEST, &next)?;
         *published = next;
+        #[cfg(feature = "rocksdb")]
+        if let Some(shadow) = self.shadow.get() {
+            shadow.set_durable(&published.meta);
+        }
         self.swap_view(|v| {
             v.runs = runs;
             if let Some(mem) = flushed {
@@ -1100,6 +1351,7 @@ impl Inner {
             &cancel,
             &mut |u| self.unlink(u, epoch),
         )?;
+        self.count_run(&run)?;
         let mut published = self.published();
         let mut runs = self.view().runs.clone();
         let at = runs
@@ -1275,6 +1527,11 @@ impl Inner {
 
     /// Check whether the latest slot entry still points to this chunk
     fn names_body(&self, view: &View, m: &Move) -> io::Result<bool> {
+        #[cfg(feature = "rocksdb")]
+        if let Some(rocks) = self.rocks() {
+            let found = rocks.slot(&m.key)?;
+            return Ok(found.is_some_and(|(tag, v)| tag == BIRTH && slot_parts(&v).2 == m.body));
+        }
         let found = view.slot(&m.key)?;
         Ok(found.is_some_and(|(tag, v)| tag == BIRTH && slot_parts(&v).2 == m.body))
     }
@@ -1394,6 +1651,8 @@ impl ChunkStore for ToastDb {
         self.blocking(move |s| {
             let held = s.files.read().expect("toastdb files poisoned");
             let view = s.view();
+            #[cfg(feature = "rocksdb")]
+            let retained;
             let bounds = {
                 let meta = s.meta.read().expect("toastdb meta poisoned");
                 if !meta.mirrors.contains(&rel) {
@@ -1402,9 +1661,29 @@ impl ChunkStore for ToastDb {
                         toast_relid,
                     });
                 }
+                #[cfg(feature = "rocksdb")]
+                {
+                    retained = meta.retained;
+                }
                 meta.bounds(rel, max_lsn)
             };
+            #[cfg(feature = "rocksdb")]
+            let started = Instant::now();
+            #[cfg(feature = "rocksdb")]
+            let plans = if let Some(rocks) = s.rocks() {
+                rocks.plan(rel, bounds, &values, max_lsn)?
+            } else {
+                view.plan(rel, bounds, &values, max_lsn)?
+            };
+            #[cfg(not(feature = "rocksdb"))]
             let plans = view.plan(rel, bounds, &values, max_lsn)?;
+            #[cfg(feature = "rocksdb")]
+            if let Some(shadow) = s.shadow.get()
+                && !shadow.primary()
+                && max_lsn >= retained
+            {
+                shadow.compare(rel, bounds, &values, max_lsn, &plans, started.elapsed());
+            }
             let mut files = HashMap::default();
             for id in plans.iter().flatten().map(|(_, b)| file_of(b.at)) {
                 let file = held.get(&id).ok_or_else(|| missing_file(id))?;
@@ -1444,8 +1723,15 @@ impl ChunkStore for ToastDb {
                 .read()
                 .expect("toastdb meta poisoned")
                 .bounds(rel, marker_lsn);
-            let residual: Vec<ToastRow> = view
-                .residuals(rel, bounds, marker_lsn)?
+            #[cfg(feature = "rocksdb")]
+            let slots = if let Some(rocks) = s.rocks() {
+                rocks.residuals(rel, bounds, marker_lsn)?
+            } else {
+                view.residuals(rel, bounds, marker_lsn)?
+            };
+            #[cfg(not(feature = "rocksdb"))]
+            let slots = view.residuals(rel, bounds, marker_lsn)?;
+            let residual: Vec<ToastRow> = slots
                 .into_iter()
                 .map(|(blkno, offnum)| {
                     ToastRow::tombstone(&ToastDelete {
@@ -1472,6 +1758,10 @@ pub fn open_configured(toast: &ToastSettings) -> Result<Option<ToastDb>, ChunkSt
         .local_dir
         .as_deref()
         .ok_or_else(|| ChunkStoreError::Local("[toast] local store needs `local_dir`".into()))?;
+    #[cfg(feature = "rocksdb")]
+    if let Some(rocks) = &toast.rocksdb {
+        return ToastDb::open_indexed(dir, rocks).map(Some);
+    }
     ToastDb::open(dir).map(Some)
 }
 
@@ -2159,6 +2449,23 @@ mod tests {
         release(&db, 20).await;
         assert_eq!(db.versions(), 1);
         assert_eq!(fetch(&db, 7, 4, 19).await, FetchedValue::Missing);
+    }
+
+    #[test]
+    fn refuses_a_store_indexed_by_rocksdb() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(ROCKS_INDEX), []).unwrap();
+        assert!(open_err(dir.path()).contains("keeps its index in RocksDB"));
+    }
+
+    #[tokio::test]
+    async fn checkpoint_counts_index_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = ToastDb::open(dir.path()).unwrap();
+        assert_eq!(db.index_written(), 0);
+        db.put(&[birth(0, 1, 7, 0, 10)]).await.unwrap();
+        db.checkpoint().await.unwrap();
+        assert!(db.index_written() > 0);
     }
 
     #[tokio::test]

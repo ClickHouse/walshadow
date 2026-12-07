@@ -396,6 +396,44 @@ pub enum InlineValueOverflow {
     Error,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RocksCompression {
+    #[default]
+    Zstd,
+    Lz4,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
+pub struct RocksSettings {
+    pub cache_bytes: Option<NonZeroUsize>,
+    pub block_bytes: Option<NonZeroUsize>,
+    pub write_buffer_bytes: Option<NonZeroUsize>,
+    pub merge_width: Option<NonZeroU32>,
+    #[serde(default)]
+    pub compression: RocksCompression,
+    #[serde(default)]
+    pub shadow: bool,
+}
+
+impl RocksSettings {
+    pub fn cache_bytes(&self) -> usize {
+        self.cache_bytes.map_or(1 << 30, NonZeroUsize::get)
+    }
+
+    pub fn block_bytes(&self) -> usize {
+        self.block_bytes.map_or(4 << 10, NonZeroUsize::get)
+    }
+
+    pub fn write_buffer_bytes(&self) -> usize {
+        self.write_buffer_bytes.map_or(256 << 20, NonZeroUsize::get)
+    }
+
+    pub fn merge_width(&self) -> u32 {
+        self.merge_width.map_or(4, NonZeroU32::get).max(2)
+    }
+}
+
 /// `[toast]` chunk-store controls, applied at startup
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
 pub struct ToastSettings {
@@ -414,6 +452,7 @@ pub struct ToastSettings {
     pub read_ahead: Option<bool>,
     /// Hold source vacuum horizon for shadow reads, default true
     pub source_horizon_pin: Option<bool>,
+    pub rocksdb: Option<RocksSettings>,
 }
 
 impl ToastSettings {
@@ -433,6 +472,11 @@ impl ToastSettings {
     }
 
     fn validate(&self) -> Result<(), EmitterError> {
+        if self.rocksdb.is_some() && !cfg!(feature = "rocksdb") {
+            return Err(EmitterError::Config(
+                "`[toast.rocksdb]` needs a build with the `rocksdb` feature".into(),
+            ));
+        }
         if self.new_mode.is_none() || self.migrates_to_local() {
             return Ok(());
         }
@@ -2778,6 +2822,28 @@ mod tests {
         assert_eq!(rule("m").partition_by.as_deref(), Some("toYYYYMM(ts)"));
         assert_eq!(rule("m").system.leaf.as_deref(), Some(""));
         assert_eq!(rule("m_*").route, Some(PartitionRoute::Self_));
+    }
+
+    #[test]
+    fn rocksdb_index_settings_default_and_override() {
+        let defaults = RocksSettings::default();
+        assert_eq!(defaults.cache_bytes(), 1 << 30);
+        assert_eq!(defaults.block_bytes(), 4 << 10);
+        assert_eq!(defaults.write_buffer_bytes(), 256 << 20);
+        assert_eq!(defaults.merge_width(), 4);
+        assert_eq!(defaults.compression, RocksCompression::Zstd);
+        let set: RocksSettings = toml::from_str(
+            "cache_bytes = 2147483648\nblock_bytes = 16384\nwrite_buffer_bytes = 67108864\n\
+             merge_width = 1\ncompression = \"lz4\"",
+        )
+        .unwrap();
+        assert_eq!(set.cache_bytes(), 2 << 30);
+        assert_eq!(set.block_bytes(), 16 << 10);
+        assert_eq!(set.write_buffer_bytes(), 64 << 20);
+        assert_eq!(set.merge_width(), 2);
+        assert_eq!(set.compression, RocksCompression::Lz4);
+        let parsed = EmitterConfig::from_toml_str("[toast.rocksdb]\ncache_bytes = 1\n");
+        assert_eq!(parsed.is_ok(), cfg!(feature = "rocksdb"));
     }
 
     #[test]

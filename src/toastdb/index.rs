@@ -365,6 +365,16 @@ impl View {
         self.range(|m| &m.slot, |r| &r.slot, lo, hi, sink)
     }
 
+    #[cfg(feature = "rocksdb")]
+    pub(super) fn values(
+        &self,
+        lo: &[u8; VK],
+        hi: &[u8; VK],
+        sink: impl FnMut([u8; VK], u8, [u8; 0]),
+    ) -> io::Result<()> {
+        self.range(|m| &m.value, |r| &r.value, lo, hi, sink)
+    }
+
     /// Given sorted TIDs, find each slot's latest version at or before `max_lsn`.
     /// Move cursors only forward so nearby lookups can share one block read
     fn slots_at(&self, tids: &[Tid], g: u32, max_lsn: u64) -> io::Result<Vec<Option<Rec>>> {

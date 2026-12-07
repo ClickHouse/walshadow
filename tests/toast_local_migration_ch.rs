@@ -25,6 +25,7 @@ const SCHEMA: &str = "s_local";
 const BODY_REPEAT: u32 = 700;
 
 fn write_config(path: &Path, ch_port: u16, toast: &str) -> Result<()> {
+    let rocks = fx::toast_rocksdb();
     let body = format!(
         "[ch]\n\
          host = \"127.0.0.1\"\n\
@@ -36,7 +37,7 @@ fn write_config(path: &Path, ch_port: u16, toast: &str) -> Result<()> {
          \n\
          [toast]\n\
          {toast}\n\
-         \n\
+         {rocks}\n\
          [table.\"{SCHEMA}\".\"t\"]\n\
          target_database = \"default\"\n\
          target_table = \"t\"\n\
@@ -223,6 +224,17 @@ fn migrates_to_local(old: &str, seeded: &str) {
             !daemon.stderr().contains("superseded"),
             "a value was filled instead of read"
         );
+        if cfg!(feature = "rocksdb") {
+            let log = daemon.stderr();
+            ensure!(
+                log.contains("toastdb rocks index attached"),
+                "rocks index never attached"
+            );
+            ensure!(
+                !log.contains("rocks index disagrees") && !log.contains("rocks index stopped"),
+                "rocks index diverged"
+            );
+        }
         Ok(())
     })();
 
