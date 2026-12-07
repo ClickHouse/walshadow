@@ -528,16 +528,17 @@ async fn torn_backup_drops_window_rows_and_stays_fatal_for_older_ones() {
             "{outranked} of 3 window rows outrank their walked copy"
         );
         // Window page image keeps deleted value readable below its tombstone
+        // Live WAL can replay the same delete from the segment boundary
         fx::wait_for_ch_value(
             &ch,
             &format!(
-                "SELECT (countIf(_lsn = {walk_lsn}), countIf(_is_deleted)) \
+                "SELECT (countIf(_lsn = {walk_lsn}), uniqExactIf(_lsn, _is_deleted)) \
                  FROM default.t_torn WHERE id = {DELETED_ID}"
             ),
             "(1,1)",
             Duration::from_secs(30),
         )
-        .context("deleted row: (walked copies, tombstones)")?;
+        .context("deleted row: (walked copies, tombstone versions)")?;
 
         let body = fx::http_get(daemon.metrics_addr, "/metrics")?;
         let covered =
