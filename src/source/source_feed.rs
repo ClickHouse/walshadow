@@ -27,6 +27,7 @@ use walrus::pg::replication::tls::{SocketStream, SslMode, maybe_upgrade};
 use crate::pg::{Xid, Xid8};
 use crate::pos::{Floor, Pos, ResumeSafe, ShadowReplay, SourceReceived};
 use crate::source::manifest::ShadowFloor;
+use crate::task_scope;
 use crate::toast::horizon_pin::HorizonPin;
 
 /// Matches wal-rus / wal-g defaults; servers tolerate up to
@@ -303,7 +304,7 @@ struct HorizonSampler {
 impl HorizonSampler {
     fn spawn(cfg: PgConfig, every: Duration) -> Self {
         let (tx, rx) = tokio::sync::mpsc::channel(64);
-        let task = tokio::spawn(async move {
+        let task = task_scope::spawn(async move {
             let mut tick = tokio::time::interval(every);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut failing = false;
@@ -343,10 +344,7 @@ impl HorizonSampler {
                 }
             }
         });
-        Self {
-            rx,
-            _task: tokio_util::task::AbortOnDropHandle::new(task),
-        }
+        Self { rx, _task: task }
     }
 }
 
@@ -786,9 +784,7 @@ pub async fn open_sql_client(cfg: &PgConfig) -> Result<Client> {
     };
 
     let (client, conn) = tp_cfg.connect_raw(stream, NoTls).await?;
-    tokio::spawn(async move {
-        let _ = conn.await;
-    });
+    task_scope::detach(conn);
     Ok(client)
 }
 

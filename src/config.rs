@@ -908,6 +908,7 @@ impl ConfigResolver {
 mod tests {
     use super::*;
     use crate::runtime_config::{ColumnRow, GlobalRow, NamespaceRow, TableRow};
+    use crate::task_scope;
     use foldhash::HashMapExt;
     use walrus::pg::replication::tls::SslMode;
 
@@ -2603,7 +2604,7 @@ mod tests {
             ResolverBoot::default(),
         );
         let held = resolver.inner.lock().await;
-        let queued = tokio::spawn({
+        let queued = task_scope::spawn({
             let resolver = resolver.clone();
             async move { resolver.reload().await }
         });

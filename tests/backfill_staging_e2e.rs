@@ -22,6 +22,7 @@ use walshadow::mapping::{
 use walshadow::schema::{RelDescriptor, RelName};
 use walshadow::shadow::Shadow;
 use walshadow::shadow_catalog::ShadowCatalog;
+use walshadow::task_scope::TaskScope;
 use walshadow::timeline::TimelineHistory;
 use walshadow::visibility_pending::PendingLedger;
 
@@ -138,6 +139,15 @@ impl Fixture {
     }
 
     async fn backfiller_as(&self, dir: &Path, pg: PgConfig) -> Arc<CopyBackfiller> {
+        self.backfiller_in(dir, pg, TaskScope::default()).await
+    }
+
+    async fn backfiller_in(
+        &self,
+        dir: &Path,
+        pg: PgConfig,
+        scope: TaskScope,
+    ) -> Arc<CopyBackfiller> {
         let source_major: u32 = self
             .source
             .psql_one("SELECT current_setting('server_version_num')::int / 10000")
@@ -163,6 +173,7 @@ impl Fixture {
                     .await
                     .unwrap()
                     .shared(),
+                scope,
             )
             .await
             .unwrap(),
@@ -1306,6 +1317,68 @@ async fn copy_resumes_from_cursor_and_skips_empty_table() {
         read_ledger(dir.path())["backfill"][0]["s_lsn"].as_str(),
         Some("0/7D0")
     );
+}
+
+/// Session stop ends a COPY pass blocked on source, and ledger resumes it
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stopped_session_leaves_copy_resumable() {
+    if !fx::tools::requirements_available() {
+        return;
+    }
+    let mut fx = Fixture::new().await;
+    // TOAST seeding runs inline in opt-in, before the pass detaches
+    fx.emitter.toast.mode = walshadow::emitter_config::ToastMode::Disabled;
+    let locker = walshadow::source_feed::open_sql_client(&fx::pg_cfg(&fx.source, "locker"))
+        .await
+        .unwrap();
+    locker
+        .batch_execute("BEGIN; LOCK TABLE public.t IN ACCESS EXCLUSIVE MODE")
+        .await
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let scope = TaskScope::default();
+    let backfiller = fx
+        .backfiller_in(
+            dir.path(),
+            fx::pg_cfg(&fx.source, "backfill-staging"),
+            scope.clone(),
+        )
+        .await;
+    backfiller
+        .note_opt_in(&fx.desc, InitialLoadMode::Copy, 100)
+        .await;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while fx
+            .source
+            .psql_one(
+                "SELECT count(*) FROM pg_stat_activity \
+                 WHERE application_name = 'backfill-staging-sql' AND wait_event_type = 'Lock'",
+            )
+            .unwrap()
+            != "1"
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("COPY pass blocks on table lock");
+    assert!(!scope.is_empty(), "pass detached from session");
+    tokio::time::timeout(Duration::from_secs(5), scope.close())
+        .await
+        .expect("stopped pass joins");
+    assert_eq!(backfiller.pending_by_mode(), [1, 0, 0]);
+    assert_eq!(
+        read_ledger(dir.path())["backfill"][0]["done"].as_bool(),
+        Some(false)
+    );
+
+    locker.batch_execute("COMMIT").await.unwrap();
+    let restarted = fx.backfiller(dir.path()).await;
+    restarted
+        .note_opt_in(&fx.desc, InitialLoadMode::Copy, 100)
+        .await;
+    wait_done(&restarted, dir.path()).await;
+    assert_eq!(fx.rows(), "1\tone\n2\ttwo\n3\tthree");
 }
 
 #[tokio::test(flavor = "current_thread")]

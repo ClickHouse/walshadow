@@ -23,6 +23,7 @@ use walshadow::mimalloc;
 use walshadow::oracle::{Oracle, OracleCell, OracleColumnBuf, OracleRequestColumn};
 use walshadow::schema::NUMERICOID;
 use walshadow::shadow::{BridgeConf, Shadow, ShadowConfig};
+use walshadow::task_scope;
 
 /// int4 array, ie `INT4ARRAYOID`
 const INT4ARRAYOID: u32 = 1007;
@@ -107,7 +108,7 @@ async fn source_client(source: &Shadow, user: &str, application_name: &str) -> C
         )
     );
     let (client, conn) = tokio_postgres::connect(&conninfo, NoTls).await.unwrap();
-    tokio::spawn(conn);
+    task_scope::detach(conn);
     client
 }
 

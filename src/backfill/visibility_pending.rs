@@ -39,6 +39,7 @@ use crate::mapping::{ColumnMapping, MappingSnapshot, TableMapping, TableTarget};
 use crate::ops::oracle::Oracle;
 use crate::pos::{Pos, Snapshot};
 use crate::schema::{RelDescriptor, RelName};
+use crate::task_scope;
 use crate::toast::ToastResolver;
 
 /// Stable names let retries and startup find existing pending tables
@@ -359,7 +360,7 @@ async fn ship_rows(
     let deferred = scratch_dir.join("pending_deferred.bin");
     tokio::fs::remove_file(&deferred).await.ok();
     let (tx, rx) = mpsc::channel::<Vec<BackfillTuple>>(BOOTSTRAP_TUPLE_CHANNEL_CAP);
-    let drain = tokio::spawn(bootstrap::drain(
+    let drain = task_scope::spawn(bootstrap::drain(
         rx,
         catalog,
         FrozenRoutes::pinned(routes),

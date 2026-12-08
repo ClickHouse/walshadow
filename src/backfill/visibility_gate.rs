@@ -36,6 +36,7 @@ use crate::emit::route::freeze_routes;
 use crate::emit::stats::EmitterStats;
 use crate::mapping::MappingSnapshot;
 use crate::schema::RelName;
+use crate::task_scope;
 use crate::ticker::Ticker;
 use crate::toast::ToastResolver;
 use foldhash::HashSet;
@@ -398,10 +399,7 @@ impl DrainLanes {
         F: Future<Output = Result<BootstrapDrainOutcome, String>> + Send + 'static,
     {
         Self {
-            lanes: lanes
-                .into_iter()
-                .map(|lane| AbortOnDropHandle::new(tokio::spawn(lane)))
-                .collect(),
+            lanes: lanes.into_iter().map(task_scope::spawn).collect(),
             stage,
         }
     }

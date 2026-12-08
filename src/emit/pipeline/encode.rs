@@ -15,7 +15,7 @@
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use tokio::task::JoinHandle;
+use tokio_util::task::AbortOnDropHandle;
 
 use crate::budget::MemoryPermit;
 use crate::emit::ch_emitter::EncodedChunk;
@@ -69,16 +69,16 @@ pub fn spawn(
     permit: Option<MemoryPermit>,
     encoders: Encoders,
     stats: Arc<EmitterStats>,
-) -> JoinHandle<Result<EncodedRun, String>> {
+) -> AbortOnDropHandle<Result<EncodedRun, String>> {
     // Blocking pool: a whole run encodes in one call, which would hold a
     // runtime worker the serial planner needs back after each yield
-    tokio::task::spawn_blocking(move || {
+    AbortOnDropHandle::new(tokio::task::spawn_blocking(move || {
         let run = encode(&segments, permit, &encoders);
         if run.is_err() {
             stats.plan_failures_encode.fetch_add(1, Ordering::Relaxed);
         }
         run
-    })
+    }))
 }
 
 fn encode(

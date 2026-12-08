@@ -35,6 +35,7 @@ use walshadow::metrics::{MetricsRegistry, MetricsSnapshot, SourceMode};
 use walshadow::pipeline::tail::OwnedTail;
 use walshadow::schema::RelDescriptor;
 use walshadow::source_feed::SourceFeed;
+use walshadow::task_scope;
 use walshadow::toast::ToastResolver;
 use walshadow::visibility::PgXactPatch;
 use walshadow::visibility_pending::{PendingLedger, PendingRecorded};
@@ -42,7 +43,7 @@ use walshadow::visibility_pending::{PendingLedger, PendingRecorded};
 use crate::archive::fetch_wal_into_pg_wal;
 use crate::args::{Args, cli_base};
 use crate::metrics_publish::{DbMetricSources, StageCounters, stage_gauges};
-use crate::shadow_proc::{OwnedShadow, bridge_pool_size, build_owned_shadow, start_owned_shadow};
+use crate::shadow_proc::{ShadowOwner, bridge_pool_size, build_owned_shadow};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BootstrapPlan {
@@ -267,7 +268,7 @@ pub(crate) async fn run_bootstrap(
     };
     // Shadow serves values once bootstrap starts it; its bridge binds then
     // and run() adopts the instance
-    let mut running_shadow: Option<OwnedShadow> = None;
+    let mut running_shadow: Option<ShadowOwner> = None;
     let shadow_toast_bridge = walshadow::toast::shadow_store::LateBridge::default();
     // Shadow starts before backup WAL processing needs value lookups, so the
     // store reads through a cell this frame binds later. A migration to the
@@ -462,7 +463,7 @@ pub(crate) async fn run_bootstrap(
         resolver: None,
         backfiller: None,
     };
-    let _ticker = tokio_util::task::AbortOnDropHandle::new(tokio::spawn({
+    let _ticker = task_scope::spawn({
         let metrics = metrics.clone();
         let progress = progress.clone();
         let stats = bootstrap_stats.clone();
@@ -488,7 +489,7 @@ pub(crate) async fn run_bootstrap(
                     .await;
             }
         }
-    }));
+    });
     let walk_timing = resume
         .is_none()
         .then(|| walshadow::ops::stages::BOOTSTRAP_WALK.start());
@@ -509,11 +510,10 @@ pub(crate) async fn run_bootstrap(
                 page_walk: Arc::default(),
                 pump: cfg.progress.pump.clone(),
             };
-            (rx, tokio::spawn(async move { Ok(outcome) }))
+            (rx, task_scope::spawn(async move { Ok(outcome) }))
         }
         None => spawn_greenfield_bootstrap(cfg, source, catalog_map, store_toast),
     };
-    let pump = tokio_util::task::AbortOnDropHandle::new(pump);
 
     // Overlay window transaction outcomes on backup pg_xact
     let window_patch = Arc::new(std::sync::Mutex::new(PgXactPatch::new()));
@@ -655,35 +655,33 @@ pub(crate) async fn run_bootstrap(
             }
             let catalog = drain_catalog.clone();
             let gate_counters = bootstrap_stats.clone();
-            gate_handles.push(tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
-                async move {
-                    let mut spool = match inherit {
-                        Some(records) => walshadow::spool::DeferredSpool::reopen(
-                            spool_path,
-                            walshadow::spool::DEFERRED_SPOOL_MEM_MAX,
-                            records,
-                        )
-                        .await
-                        .map_err(|e| format!("bootstrap: reopen deferred spool: {e}"))?,
-                        None => walshadow::spool::DeferredSpool::new(
-                            spool_path,
-                            walshadow::spool::DEFERRED_SPOOL_MEM_MAX,
-                        ),
-                    };
-                    let mut gate_stats = GateStats::default();
-                    stream_phase(
-                        &mut gate_rx,
-                        &drain_tx,
-                        &catalog,
-                        &mut spool,
-                        &mut gate_stats,
-                        &gate_counters,
-                        None,
+            gate_handles.push(task_scope::spawn(async move {
+                let mut spool = match inherit {
+                    Some(records) => walshadow::spool::DeferredSpool::reopen(
+                        spool_path,
+                        walshadow::spool::DEFERRED_SPOOL_MEM_MAX,
+                        records,
                     )
                     .await
-                    .map(|()| (gate_stats, spool))
-                },
-            )));
+                    .map_err(|e| format!("bootstrap: reopen deferred spool: {e}"))?,
+                    None => walshadow::spool::DeferredSpool::new(
+                        spool_path,
+                        walshadow::spool::DEFERRED_SPOOL_MEM_MAX,
+                    ),
+                };
+                let mut gate_stats = GateStats::default();
+                stream_phase(
+                    &mut gate_rx,
+                    &drain_tx,
+                    &catalog,
+                    &mut spool,
+                    &mut gate_stats,
+                    &gate_counters,
+                    None,
+                )
+                .await
+                .map(|()| (gate_stats, spool))
+            }));
         }
         let gate = async move {
             dispatch(rx, &gate_txs).await;
@@ -911,7 +909,7 @@ pub(crate) async fn run_bootstrap(
                     .context(format!("bootstrap: chmod 0700 {dir}"))?;
             }
             // Guard before start, so a failed bootstrap stops what it started
-            let started = running_shadow.insert(OwnedShadow::new(
+            let started = running_shadow.insert(ShadowOwner::spawn(
                 build_owned_shadow(
                     args,
                     &src_cfg.database,
@@ -921,17 +919,9 @@ pub(crate) async fn run_bootstrap(
                 ),
                 args.keep_shadow_running,
             ));
-            started
-                .shadow
-                .write_standby_signal()
-                .context("bootstrap: write standby.signal")?;
             // Recover to `end_lsn` from local pg_wal
             walshadow::ops::stages::SHADOW_REPLAY
-                .measure(start_owned_shadow(
-                    &started.shadow,
-                    Some(outcome.end.end_lsn),
-                    false,
-                ))
+                .measure(started.start(Some(outcome.end.end_lsn), false))
                 .await
                 .context("bootstrap: start shadow to serve TOAST values")?;
             let bridge = walshadow::bridge::connect_with_budget(
@@ -1281,11 +1271,11 @@ pub(crate) struct BootstrapHandoff {
     /// Earliest record among transactions open at window seal
     pub(crate) open_floor: Option<u64>,
     /// Shadow instance started during bootstrap
-    pub(crate) shadow: Option<OwnedShadow>,
+    pub(crate) shadow: Option<ShadowOwner>,
 }
 
 impl BootstrapHandoff {
-    pub(crate) fn new(handoff: bootstrap_marker::Handoff, shadow: Option<OwnedShadow>) -> Self {
+    pub(crate) fn new(handoff: bootstrap_marker::Handoff, shadow: Option<ShadowOwner>) -> Self {
         Self {
             end_lsn: handoff.end_lsn,
             timeline: handoff.timeline,

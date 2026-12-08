@@ -23,7 +23,7 @@
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -533,19 +533,47 @@ impl Shadow {
     }
 
     pub fn start(&self) -> Result<()> {
+        self.start_cancellable(&CancellationToken::new())
+    }
+
+    /// `pg_ctl start -w`, which waits for recovery to reach consistency.
+    /// Once `cancel` fires and postmaster is up, end wait and fail with
+    /// [`ShadowError::Cancelled`], so teardown never waits out recovery.
+    /// Owner decides whether to stop postmaster
+    pub fn start_cancellable(&self, cancel: &CancellationToken) -> Result<()> {
         let log = self.config.data_dir.join("startup.log");
         let log_str = log.to_str().expect("non-utf8 log path");
-        let args = [
-            "-D",
-            self.config.data_str(),
-            "-l",
-            log_str,
-            "-w",
-            "-t",
-            "86400",
-            "start",
-        ];
-        let res = self.run_env("pg_ctl", args, &[WALRECEIVER_PROTOCOL_PIN]);
+        let (pin_key, pin_val) = WALRECEIVER_PROTOCOL_PIN;
+        let mut waiter = Command::new(self.config.bin("pg_ctl"))
+            .args(["-D", self.config.data_str(), "-l", log_str])
+            .args(["-w", "-t", "86400", "start"])
+            .env(pin_key, pin_val)
+            // Progress dots would fill an undrained pipe
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| spawn_failed("pg_ctl", e))?;
+        match self.await_start(&mut waiter, cancel) {
+            Ok(false) => {}
+            // pg_ctl does not trap SIGKILL, and postmaster runs in its own
+            // session, so it stays for owner
+            Ok(true) => {
+                waiter.kill()?;
+                waiter.wait()?;
+                return Err(ShadowError::Cancelled);
+            }
+            // pg_ctl then stops postmaster it launched, see PG
+            // `src/bin/pg_ctl/pg_ctl.c` `trap_sigint_during_startup`
+            Err(e) => {
+                let pid = libc::pid_t::try_from(waiter.id()).expect("pid fits pid_t");
+                // SAFETY: unreaped child keeps its pid
+                unsafe { libc::kill(pid, libc::SIGINT) };
+                let _ = waiter.wait();
+                return Err(e);
+            }
+        }
+        let out = waiter.wait_with_output()?;
+        let res = self.check("pg_ctl", out);
         if let Err(ShadowError::Process {
             cmd,
             status,
@@ -560,6 +588,18 @@ impl Shadow {
         } else {
             res.map(|_| ())
         }
+    }
+
+    /// Wait for `pg_ctl start -w` to exit, `true` once `cancel` fired and
+    /// postmaster is up. Waiting for postmaster.pid lets owner's stop find it
+    fn await_start(&self, waiter: &mut Child, cancel: &CancellationToken) -> Result<bool> {
+        while waiter.try_wait()?.is_none() {
+            if cancel.is_cancelled() && self.is_running()? {
+                return Ok(true);
+            }
+            thread::sleep(self.config.wait_poll);
+        }
+        Ok(false)
     }
 
     /// Read minimum standby GUC values from local `pg_control`
@@ -579,12 +619,20 @@ impl Shadow {
     /// Write config with values from `pg_control` and start shadow
     /// If failed start updates required values, rewrite config and retry
     /// Return original error when values did not change
-    pub fn start_with_floor_retry(&self, primary_conninfo: Option<&str>) -> Result<()> {
+    pub fn start_with_floor_retry(
+        &self,
+        primary_conninfo: Option<&str>,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
         let mut floor = self.control_guc_floor()?;
         loop {
+            if cancel.is_cancelled() {
+                return Err(ShadowError::Cancelled);
+            }
             self.materialize_conf(&floor, primary_conninfo)?;
-            let err = match self.start() {
+            let err = match self.start_cancellable(cancel) {
                 Ok(()) => return Ok(()),
+                Err(_) if cancel.is_cancelled() => return Err(ShadowError::Cancelled),
                 Err(e) => e,
             };
             let raised = self.control_guc_floor()?;
@@ -624,7 +672,7 @@ impl Shadow {
     /// Block until postmaster finishes startup like `pg_ctl start -w`,
     /// `false` once it exits. Status is line 8 of `postmaster.pid`, see PG
     /// `src/include/utils/pidfile.h`
-    pub fn wait_started(&self) -> Result<bool> {
+    pub fn wait_started(&self, cancel: &CancellationToken) -> Result<bool> {
         let pid = self.config.data_dir.join("postmaster.pid");
         while self.is_running()? {
             let status = match fs::read_to_string(&pid) {
@@ -634,6 +682,9 @@ impl Shadow {
             };
             if matches!(status.as_deref(), Some("ready" | "standby")) {
                 return Ok(true);
+            }
+            if cancel.is_cancelled() {
+                return Err(ShadowError::Cancelled);
             }
             thread::sleep(self.config.wait_poll);
         }
@@ -820,8 +871,11 @@ impl Shadow {
                         }
                         thread::sleep(self.config.wait_poll);
                     }
+                    if cancel.is_cancelled() {
+                        return Err(ShadowError::Cancelled);
+                    }
                     self.clear_stale_pid()?;
-                    self.start_with_floor_retry(None)?;
+                    self.start_with_floor_retry(None, cancel)?;
                     continue;
                 }
                 ResumeOutcome::PausedForeign => tracing::warn!(
@@ -924,18 +978,8 @@ impl Shadow {
         I: IntoIterator<Item = S>,
         S: AsRef<std::ffi::OsStr>,
     {
-        self.run_env(cmd, args, &[])
-    }
-
-    fn run_env<I, S>(&self, cmd: &str, args: I, env: &[(&str, &str)]) -> Result<Output>
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<std::ffi::OsStr>,
-    {
-        let bin = self.config.bin(cmd);
-        let out = Command::new(&bin)
+        let out = Command::new(self.config.bin(cmd))
             .args(args)
-            .envs(env.iter().copied())
             .output()
             .map_err(|e| spawn_failed(cmd, e))?;
         self.check(cmd, out)
@@ -1316,7 +1360,11 @@ mod tests {
         let mut cfg = ShadowConfig::new(data.clone(), tmp.path().join("filtered"));
         cfg.pg_bin_dir = Some(bin);
         cfg.wait_poll = Duration::from_millis(5);
-        let waiter = thread::spawn(move || Shadow::new(cfg).wait_started().unwrap());
+        let waiter = thread::spawn(move || {
+            Shadow::new(cfg)
+                .wait_started(&CancellationToken::new())
+                .unwrap()
+        });
         let probes = || fs::read_to_string(data.join("probes")).map_or(0, |s| s.lines().count());
         while probes() < 2 && !waiter.is_finished() {
             thread::sleep(Duration::from_millis(1));
@@ -1577,14 +1625,24 @@ cat "$dir/answers/$key""#,
         let keys = fs::read_to_string(bin.join("keys")).unwrap();
         assert_eq!(keys.matches("pause").count(), 2, "{keys}");
         assert!(!bin.join("running").exists());
-        // Cancel also ends wait for floor-paused postmaster to exit
-        fs::write(bin.join("running"), b"").unwrap();
+        // Cancel ends wait for floor-paused postmaster to exit, and skips
+        // restart once it has
         let cancel = CancellationToken::new();
         cancel.cancel();
-        assert!(matches!(
-            shadow.wait_for_replay_reporting(0x12, Duration::ZERO, &cancel),
-            Err(ShadowError::Cancelled)
-        ));
+        answer(&answers, "replay", "0/10");
+        for running in [true, false] {
+            if running {
+                fs::write(bin.join("running"), b"").unwrap();
+            }
+            assert!(matches!(
+                shadow.wait_for_replay_reporting(0x12, Duration::ZERO, &cancel),
+                Err(ShadowError::Cancelled)
+            ));
+        }
+        assert_eq!(
+            fs::read_to_string(answers.join("replay")).unwrap().trim(),
+            "0/10"
+        );
     }
 
     #[test]
@@ -1642,8 +1700,10 @@ cat "$dir/answers/$key""#,
         );
         stub_bin(
             &bin.join("pg_ctl"),
-            "dir=$(dirname \"$0\")\n\
+            "[ \"$8\" = start ] || exit 1\n\
+             dir=$(dirname \"$0\")\n\
              echo >> \"$dir/starts\"\n\
+             while [ -e \"$dir/hold\" ]; do sleep 0.01; done\n\
              n=$(wc -l < \"$dir/starts\")\n\
              echo \"attempt $n\" >> \"$4\"\n\
              echo 200 > \"$dir/max_connections\"\n\
@@ -1657,7 +1717,10 @@ cat "$dir/answers/$key""#,
         cfg.pg_bin_dir = Some(bin.clone());
         let shadow = Shadow::new(cfg);
 
-        let err = shadow.start_with_floor_retry(None).unwrap_err().to_string();
+        let err = shadow
+            .start_with_floor_retry(None, &CancellationToken::new())
+            .unwrap_err()
+            .to_string();
         let stderr = err.strip_prefix("pg_ctl failed (exit 1): ").unwrap();
         let (head, tail) = stderr.split_once("\nstartup.log tail:\n").unwrap();
         assert_eq!(head, "pg_ctl: could not start server\n");
@@ -1667,6 +1730,113 @@ cat "$dir/answers/$key""#,
         assert!(!data.join("postmaster.pid").exists());
         let conf = fs::read_to_string(data.join("postgresql.conf")).unwrap();
         assert!(conf.contains("max_connections = 200"), "{conf}");
+
+        // Teardown skips start, and restart for raised floor
+        fs::write(bin.join("max_connections"), "100\n").unwrap();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        assert!(matches!(
+            shadow.start_with_floor_retry(None, &cancel),
+            Err(ShadowError::Cancelled)
+        ));
+        assert_eq!(fs::read_to_string(bin.join("starts")).unwrap(), "\n\n");
+        fs::write(bin.join("hold"), b"").unwrap();
+        let cancel = CancellationToken::new();
+        let res = thread::scope(|scope| {
+            let start = scope.spawn(|| shadow.start_with_floor_retry(None, &cancel));
+            while fs::read_to_string(bin.join("starts")).unwrap() != "\n\n\n" {
+                thread::sleep(Duration::from_millis(1));
+            }
+            cancel.cancel();
+            fs::remove_file(bin.join("hold")).unwrap();
+            start.join().unwrap()
+        });
+        assert!(matches!(res, Err(ShadowError::Cancelled)), "{res:?}");
+        assert_eq!(fs::read_to_string(bin.join("starts")).unwrap(), "\n\n\n");
+    }
+
+    /// `pg_ctl start` stub that records its pid and waits, ending with 130
+    /// on SIGINT. `status` reports running once `postmaster.pid` exists
+    fn start_waiter_stub() -> (tempfile::TempDir, PathBuf, Shadow) {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("bin");
+        let data = tmp.path().join("data");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(&data).unwrap();
+        stub_bin(
+            &bin.join("pg_ctl"),
+            "dir=$(dirname \"$0\")\n\
+             if [ \"$3\" = status ]; then echo >> \"$dir/probes\"; [ -e \"$2/postmaster.pid\" ] || exit 3; exit 0; fi\n\
+             trap 'echo int > \"$dir/signal\"; exit 130' INT\n\
+             echo $$ > \"$dir/waiter.tmp\"; mv \"$dir/waiter.tmp\" \"$dir/waiter\"\n\
+             while :; do sleep 0.01; done",
+        );
+        let mut cfg = ShadowConfig::new(data, tmp.path().join("filtered"));
+        cfg.pg_bin_dir = Some(bin.clone());
+        cfg.wait_poll = Duration::from_millis(5);
+        (tmp, bin, Shadow::new(cfg))
+    }
+
+    fn waiter_pid(bin: &Path) -> libc::pid_t {
+        loop {
+            if let Ok(pid) = fs::read_to_string(bin.join("waiter")) {
+                return pid.trim().parse().unwrap();
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Zombie still answers signal 0, so ESRCH means reaped
+    fn reaped(pid: libc::pid_t) -> bool {
+        // SAFETY: signal 0 only checks existence
+        let gone = unsafe { libc::kill(pid, 0) } == -1;
+        gone && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    }
+
+    /// Cancel before postmaster.pid keeps waiting, since killing pg_ctl then
+    /// would leave owner unable to find postmaster
+    #[test]
+    fn cancelled_start_detaches_once_pidfile_appears() {
+        let (tmp, bin, shadow) = start_waiter_stub();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let res = thread::scope(|scope| {
+            let start = scope.spawn(|| shadow.start_cancellable(&cancel));
+            let pid = waiter_pid(&bin);
+            let probes = || fs::read_to_string(bin.join("probes")).map_or(0, |s| s.len());
+            while probes() < 2 {
+                thread::sleep(Duration::from_millis(1));
+            }
+            let early = start.is_finished();
+            fs::write(tmp.path().join("data/postmaster.pid"), b"1\n").unwrap();
+            (start.join().unwrap(), pid, early)
+        });
+        assert!(!res.2, "start ended before postmaster.pid");
+        assert!(matches!(res.0, Err(ShadowError::Cancelled)), "{:?}", res.0);
+        assert!(reaped(res.1));
+        assert!(!bin.join("signal").exists());
+    }
+
+    /// Failed probe interrupts waiter, which makes real pg_ctl stop postmaster
+    #[test]
+    fn failed_probe_interrupts_and_reaps_waiter() {
+        let (_tmp, bin, shadow) = start_waiter_stub();
+        let cancel = CancellationToken::new();
+        let res = thread::scope(|scope| {
+            let start = scope.spawn(|| shadow.start_cancellable(&cancel));
+            let pid = waiter_pid(&bin);
+            // Running script keeps its fd, later `status` cannot spawn
+            fs::remove_file(bin.join("pg_ctl")).unwrap();
+            cancel.cancel();
+            (start.join().unwrap(), pid)
+        });
+        assert!(
+            matches!(&res.0, Err(ShadowError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound),
+            "{:?}",
+            res.0
+        );
+        assert!(reaped(res.1));
+        assert_eq!(fs::read_to_string(bin.join("signal")).unwrap(), "int\n");
     }
 
     /// Running postmaster without a pidfile has exited, unreadable one fails
@@ -1681,9 +1851,10 @@ cat "$dir/answers/$key""#,
         let mut cfg = ShadowConfig::new(data.clone(), tmp.path().join("filtered"));
         cfg.pg_bin_dir = Some(bin);
         let shadow = Shadow::new(cfg);
-        assert!(!shadow.wait_started().unwrap());
+        let cancel = CancellationToken::new();
+        assert!(!shadow.wait_started(&cancel).unwrap());
         fs::create_dir(data.join("postmaster.pid")).unwrap();
-        let err = shadow.wait_started().unwrap_err();
+        let err = shadow.wait_started(&cancel).unwrap_err();
         assert!(
             matches!(&err, ShadowError::Io(e) if e.kind() == std::io::ErrorKind::IsADirectory),
             "{err}"
@@ -1729,6 +1900,7 @@ cat "$dir/answers/$key""#,
         };
         missing(shadow.control_guc_floor().map(drop), "pg_controldata");
         missing(shadow.stop(), "pg_ctl");
+        missing(shadow.start(), "pg_ctl");
         assert_eq!(log_tail(&tmp.path().join("absent.log")), "<unreadable>");
     }
 }

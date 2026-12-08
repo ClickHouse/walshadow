@@ -440,7 +440,7 @@ async fn bootstrap_clusters_inner(
     )
     .await
     .expect("spawn walsender");
-    std::mem::forget(walsender_task);
+    walsender_task.detach();
 
     let mut shadow_cfg = ShadowConfig::new(shadow_data.clone(), shadow_filter_dir.clone());
     shadow_cfg.port = shadow_port;
@@ -968,6 +968,7 @@ async fn build_pipeline_inner(
                     (feed.server_version_num() / 10000) as u32,
                     system_id,
                     pending_rows.clone(),
+                    walshadow::task_scope::TaskScope::default(),
                 )
                 .await
                 .expect("load backfill ledger")

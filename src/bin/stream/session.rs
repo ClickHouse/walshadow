@@ -1,8 +1,8 @@
 //! One streaming session — source connect through pump loop, shutdown, and
 //! everything the status tick publishes along the way.
 
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -11,7 +11,7 @@ use foldhash::{HashMap, HashMapExt};
 use tokio::sync::{Mutex, watch};
 use tokio_postgres::types::Oid;
 use tokio_util::sync::CancellationToken;
-use tokio_util::task::TaskTracker;
+use tokio_util::task::{AbortOnDropHandle, TaskTracker};
 use walrus::pg::backup::format_pg_lsn;
 use walshadow::archive::Archive;
 use walshadow::boundary_hold::{
@@ -39,6 +39,7 @@ use walshadow::retention::{DEFAULT_TRIM_INTERVAL, max_segment_end, remove_stale_
 use walshadow::segment_sink::{DirSegmentSink, SegFsync};
 use walshadow::source_db::{DbLink, DbLinkConfig, SourceDb, SourceDbs};
 use walshadow::source_feed::{SourceEvent, SourceFeed, StandbyStatus};
+use walshadow::task_scope::TaskScope;
 use walshadow::timeline::TimelineHistory;
 use walshadow::trace::TxnSpanRegistry;
 use walshadow::transition::{
@@ -63,8 +64,8 @@ use crate::metrics_publish::{
 };
 use crate::runtime_cfg::{or_signal, sighup_reload};
 use crate::shadow_proc::{
-    OwnedShadow, ShadowLifecycle, bridge_pool_size, build_owned_shadow, open_shadow_sql_client,
-    probe_blocking, start_owned_shadow, walsender_primary_conninfo,
+    SUPERVISE_PACE, ShadowOwner, bridge_pool_size, build_owned_shadow, open_shadow_sql_client,
+    probe_blocking, walsender_primary_conninfo,
 };
 use crate::sinks::{DaemonSinks, DecoderXactPair};
 use crate::source_db::{
@@ -255,8 +256,9 @@ fn check_branch_begin(
     Ok(())
 }
 
-/// Wait out tracked I/O on every exit, attach restart reopens same files
-/// in-process
+/// End backfills, then stop shadow they read, and wait out tracked I/O on
+/// every exit, attach restart reopens same files in-process. Ledger resumes
+/// stopped backfills
 pub(crate) async fn run_session(
     args: &Args,
     metrics: &MetricsRegistry,
@@ -265,11 +267,24 @@ pub(crate) async fn run_session(
     shutdown: &CancellationToken,
     attach: &AttachSlot,
 ) -> Result<()> {
-    let io = TaskTracker::new();
-    let res = session_body(args, metrics, reloader, sighup, shutdown, attach, &io).await;
-    io.close();
-    io.wait().await;
+    let mut joined = Joined::default();
+    let res = session_body(args, metrics, reloader, sighup, shutdown, attach, &joined).await;
+    joined.backfills.close().await;
+    if let Some(shadow) = joined.shadow.take() {
+        shadow.shutdown().await;
+    }
+    joined.io.close();
+    joined.io.wait().await;
     res
+}
+
+/// Work `run_session` joins on every exit. `io` runs to completion,
+/// `backfills` stop before `shadow`
+#[derive(Default)]
+struct Joined {
+    io: TaskTracker,
+    backfills: TaskScope,
+    shadow: OnceLock<ShadowOwner>,
 }
 
 async fn session_body(
@@ -279,7 +294,11 @@ async fn session_body(
     mut sighup: tokio::signal::unix::Signal,
     shutdown: &CancellationToken,
     attach: &AttachSlot,
-    io: &TaskTracker,
+    Joined {
+        io,
+        backfills,
+        shadow,
+    }: &Joined,
 ) -> Result<()> {
     // Clone the Arc-backed registry so the body's `&metrics` uses are unchanged.
     let metrics = metrics.clone();
@@ -449,7 +468,7 @@ async fn session_body(
     let owned = match bootstrap_handoff.as_mut().and_then(|h| h.shadow.take()) {
         Some(running) => running,
         None => {
-            let owned = OwnedShadow::new(
+            let owned = ShadowOwner::spawn(
                 build_owned_shadow(
                     args,
                     &source_conn.dbname,
@@ -459,23 +478,16 @@ async fn session_body(
                 ),
                 args.keep_shadow_running,
             );
-            owned
-                .shadow
-                .write_standby_signal()
-                .context("write standby.signal")?;
             or_signal(
                 shutdown,
-                walshadow::ops::stages::SHADOW_REPLAY.measure(start_owned_shadow(
-                    &owned.shadow,
-                    bootstrap_end_lsn,
-                    args.keep_shadow_running,
-                )),
+                walshadow::ops::stages::SHADOW_REPLAY
+                    .measure(owned.start(bootstrap_end_lsn, args.keep_shadow_running)),
             )
             .await?;
             owned
         }
     };
-    let stand_in = stand_in_primary(&owned.shadow, &source_conn.dbname).await;
+    let stand_in = stand_in_primary(owned.shadow(), &source_conn.dbname).await;
     let (owned, source_databases) = if let Some(name) = &stand_in {
         let substituted = substitute_database(&source_databases, &source_conn.dbname, name);
         tracing::warn!(
@@ -486,10 +498,10 @@ async fn session_body(
             name,
         );
         owned
-            .shadow
             .stop()
+            .await
             .context("stop shadow to restand its bridge")?;
-        let owned = OwnedShadow::new(
+        let owned = ShadowOwner::spawn(
             build_owned_shadow(
                 args,
                 name,
@@ -499,21 +511,12 @@ async fn session_body(
             ),
             args.keep_shadow_running,
         );
-        owned
-            .shadow
-            .write_standby_signal()
-            .context("write standby.signal")?;
-        or_signal(
-            shutdown,
-            start_owned_shadow(&owned.shadow, None, args.keep_shadow_running),
-        )
-        .await?;
+        or_signal(shutdown, owned.start(None, args.keep_shadow_running)).await?;
         (owned, substituted)
     } else {
         (owned, source_databases)
     };
-    let shadow_lifecycle =
-        ShadowLifecycle::spawn(owned, walsender_primary_conninfo(args.walsender_bind));
+    let shadow_owner = shadow.get_or_init(|| owned);
     let archive = ch_config
         .as_ref()
         .and_then(|c| c.backup.clone())
@@ -689,12 +692,9 @@ async fn session_body(
         shadow_state.clone(),
     )));
     // Set address after bind so first connection succeeds
-    // Supervisor restarts a shadow that is down, with the address in its conf
-    let conninfo = walsender_primary_conninfo(walsender_addr);
-    probe_blocking(&shadow_lifecycle.guard.shadow, move |s| {
-        s.point_at_walsender(&conninfo)
-    })
-    .await;
+    shadow_owner
+        .supervise(walsender_primary_conninfo(walsender_addr), SUPERVISE_PACE)
+        .await;
 
     // Seed catalog tracker from source's current pg_class before
     // START_REPLICATION. Closes the "source rotated a mapped catalog above
@@ -1250,6 +1250,7 @@ async fn session_body(
                 system_id: live_identity.system_id,
                 pending_rows: &pending_rows,
                 tasks: &mut tasks,
+                backfills,
             })
             .await
             .context(format!("wire source database {}", conn.name))?;
@@ -1590,25 +1591,13 @@ async fn session_body(
     let mut last_emitter_ack_observed = Pos::<EmitterAck>::ZERO;
     let mut inflight_stall_since: Option<Instant> = None;
     let mut inflight_stall_logged = false;
-    // Pump reads `paused` and the source endpoint live off the resolver watch;
-    // when paused it idles (stops consuming source WAL) without tearing
-    // anything down, and a moved `[source]` swaps the feed in place.
+    // Pump reads `paused`, `skip_attribution` and the source endpoint live off
+    // the resolver watch; when paused it idles (stops consuming source WAL)
+    // without tearing anything down, and a moved `[source]` swaps the feed in
+    // place.
     // Pause and the source endpoint are cluster-wide, so the primary's
     // resolver is the one the pump watches
     let pump_config_rx = config_resolvers.get(primary_index).map(|r| r.subscribe());
-    if let Some(mut rx) = config_resolvers.get(primary_index).map(|r| r.subscribe()) {
-        tokio::spawn(async move {
-            loop {
-                let on = rx.borrow_and_update().skip_attribution;
-                skip_attribution_stats
-                    .attribute_skips
-                    .store(on, std::sync::atomic::Ordering::Relaxed);
-                if rx.changed().await.is_err() {
-                    break;
-                }
-            }
-        });
-    }
     let mut swap = SourceSwap::default();
     // Frontier frozen when the pump observes a pause, so a promotion decision
     // reads one that cannot move under it. Cleared on resume: a value left over
@@ -1650,10 +1639,16 @@ async fn session_body(
             path = SourcePath::Live;
             crossing.ancestor_ended(true);
         }
-        let paused = pump_config_rx
+        let (paused, skip_attribution) = pump_config_rx
             .as_ref()
-            .map(|rx| rx.borrow().paused)
-            .unwrap_or(false);
+            .map(|rx| {
+                let cfg = rx.borrow();
+                (cfg.paused, cfg.skip_attribution)
+            })
+            .unwrap_or_default();
+        skip_attribution_stats
+            .attribute_skips
+            .store(skip_attribution, std::sync::atomic::Ordering::Relaxed);
         if paused && !pause_left_stream && matches!(path, SourcePath::Live) && !crossing.pending() {
             pause_left_stream = true;
             resume_restreams = true;
@@ -1846,7 +1841,7 @@ async fn session_body(
             shadow_replay_lsn.join(apply);
         } else if shadow_replay_poll.fire()
             && let Some(Some(lsn)) =
-                probe_blocking(&shadow_lifecycle.guard.shadow, |s| s.last_replay_lsn()).await
+                probe_blocking(shadow_owner.shadow(), |s| s.last_replay_lsn()).await
         {
             shadow_replay_lsn.join(Pos::new(lsn));
         }
@@ -2616,7 +2611,6 @@ async fn session_body(
     )
     .await
     .context("write shutdown resume manifest")?;
-    shadow_lifecycle.shutdown().await;
     tasks.shutdown().await
 }
 
@@ -2648,8 +2642,7 @@ impl SessionTasks {
     }
 
     /// Supervise a task spawned elsewhere, aborting it with the set
-    pub(crate) fn adopt(&mut self, name: &'static str, handle: tokio::task::JoinHandle<()>) {
-        let handle = tokio_util::task::AbortOnDropHandle::new(handle);
+    pub(crate) fn adopt(&mut self, name: &'static str, handle: AbortOnDropHandle<()>) {
         self.spawn(name, async move {
             if let Err(e) = handle.await
                 && e.is_panic()
@@ -2776,6 +2769,7 @@ async fn stand_in_primary(shadow: &Arc<walshadow::shadow::Shadow>, absent: &str)
 mod tests {
     use super::*;
     use walshadow::emitter_config::InstanceConfig;
+    use walshadow::task_scope;
 
     #[test]
     fn stand_in_reuses_an_already_followed_database() {
@@ -2843,10 +2837,10 @@ mod tests {
     #[tokio::test]
     async fn adopted_task_panic_propagates_and_fails_shutdown() {
         let mut tasks = SessionTasks::default();
-        tasks.adopt("quits", tokio::spawn(async {}));
+        tasks.adopt("quits", task_scope::spawn(async {}));
         let err = tasks.exited().await.unwrap().to_string();
         assert_eq!(err, "quits task exited");
-        tasks.adopt("panics", tokio::spawn(async { panic!("boom") }));
+        tasks.adopt("panics", task_scope::spawn(async { panic!("boom") }));
         let err = tasks.exited().await.unwrap().to_string();
         assert!(
             err.starts_with("panics task failed") && err.ends_with("\"boom\""),
@@ -2867,11 +2861,11 @@ mod tests {
         let fatal = walshadow::emit::pipeline::fatal::Fatal::new();
         let exited = task_stopped("gc", Ok(()), &fatal).to_string();
         assert_eq!(exited, "gc task exited");
-        let panicked = tokio::spawn(async { panic!("boom") }).await;
+        let panicked = task_scope::spawn(async { panic!("boom") }).await;
         let failed = task_stopped("gc", panicked, &fatal).to_string();
         assert!(failed.starts_with("gc task failed") && failed.contains("boom"));
         fatal.set("disk gone".into());
-        let panicked = tokio::spawn(async { panic!("boom") }).await;
+        let panicked = task_scope::spawn(async { panic!("boom") }).await;
         assert_eq!(
             task_stopped("gc", panicked, &fatal).to_string(),
             "gc failed: disk gone"
@@ -2882,7 +2876,7 @@ mod tests {
     async fn finished_task_fails_on_panic_or_fatal() {
         let fatal = walshadow::emit::pipeline::fatal::Fatal::new();
         task_finished("fsync", Ok(()), &fatal).unwrap();
-        let panicked = tokio::spawn(async { panic!("boom") }).await;
+        let panicked = task_scope::spawn(async { panic!("boom") }).await;
         let err = task_finished("fsync", panicked, &fatal).unwrap_err();
         assert!(err.to_string().starts_with("fsync task failed"), "{err}");
         fatal.set("syncfs out-dir: EIO".into());

@@ -29,6 +29,7 @@ mod ports;
 
 use std::fs;
 use std::io::Write;
+use std::sync::Arc;
 use std::time::Duration;
 
 use foldhash::{HashSet, HashSetExt};
@@ -36,9 +37,11 @@ use walrus::pg::replication::base_backup::BaseBackupOpts;
 use walrus::pg::replication::conn::PgConfig;
 use walrus::pg::replication::tls::{SslMode, TlsParams};
 use walshadow::backfill_bootstrap::{BootstrapConfig, run_greenfield_bootstrap, seed_in_snapshot};
+use walshadow::backup_source::{BackupSink, BackupSource, FileAction, FileMeta, PumpStats};
 use walshadow::backup_source_direct::DirectSource;
 use walshadow::datum::Datum;
 use walshadow::shadow::{Shadow, ShadowConfig};
+use walshadow::task_scope;
 
 /// Same row budget as the object-store sibling: one heap page worth so
 /// the page walker has guaranteed bytes without a multi-page sweep.
@@ -105,9 +108,7 @@ async fn direct_source_self_hosted_via_replication_protocol() {
     let (client, conn) = tokio_postgres::connect(&conninfo, tokio_postgres::NoTls)
         .await
         .expect("source tokio_postgres connect");
-    tokio::spawn(async move {
-        let _ = conn.await;
-    });
+    task_scope::detach(conn);
 
     let catalog_map = seed_in_snapshot(&client).await.expect("seed catalog");
     assert!(
@@ -270,4 +271,78 @@ async fn direct_source_self_hosted_via_replication_protocol() {
         want.difference(&int_ids).copied().collect::<Vec<_>>(),
         int_ids.len(),
     );
+}
+
+/// Signals first file, then skips every body
+struct SignalSink(tokio::sync::Notify);
+
+#[async_trait::async_trait]
+impl BackupSink for SignalSink {
+    async fn begin(&self, _meta: &FileMeta) -> std::io::Result<FileAction> {
+        self.0.notify_one();
+        Ok(FileAction::Skip)
+    }
+}
+
+/// Dropping a run must end its BASE_BACKUP. Throttle keeps backup running
+/// past test deadline, so only a closed socket ends source walsender
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dropped_direct_source_ends_base_backup() {
+    if !pg_available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let source = make_source(&tmp);
+    source.initdb().expect("initdb source");
+    source.write_base_conf().expect("base conf");
+    append_source_conf(&source);
+    source.start().expect("start source");
+    let _stop = StopOnDrop { sh: &source };
+
+    let opts = BaseBackupOpts {
+        label: "bootstrap-direct-drop".into(),
+        fast_checkpoint: true,
+        no_verify_checksums: false,
+        max_rate_kib: Some(32),
+        wal: false,
+    };
+    let direct = DirectSource::new(ports::pg_cfg(&source, "walshadow-drop"), opts);
+    let sink = Arc::new(SignalSink(tokio::sync::Notify::new()));
+    let run = Box::new(direct).run(
+        tmp.path().join("shadow-data"),
+        sink.clone(),
+        Arc::new(PumpStats::default()),
+    );
+    tokio::select! {
+        res = run => panic!("throttled backup ended: {res:?}"),
+        () = sink.0.notified() => {}
+    }
+
+    let conninfo = format!(
+        "host={} port={} user=postgres dbname=postgres",
+        source.config().socket_dir.display(),
+        source.config().port,
+    );
+    let (client, conn) = tokio_postgres::connect(&conninfo, tokio_postgres::NoTls)
+        .await
+        .expect("source tokio_postgres connect");
+    task_scope::detach(conn);
+    let live = async || -> i64 {
+        client
+            .query_one(
+                "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'walshadow-drop'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0)
+    };
+    let gone = async {
+        while live().await > 0 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), gone)
+        .await
+        .expect("BASE_BACKUP outlived its dropped run");
 }

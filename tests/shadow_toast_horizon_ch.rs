@@ -110,16 +110,16 @@ fn run(pin: bool) {
             wrong_v3 == "0",
             "replacement values resolve from own WAL: {wrong_v3}"
         );
-        let superseded = rig.superseded()?;
+        let lost = rig.lost()?;
         eprintln!(
             "pin={pin} slot_xmin_at_stop={held:?} toast_dead_after_vacuum={toast_dead_after_vacuum} \
-             superseded={superseded} wrong_v2={wrong_v2}/{ROWS}"
+             lost={lost} wrong_v2={wrong_v2}/{ROWS}"
         );
         if !pin {
             ensure!(held.is_none(), "unpinned slot holds xmin {held:?}");
             ensure!(toast_dead_after_vacuum == 0, "VACUUM kept chunks unpinned");
             ensure!(wrong_v2 > 0, "reclamation never reached pointer-only rows");
-            ensure!(superseded == wrong_v2, "lost values went uncounted");
+            ensure!(lost == wrong_v2, "lost values went uncounted");
             return Ok(());
         }
         ensure!(held.is_some(), "pin never reached slot");
@@ -127,7 +127,7 @@ fn run(pin: bool) {
             toast_dead_after_vacuum > 0,
             "VACUUM reclaimed pinned chunks"
         );
-        ensure!(wrong_v2 == 0 && superseded == 0, "pinned values lost");
+        ensure!(wrong_v2 == 0 && lost == 0, "pinned values lost");
         wait_for_release(source)?;
 
         // Disabling pin clears what slot holds, else source bloats forever

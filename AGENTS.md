@@ -43,7 +43,7 @@ re-exports, and on `m` for each `use m::*`. Use this order as a guide and depend
 only on earlier layers. A directory can mix layers.
 
 1. Basic types and helpers (`pos`, `record`, `schema`, `atomic_stats`,
-   `label_class`, `ch`, `ch::types`, `decode::page`, `decode::datum`,
+   `label_class`, `task_scope`, `ch`, `ch::types`, `decode::page`, `decode::datum`,
    `toast::fetched`, `backfill::backup_source`, `ops::bridge`,
    `emit::pipeline::{fatal, row_ledger}`)
 2. Config types and rules (`mapping`, `runtime_config`, `table_rules`,

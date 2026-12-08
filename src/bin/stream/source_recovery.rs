@@ -704,6 +704,7 @@ impl SourceRecovery<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use walshadow::task_scope;
 
     fn removed_wal() -> anyhow::Error {
         walshadow::source_feed::WalSegmentRemoved {
@@ -1060,7 +1061,7 @@ mod tests {
         args: Args,
         messages: &crate::housekeeping::tests::Messages,
         stop: &tokio_util::sync::CancellationToken,
-    ) -> tokio::task::JoinHandle<()> {
+    ) -> tokio_util::task::AbortOnDropHandle<()> {
         use tracing::instrument::WithSubscriber;
         use tracing_subscriber::layer::SubscriberExt;
         let stop = stop.clone();
@@ -1071,7 +1072,9 @@ mod tests {
             let connect = connect_source_waiting(&args, &mut conn, &mut cfg, retry);
             let _ = futures::future::select(Box::pin(connect), Box::pin(stop.cancelled())).await;
         };
-        tokio::spawn(wait.with_subscriber(tracing_subscriber::registry().with(messages.clone())))
+        task_scope::spawn(
+            wait.with_subscriber(tracing_subscriber::registry().with(messages.clone())),
+        )
     }
 
     #[tokio::test]

@@ -24,6 +24,7 @@ use walrus::pg::replication::conn::{PgConfig, ReplicationConn};
 use crate::backfill::backup_source::{
     BackupSink, BackupSource, EndInfo, PumpStats, PumpTarget, StartInfo, pump_tar_to_sink,
 };
+use crate::task_scope;
 
 /// Replication-protocol BASE_BACKUP issuer
 pub struct DirectSource {
@@ -52,9 +53,10 @@ impl BackupSource for DirectSource {
             .context("DirectSource: connect to source PG for BASE_BACKUP")?;
 
         // depth=8 matches wal-rus internal sizing; producer back-pressures
-        // on slow archive drain
+        // on slow archive drain. Abort on drop, as wal-rus reads to CopyDone
+        // once its consumers are gone
         let (tx, mut rx) = mpsc::channel::<Result<BackupEvent>>(8);
-        let pump = tokio::spawn(async move {
+        let pump = task_scope::spawn(async move {
             run_base_backup(conn, opts, tx).await;
         });
 

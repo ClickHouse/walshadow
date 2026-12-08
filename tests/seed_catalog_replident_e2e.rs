@@ -6,6 +6,7 @@ mod fx;
 
 use walshadow::backfill_bootstrap::seed_catalog_from_source;
 use walshadow::schema::{RelName, ReplIdent};
+use walshadow::task_scope;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn seed_reads_replica_identity_index_and_nothing() {
@@ -39,7 +40,7 @@ async fn seed_reads_replica_identity_index_and_nothing() {
     let (client, conn) = tokio_postgres::connect(&conninfo, tokio_postgres::NoTls)
         .await
         .unwrap();
-    tokio::spawn(conn);
+    task_scope::detach(conn);
     let catalog = seed_catalog_from_source(&client).await.unwrap();
     let replident = |name| {
         catalog

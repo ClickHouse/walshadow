@@ -24,7 +24,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use tokio::sync::{mpsc, watch};
-use tokio::task::JoinHandle;
+use tokio_util::task::AbortOnDropHandle;
 
 use crate::ch::EndOfStream;
 #[cfg(feature = "test-support")]
@@ -33,6 +33,7 @@ use crate::emit::pipeline::fatal::Fatal;
 use crate::emit::stats::EmitterStats;
 use crate::pos::{AckFrontier, EmitterAck, Gate, GateClosed, Monotone, Pos};
 use crate::record::SinkError;
+use crate::task_scope;
 
 #[derive(Debug)]
 pub enum AckEvent {
@@ -526,8 +527,11 @@ impl OpenSeq {
 }
 
 /// Spawn the collector actor. When all [`AckHandle`] clones drop it drains
-/// and exits, completing the [`JoinHandle`]. A protocol fault sets `fatal`
-pub fn spawn(emitter_ack: Arc<Monotone<EmitterAck>>, fatal: Fatal) -> (AckHandle, JoinHandle<()>) {
+/// and exits, completing the [`AbortOnDropHandle`]. A protocol fault sets `fatal`
+pub fn spawn(
+    emitter_ack: Arc<Monotone<EmitterAck>>,
+    fatal: Fatal,
+) -> (AckHandle, AbortOnDropHandle<()>) {
     spawn_observed(emitter_ack, fatal, None)
 }
 
@@ -535,13 +539,13 @@ pub fn spawn_observed(
     emitter_ack: Arc<Monotone<EmitterAck>>,
     fatal: Fatal,
     stats: Option<Arc<EmitterStats>>,
-) -> (AckHandle, JoinHandle<()>) {
+) -> (AckHandle, AbortOnDropHandle<()>) {
     let (tx, mut rx) = mpsc::unbounded_channel::<AckEvent>();
     let frontier_cell = Monotone::default();
     let frontier = frontier_cell.watch();
     let (probe_tx, probe) = watch::channel(AckSnapshot::default());
     let mut state = AckState::new(emitter_ack, frontier_cell, probe_tx, fatal, stats);
-    let handle = tokio::spawn(async move {
+    let handle = task_scope::spawn(async move {
         while let Some(ev) = rx.recv().await {
             state.apply(ev);
         }

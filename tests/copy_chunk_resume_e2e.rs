@@ -24,6 +24,7 @@ use walshadow::datum::Datum;
 use walshadow::emit::stats::EmitterStats;
 use walshadow::schema::{INT8OID, RelAttr, RelDescriptor, RelName, ReplIdent, TEXTOID};
 use walshadow::source_feed::open_sql_client;
+use walshadow::task_scope;
 
 const SCHEMA: &str = "s_chunk";
 const N_ROWS: i64 = 20_000;
@@ -56,7 +57,7 @@ async fn ids(
     let (tx, mut rx) = mpsc::channel::<Vec<BackfillTuple>>(4);
     let stats = Arc::new(EmitterStats::default());
     let rel = desc.clone();
-    let collect = tokio::spawn(async move {
+    let collect = task_scope::spawn(async move {
         let mut out = Vec::new();
         while let Some(slab) = rx.recv().await {
             for t in slab {

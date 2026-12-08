@@ -26,6 +26,7 @@ use crate::emit::pipeline::inserter;
 use crate::emit::pipeline::resolver::{self, ResolvedBatch};
 use crate::emit::stats::EmitterStats;
 use crate::pos::{EmitterAck, Monotone};
+use crate::task_scope;
 use foldhash::{HashMap, HashMapExt};
 
 /// Spawned tail stages; holding this keeps the tasks owned by the caller.
@@ -236,10 +237,9 @@ pub fn spawn_null(
     fatal: Fatal,
 ) -> (mpsc::Sender<BatcherMsg>, AckHandle, TailParts) {
     let (ack, collector) = ack::spawn(emitter_ack, fatal.clone());
-    let collector = AbortOnDropHandle::new(collector);
     let (msg_tx, mut msg_rx) = mpsc::channel::<BatcherMsg>(256);
     let swallow_ack = ack.clone();
-    let batcher = tokio::spawn(async move {
+    let batcher = task_scope::spawn(async move {
         while let Some(msg) = msg_rx.recv().await {
             match msg {
                 BatcherMsg::Segments(segments) => swallow_segments(&swallow_ack, segments),
@@ -260,7 +260,7 @@ pub fn spawn_null(
         ack,
         TailParts {
             collector,
-            batcher: AbortOnDropHandle::new(batcher),
+            batcher,
             resolvers: Vec::new(),
             inserters: Vec::new(),
         },
@@ -286,7 +286,7 @@ pub fn spawn_discard(
     );
     let batcher = batcher::spawn(msg_rx, batches_tx, cfg, budget, fatal, stats, None);
     let discard_ack = ack.clone();
-    let discard = tokio::spawn(async move {
+    let discard = task_scope::spawn(async move {
         while let Ok(batch) = batches_rx.recv().await {
             discard_ack.swallowed(batch.per_seq.clone());
         }
@@ -295,10 +295,10 @@ pub fn spawn_discard(
         msg_tx,
         ack,
         TailParts {
-            collector: AbortOnDropHandle::new(collector),
-            batcher: AbortOnDropHandle::new(batcher),
+            collector,
+            batcher,
             resolvers: Vec::new(),
-            inserters: vec![AbortOnDropHandle::new(discard)],
+            inserters: vec![discard],
         },
     )
 }
@@ -318,7 +318,6 @@ pub async fn spawn_with_config(
     let n = inserter_pool_size.max(1);
 
     let (ack, collector) = ack::spawn_observed(emitter_ack, fatal.clone(), Some(stats.clone()));
-    let collector = AbortOnDropHandle::new(collector);
 
     // Rows and FlushAll share one FIFO channel so a flush can't overtake rows
     // enqueued before it
@@ -382,9 +381,9 @@ pub async fn spawn_with_config(
         ack,
         TailParts {
             collector,
-            batcher: AbortOnDropHandle::new(batcher),
-            resolvers: resolvers.into_iter().map(AbortOnDropHandle::new).collect(),
-            inserters: inserters.into_iter().map(AbortOnDropHandle::new).collect(),
+            batcher,
+            resolvers,
+            inserters,
         },
     ))
 }
@@ -462,7 +461,7 @@ mod tests {
             chunks: chunks.map(|c| (c, vec![(0, 1)])).collect(),
             permit: None,
         };
-        tx.send(BatcherMsg::Encoded(tokio::spawn(async { Ok(run) })))
+        tx.send(BatcherMsg::Encoded(task_scope::spawn(async { Ok(run) })))
             .await
             .unwrap();
         parts.finish(tx, ack, 1, &fatal).await.unwrap();
@@ -492,8 +491,8 @@ mod tests {
     /// job's error rather than a closed channel
     #[tokio::test]
     async fn null_tail_fails_on_encode_errors() {
-        let failed = || tokio::spawn(async { Err("boom".to_string()) });
-        let panicked = || tokio::spawn(async { panic!("encoder panicked") });
+        let failed = || task_scope::spawn(async { Err("boom".to_string()) });
+        let panicked = || task_scope::spawn(async { panic!("encoder panicked") });
         for (job, want) in [(failed(), "encode: boom"), (panicked(), "encode job: ")] {
             let fatal = Fatal::new();
             let (tx, ack, parts) = spawn_null(Arc::new(Monotone::default()), fatal.clone());

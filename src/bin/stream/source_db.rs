@@ -17,6 +17,7 @@ use walshadow::pos::{Floor, Pos, RawStart};
 use walshadow::schema::RelName;
 use walshadow::shadow_catalog::ShadowCatalog;
 use walshadow::source_db::{DbLink, SourceDb};
+use walshadow::task_scope::TaskScope;
 
 use crate::args::{Args, cli_base};
 use crate::runtime_cfg::{apply_toml_initial_loads, load_runtime_config, refresh_mapping};
@@ -46,6 +47,7 @@ pub(crate) struct SourceDbInputs<'a> {
     pub(crate) system_id: u64,
     pub(crate) pending_rows: &'a walshadow::visibility_pending::SharedPendingLedger,
     pub(crate) tasks: &'a mut SessionTasks,
+    pub(crate) backfills: &'a TaskScope,
 }
 
 pub(crate) struct BuiltSourceDb {
@@ -171,6 +173,7 @@ pub(crate) async fn build_source_db(input: SourceDbInputs<'_>) -> anyhow::Result
             input.source_major,
             input.system_id,
             input.pending_rows.clone(),
+            input.backfills.clone(),
         )
         .await
         .context("load backfill ledger")?

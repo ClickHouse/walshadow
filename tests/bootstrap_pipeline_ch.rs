@@ -37,6 +37,7 @@ use walshadow::pipeline::batcher::BatcherMsg;
 use walshadow::pipeline::{bootstrap, tail};
 use walshadow::pos::{EmitterAck, Monotone, Pos};
 use walshadow::schema::{RelAttr, RelDescriptor, RelName, ReplIdent};
+use walshadow::task_scope;
 use walshadow::toast::ToastResolver;
 
 const START_LSN: u64 = 0x5000_0000;
@@ -181,7 +182,7 @@ async fn bootstrap_tail_fans_out_n2() {
     }
     drop(tup_tx);
 
-    let drain = tokio::spawn(bootstrap::drain(
+    let drain = task_scope::spawn(bootstrap::drain(
         tup_rx,
         catalog,
         freeze_routes(&mapping, None, &Default::default()),

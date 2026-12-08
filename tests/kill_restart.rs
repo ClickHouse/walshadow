@@ -47,6 +47,7 @@ use walshadow::mapping::TableTarget;
 use walshadow::pg::parse_pg_lsn;
 use walshadow::schema::RelName;
 use walshadow::shadow::{Shadow, ShadowConfig};
+use walshadow::task_scope;
 
 /// Fixed seed for CI reproducibility. Operators rotate locally via
 /// `WALSHADOW_KILL_SEED=...` to widen coverage.
@@ -521,7 +522,7 @@ async fn run_cycle(
     //    the loop drains cleanly before the snapshot.
     let stop = Arc::new(AtomicBool::new(false));
     let source_sock = source.config().socket_dir.clone();
-    let small_loop = tokio::spawn(small_insert_loop(
+    let small_loop = task_scope::spawn(small_insert_loop(
         source_sock.clone(),
         stop.clone(),
         next_id.clone(),
@@ -530,7 +531,10 @@ async fn run_cycle(
     // stays open past the kill
     let large_handle = if matches!(strategy, Strategy::MidXact) {
         let large_start = next_id.fetch_add(10_000, Ordering::Relaxed);
-        Some(tokio::spawn(large_xact(source_sock.clone(), large_start)))
+        Some(task_scope::spawn(large_xact(
+            source_sock.clone(),
+            large_start,
+        )))
     } else {
         None
     };

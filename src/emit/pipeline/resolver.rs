@@ -32,7 +32,7 @@ use std::sync::atomic::Ordering;
 use backon::Retryable;
 use clickhouse_c::{Allocator, BlockBuilder, TypeAst};
 use tokio::sync::watch;
-use tokio::task::JoinHandle;
+use tokio_util::task::AbortOnDropHandle;
 
 use crate::budget::MemoryBudget;
 use crate::ch::{CompressionChoice, EmitterError};
@@ -48,6 +48,7 @@ use crate::ops::oracle::{
     ORACLE_BATCH_SEAL_BYTES, Oracle, OracleBlock, OracleError, OracleRequestColumn,
 };
 use crate::schema::TableKey;
+use crate::task_scope;
 use foldhash::HashMap;
 
 /// Resolved INSERT: every block serialized and compressed, slabs and
@@ -121,9 +122,9 @@ pub(crate) fn spawn_pool(
     rx: async_channel::Receiver<InsertBatch>,
     tx: async_channel::Sender<ResolvedBatch>,
     opts: ResolverOptions,
-) -> Vec<JoinHandle<()>> {
+) -> Vec<AbortOnDropHandle<()>> {
     (0..n.max(1))
-        .map(|_| tokio::spawn(run(rx.clone(), tx.clone(), opts.clone())))
+        .map(|_| task_scope::spawn(run(rx.clone(), tx.clone(), opts.clone())))
         .collect()
 }
 
@@ -557,7 +558,7 @@ pub(crate) mod tests {
         let (batch_tx, batch_rx) = async_channel::bounded(1);
         let (resolved_tx, resolved_rx) = async_channel::bounded(1);
         let fatal = Fatal::new();
-        let task = tokio::spawn(run(
+        let task = task_scope::spawn(run(
             batch_rx,
             resolved_tx,
             ResolverOptions {

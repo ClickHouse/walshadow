@@ -3,14 +3,17 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use walrus::pg::backup::format_pg_lsn;
 use walshadow::emitter_config::EmitterConfig;
 use walshadow::pg::socket_conninfo;
-use walshadow::shadow::{ResumeOutcome, Shadow, ShadowConfig};
+use walshadow::shadow::{ResumeOutcome, Shadow, ShadowConfig, ShadowError};
+use walshadow::task_scope;
 
 use crate::args::Args;
 
@@ -28,9 +31,7 @@ pub(crate) async fn open_shadow_sql_client(
     let (client, conn) = tokio_postgres::connect(&conninfo, tokio_postgres::NoTls)
         .await
         .context(format!("preflight: open shadow sql client ({conninfo})"))?;
-    tokio::spawn(async move {
-        let _ = conn.await;
-    });
+    task_scope::detach(conn);
     Ok(client)
 }
 
@@ -73,61 +74,6 @@ pub(crate) fn walsender_primary_conninfo(bind: SocketAddr) -> String {
 
 const REPLAY_REPORT: Duration = Duration::from_secs(10);
 
-/// Start daemon-owned shadow using archived WAL
-/// After fresh bootstrap, wait for backup `end_lsn`; direct mode includes
-/// required WAL in `base.tar`
-/// Restart a postmaster left alive by an unclean prior exit so it binds
-/// this daemon's port and socket
-/// Dropping returned future stops replay wait on blocking pool
-pub(crate) async fn start_owned_shadow(
-    shadow: &Arc<Shadow>,
-    replay_target: Option<u64>,
-    keep_running: bool,
-) -> Result<()> {
-    let s = shadow.clone();
-    let cancel = CancellationToken::new();
-    let _cancel_on_drop = cancel.clone().drop_guard();
-    tokio::task::spawn_blocking(move || -> Result<()> {
-        // Prior daemon may have died mid `pg_ctl start -w`
-        if keep_running
-            && s.wait_started()
-                .context("wait for running shadow startup")?
-        {
-            s.validate_running().context("validate running shadow")?;
-            warn_database_absent(&s);
-            tracing::info!(target: "walshadow::shadow", "reusing running shadow");
-            return Ok(());
-        }
-        if s.is_running().context("shadow status probe")? {
-            // Adopt only fires after unclean prior exit left the postmaster
-            // alive holding stale port/socket/primary_conninfo. Stop so the
-            // restart below binds params this daemon connects and streams with;
-            // start_with_floor_retry regenerates conf.
-            tracing::warn!(
-                target: "walshadow::shadow",
-                "shadow alive from unclean exit; restarting under fresh config",
-            );
-            s.stop().context("stop stale shadow before restart")?;
-        }
-        s.clear_stale_pid().context("clear stale postmaster.pid")?;
-        s.start_with_floor_retry(None).context("shadow start")?;
-        if let Some(target) = replay_target {
-            let lsn = s
-                .wait_for_replay_reporting(target, REPLAY_REPORT, &cancel)
-                .context("wait for shadow replay of bootstrap end_lsn")?;
-            tracing::info!(
-                target: "walshadow::shadow",
-                replay_lsn = format_pg_lsn(lsn).to_string(),
-                "shadow caught up to bootstrap end_lsn",
-            );
-        }
-        warn_database_absent(&s);
-        Ok(())
-    })
-    .await
-    .context("shadow start task")?
-}
-
 /// Supervisor pacing: liveness probe period, and restart backoff doubling
 /// from `restart` up to `restart_max`
 #[derive(Clone, Copy)]
@@ -143,169 +89,335 @@ pub(crate) const SUPERVISE_PACE: SupervisePace = SupervisePace {
     restart_max: Duration::from_secs(60),
 };
 
-/// Daemon-owned postmaster, stopped on drop unless `keep_running`. Wraps a
-/// shadow before its start, so every exit path after it stops what started
-pub(crate) struct OwnedShadow {
-    pub(crate) shadow: Arc<Shadow>,
-    pub(crate) keep_running: bool,
-}
-
-impl OwnedShadow {
-    pub(crate) fn new(shadow: Shadow, keep_running: bool) -> Self {
-        Self {
-            shadow: Arc::new(shadow),
-            keep_running,
-        }
-    }
-}
-
-impl Drop for OwnedShadow {
-    fn drop(&mut self) {
-        if self.keep_running {
-            return;
-        }
-        // Daemon is exiting, blocking pg_ctl cannot delay other work
-        match self.shadow.is_running() {
-            Ok(true) => {
-                if let Err(e) = self.shadow.stop() {
-                    tracing::warn!(
-                        target: "walshadow::shadow",
-                        error = %e,
-                        "shadow stop on daemon exit failed",
-                    );
-                }
-            }
-            Ok(false) => {}
-            Err(e) => tracing::warn!(
-                target: "walshadow::shadow",
-                error = %e,
-                "shadow status probe on daemon exit failed",
-            ),
-        }
-    }
-}
-
-/// Supervise daemon-owned shadow, restarting stopped postmaster with
-/// backoff. `ShadowCatalog` reconnects after restart
-/// Read minimum GUC values from `pg_control` before each restart because
-/// replayed `XLOG_PARAMETER_CHANGE` may raise them
-/// Call `shutdown` on clean exit; Drop is just a fallback, its abort
-/// can race a restart already in flight on the blocking pool
-pub(crate) struct ShadowLifecycle {
-    pub(crate) guard: OwnedShadow,
-    pub(crate) supervisor: Option<tokio::task::JoinHandle<()>>,
-    pub(crate) cancel: CancellationToken,
-}
-
-impl ShadowLifecycle {
-    pub(crate) fn spawn(guard: OwnedShadow, conninfo: String) -> Self {
-        let cancel = CancellationToken::new();
-        let supervisor = tokio::spawn(Self::supervise(
-            guard.shadow.clone(),
-            conninfo,
-            cancel.clone(),
-            SUPERVISE_PACE,
-        ));
-        Self {
-            guard,
-            supervisor: Some(supervisor),
-            cancel,
-        }
-    }
-
-    pub(crate) async fn supervise(
-        shadow: Arc<Shadow>,
-        conninfo: String,
+enum Cmd {
+    Start {
+        replay_target: Option<u64>,
+        adopt: bool,
         cancel: CancellationToken,
+        done: oneshot::Sender<Result<()>>,
+    },
+    Supervise {
+        conninfo: String,
         pace: SupervisePace,
-    ) {
-        let mut backoff = pace.restart;
-        // Edge-trigger the foreign-pause log so a held operator pause does
-        // not spam once per tick
-        let mut foreign_logged = false;
-        loop {
-            tokio::select! {
-                () = cancel.cancelled() => return,
-                () = tokio::time::sleep(pace.probe) => {}
+        done: oneshot::Sender<()>,
+    },
+}
+
+/// Sole driver of daemon-owned postmaster. One thread runs start, replay
+/// wait, supervised restart, reconfiguration and stop in turn, so none
+/// races another. Closing interrupts the op in flight and drops queued
+/// ones, then stops postmaster unless `keep_running`. Spawn before start,
+/// so every exit path after it settles what started
+pub(crate) struct ShadowOwner {
+    shadow: Arc<Shadow>,
+    keep_running: bool,
+    closing: CancellationToken,
+    worker: Option<Worker>,
+}
+
+struct Worker {
+    cmds: mpsc::Sender<Cmd>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+impl ShadowOwner {
+    pub(crate) fn spawn(shadow: Shadow, keep_running: bool) -> Self {
+        let shadow = Arc::new(shadow);
+        let closing = CancellationToken::new();
+        let (cmds, rx) = mpsc::channel();
+        let mut run = Run {
+            shadow: shadow.clone(),
+            closing: closing.clone(),
+            supervision: None,
+        };
+        let dispatch = tracing::dispatcher::get_default(Clone::clone);
+        let thread = std::thread::Builder::new()
+            .name("shadow-owner".into())
+            .spawn(move || tracing::dispatcher::with_default(&dispatch, || run.serve(&rx)))
+            .expect("spawn shadow owner thread");
+        Self {
+            shadow,
+            keep_running,
+            closing,
+            worker: Some(Worker { cmds, thread }),
+        }
+    }
+
+    /// For read-only probes. Lifecycle changes go through owner
+    pub(crate) fn shadow(&self) -> &Arc<Shadow> {
+        &self.shadow
+    }
+
+    /// Start shadow using archived WAL, writing `standby.signal` first
+    /// After fresh bootstrap, wait for backup `end_lsn` in `replay_target`;
+    /// direct mode includes required WAL in `base.tar`
+    /// `adopt` reuses a postmaster left running by a prior daemon. Without
+    /// it, restart one left alive by an unclean exit so it binds this
+    /// daemon's port and socket
+    /// Dropping returned future ends start, leaving postmaster to owner
+    pub(crate) async fn start(&self, replay_target: Option<u64>, adopt: bool) -> Result<()> {
+        let cancel = self.closing.child_token();
+        let _cancel_on_drop = cancel.clone().drop_guard();
+        let (done, rx) = oneshot::channel();
+        self.send(Cmd::Start {
+            replay_target,
+            adopt,
+            cancel,
+            done,
+        });
+        rx.await.context("shadow owner closed during start")?
+    }
+
+    /// Point running shadow at walsender, then restart it there with backoff
+    /// once stopped, resuming GUC floor pauses. Pointing first keeps reply
+    /// from queueing behind a restart that waits on archive recovery
+    pub(crate) async fn supervise(&self, conninfo: String, pace: SupervisePace) {
+        let (done, rx) = oneshot::channel();
+        self.send(Cmd::Supervise {
+            conninfo,
+            pace,
+            done,
+        });
+        let _ = rx.await;
+    }
+
+    /// Send fails only after owner thread exits, dropping command and its reply
+    fn send(&self, cmd: Cmd) {
+        let worker = self.worker.as_ref().expect("shadow owner open");
+        let _ = worker.cmds.send(cmd);
+    }
+
+    /// Settle op in flight, then stop postmaster unless `keep_running`
+    pub(crate) async fn shutdown(mut self) {
+        if let Err(e) = self.close(self.keep_running).await {
+            tracing::warn!(target: "walshadow::shadow", error = %e, "shadow stop on shutdown failed");
+        }
+    }
+
+    /// Settle op in flight and stop postmaster, as before restarting it
+    /// under another config
+    pub(crate) async fn stop(mut self) -> Result<()> {
+        self.close(false).await
+    }
+
+    async fn close(&mut self, keep: bool) -> Result<()> {
+        let settle = self.begin_close(keep);
+        tokio::task::spawn_blocking(settle)
+            .await
+            .context("shadow owner close")?
+    }
+
+    /// Interrupt op in flight and drop queued ones. Returned closure joins
+    /// owner thread, then stops postmaster unless `keep`
+    fn begin_close(&mut self, keep: bool) -> impl FnOnce() -> Result<()> + Send + 'static {
+        self.closing.cancel();
+        let Worker { cmds, thread } = self.worker.take().expect("shadow owner open");
+        drop(cmds);
+        let shadow = self.shadow.clone();
+        move || {
+            anyhow::ensure!(thread.join().is_ok(), "shadow owner panicked");
+            if !keep && shadow.is_running().context("shadow status probe")? {
+                shadow.stop().context("stop shadow")?;
             }
-            match probe_blocking(&shadow, |s| s.is_running()).await {
-                Some(true) => {
-                    backoff = pace.restart;
-                    // Higher GUC requirement pauses active hot standby
-                    // Resume forces shutdown, then restart uses new values
-                    // Ignore probe errors while psql waits for consistency
-                    let s = shadow.clone();
-                    let outcome =
-                        tokio::task::spawn_blocking(move || s.try_pg_wal_replay_resume()).await;
-                    match outcome {
-                        Ok(Ok(ResumeOutcome::ResumedForFloor)) => {
-                            foreign_logged = false;
-                            tracing::warn!(
-                                target: "walshadow::shadow",
-                                "shadow replay paused because GUC value is below primary; \
-                                 resumed replay to restart with required value",
-                            );
-                        }
-                        Ok(Ok(ResumeOutcome::PausedForeign)) => {
-                            if !foreign_logged {
-                                foreign_logged = true;
-                                tracing::info!(
-                                    target: "walshadow::shadow",
-                                    "shadow replay paused for a reason other than GUC floor \
-                                     (eg operator pg_wal_replay_pause); leaving paused",
-                                );
-                            }
-                        }
-                        Ok(Ok(ResumeOutcome::NotPaused)) => foreign_logged = false,
-                        _ => {}
-                    }
+            Ok(())
+        }
+    }
+}
+
+/// Fallback for exits that skip [`ShadowOwner::shutdown`]. Daemon is
+/// exiting, so blocking on stop cannot delay other work
+impl Drop for ShadowOwner {
+    fn drop(&mut self) {
+        if self.worker.is_none() {
+            return;
+        }
+        if let Err(e) = self.begin_close(self.keep_running)() {
+            tracing::warn!(target: "walshadow::shadow", error = %e, "shadow stop on daemon exit failed");
+        }
+    }
+}
+
+/// Owner thread state
+struct Run {
+    shadow: Arc<Shadow>,
+    closing: CancellationToken,
+    supervision: Option<Supervision>,
+}
+
+impl Run {
+    /// Close wins over queued commands
+    fn serve(&mut self, cmds: &mpsc::Receiver<Cmd>) {
+        loop {
+            let next = match &self.supervision {
+                Some(sup) => cmds.recv_timeout(sup.pace.probe),
+                None => cmds.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            };
+            // Owner cancels `closing` before dropping its sender
+            if self.closing.is_cancelled() {
+                return;
+            }
+            match next {
+                Ok(Cmd::Start {
+                    replay_target,
+                    adopt,
+                    cancel,
+                    done,
+                }) => {
+                    let _ = done.send(self.start(replay_target, adopt, &cancel));
                 }
-                Some(false) => {
-                    tracing::warn!(
-                        target: "walshadow::shadow",
-                        "shadow postmaster stopped, restarting",
-                    );
-                    let ci = conninfo.clone();
-                    let restarted = probe_blocking(&shadow, move |s| {
-                        s.clear_stale_pid()?;
-                        s.start_with_floor_retry(Some(&ci))
-                    })
-                    .await;
-                    if restarted.is_some() {
-                        tracing::info!(target: "walshadow::shadow", "shadow restarted");
-                        backoff = pace.restart;
-                    } else {
-                        tokio::select! {
-                            () = cancel.cancelled() => return,
-                            () = tokio::time::sleep(backoff) => {}
-                        }
-                        backoff = (backoff * 2).min(pace.restart_max);
+                Ok(Cmd::Supervise {
+                    conninfo,
+                    pace,
+                    done,
+                }) => {
+                    if let Err(e) = self.shadow.point_at_walsender(&conninfo) {
+                        tracing::warn!(target: "walshadow::shadow", error = %e, "point shadow at walsender");
                     }
+                    self.supervision = Some(Supervision::new(conninfo, pace));
+                    let _ = done.send(());
                 }
-                None => {}
+                // Only supervision times out, and close precedes disconnect
+                Err(_) => self
+                    .supervision
+                    .as_mut()
+                    .expect("timeout implies supervision")
+                    .tick(&self.shadow, &self.closing),
             }
         }
     }
 
-    /// Signal supervisor and join it — this waits out any probe/restart
-    /// already in flight rather than racing past it — then stop shadow
-    /// with the now-settled state. Call on every clean exit path; Drop
-    /// covers whatever this misses.
-    pub(crate) async fn shutdown(mut self) {
-        self.cancel.cancel();
-        if let Some(h) = self.supervisor.take()
-            && let Err(e) = h.await
+    fn start(
+        &self,
+        replay_target: Option<u64>,
+        adopt: bool,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        let s = &self.shadow;
+        s.write_standby_signal().context("write standby.signal")?;
+        // Prior daemon may have died mid `pg_ctl start -w`
+        if adopt
+            && s.wait_started(cancel)
+                .context("wait for running shadow startup")?
         {
-            tracing::warn!(target: "walshadow::shadow", error = %e, "shadow supervisor join failed");
+            s.validate_running().context("validate running shadow")?;
+            warn_database_absent(s);
+            tracing::info!(target: "walshadow::shadow", "reusing running shadow");
+            return Ok(());
         }
-        let guard = &self.guard;
-        if guard.keep_running {
-            return;
+        if s.is_running().context("shadow status probe")? {
+            // Adopt only fires after unclean prior exit left the postmaster
+            // alive holding stale port/socket/primary_conninfo. Stop so the
+            // restart below binds params this daemon connects and streams with;
+            // start_with_floor_retry regenerates conf.
+            tracing::warn!(
+                target: "walshadow::shadow",
+                "shadow alive from unclean exit; restarting under fresh config",
+            );
+            s.stop().context("stop stale shadow before restart")?;
         }
-        if let Some(true) = probe_blocking(&guard.shadow, |s| s.is_running()).await
-            && probe_blocking(&guard.shadow, |s| s.stop()).await.is_none()
-        {
-            tracing::warn!(target: "walshadow::shadow", "shadow stop on shutdown failed");
+        s.clear_stale_pid().context("clear stale postmaster.pid")?;
+        s.start_with_floor_retry(None, cancel)
+            .context("shadow start")?;
+        if let Some(target) = replay_target {
+            let lsn = s
+                .wait_for_replay_reporting(target, REPLAY_REPORT, cancel)
+                .context("wait for shadow replay of bootstrap end_lsn")?;
+            tracing::info!(
+                target: "walshadow::shadow",
+                replay_lsn = format_pg_lsn(lsn).to_string(),
+                "shadow caught up to bootstrap end_lsn",
+            );
+        }
+        warn_database_absent(s);
+        Ok(())
+    }
+}
+
+/// Restart stopped postmaster with backoff. `ShadowCatalog` reconnects
+/// after restart. Restart reads minimum GUC values from `pg_control`
+/// because replayed `XLOG_PARAMETER_CHANGE` may raise them
+struct Supervision {
+    conninfo: String,
+    pace: SupervisePace,
+    backoff: Duration,
+    restart_at: Instant,
+    /// Edge-trigger foreign-pause log so a held operator pause does not
+    /// spam once per tick
+    foreign_logged: bool,
+}
+
+impl Supervision {
+    fn new(conninfo: String, pace: SupervisePace) -> Self {
+        Self {
+            conninfo,
+            pace,
+            backoff: pace.restart,
+            restart_at: Instant::now(),
+            foreign_logged: false,
+        }
+    }
+
+    fn tick(&mut self, shadow: &Shadow, closing: &CancellationToken) {
+        match shadow.is_running() {
+            Ok(true) => {
+                self.backoff = self.pace.restart;
+                self.resume_floor_pause(shadow);
+            }
+            Ok(false) => {
+                if Instant::now() >= self.restart_at {
+                    self.restart(shadow, closing);
+                }
+            }
+            Err(e) => {
+                tracing::warn!(target: "walshadow::shadow", error = %e, "shadow status probe failed");
+            }
+        }
+    }
+
+    /// Higher GUC requirement pauses active hot standby. Resume forces
+    /// shutdown, then restart uses new values. Ignore probe errors while
+    /// psql waits for consistency
+    fn resume_floor_pause(&mut self, shadow: &Shadow) {
+        match shadow.try_pg_wal_replay_resume() {
+            Ok(ResumeOutcome::ResumedForFloor) => {
+                self.foreign_logged = false;
+                tracing::warn!(
+                    target: "walshadow::shadow",
+                    "shadow replay paused because GUC value is below primary; \
+                     resumed replay to restart with required value",
+                );
+            }
+            Ok(ResumeOutcome::PausedForeign) => {
+                if !self.foreign_logged {
+                    self.foreign_logged = true;
+                    tracing::info!(
+                        target: "walshadow::shadow",
+                        "shadow replay paused for a reason other than GUC floor \
+                         (eg operator pg_wal_replay_pause); leaving paused",
+                    );
+                }
+            }
+            Ok(ResumeOutcome::NotPaused) => self.foreign_logged = false,
+            Err(_) => {}
+        }
+    }
+
+    fn restart(&mut self, shadow: &Shadow, closing: &CancellationToken) {
+        tracing::warn!(target: "walshadow::shadow", "shadow postmaster stopped, restarting");
+        let started = shadow
+            .clear_stale_pid()
+            .and_then(|_| shadow.start_with_floor_retry(Some(&self.conninfo), closing));
+        match started {
+            Ok(()) => {
+                tracing::info!(target: "walshadow::shadow", "shadow restarted");
+                self.backoff = self.pace.restart;
+            }
+            Err(ShadowError::Cancelled) => {}
+            Err(e) => {
+                tracing::warn!(target: "walshadow::shadow", error = %e, "shadow restart failed");
+                self.restart_at = Instant::now() + self.backoff;
+                self.backoff = (self.backoff * 2).min(self.pace.restart_max);
+            }
         }
     }
 }
@@ -326,15 +438,6 @@ pub(crate) async fn probe_blocking<T: Send + 'static>(
         Err(e) => {
             tracing::warn!(target: "walshadow::shadow", error = %e, "shadow op join failed");
             None
-        }
-    }
-}
-
-/// `guard` drops after this, stopping shadow once the supervisor is aborted
-impl Drop for ShadowLifecycle {
-    fn drop(&mut self) {
-        if let Some(h) = &self.supervisor {
-            h.abort();
         }
     }
 }
@@ -420,7 +523,16 @@ mod tests {
             let scripts = [
                 (
                     "pg_ctl",
-                    format!("echo \"pg_ctl $*\" >> {st}/calls\nfor a; do last=$a; done\nexit $(cat {st}/$last)\n"),
+                    // `hold` keeps postmaster up and start waiting, as
+                    // recovery does, until stop
+                    format!(
+                        "echo \"pg_ctl $*\" >> {st}/calls\nfor a; do last=$a; done\n\
+                         case $last in\n\
+                         start) [ -e {st}/hold ] && echo 0 > {st}/status\n\
+                         while [ -e {st}/hold ]; do sleep 0.01; done ;;\n\
+                         stop) rm -f {st}/hold ;;\n\
+                         esac\nexit $(cat {st}/$last)\n"
+                    ),
                 ),
                 (
                     "pg_controldata",
@@ -482,47 +594,55 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn owned_shadow_drop_survives_failed_stop_and_probe() {
-        let fake = FakePg::new();
-        fake.set("stop", "1");
-        drop(OwnedShadow {
-            shadow: fake.shadow.clone(),
-            keep_running: false,
-        });
-        assert_eq!(fake.calls("stop"), 1);
-        std::fs::remove_file(fake.bin.join("pg_ctl")).unwrap();
-        assert!(fake.shadow.is_running().is_err());
-        drop(OwnedShadow {
-            shadow: fake.shadow.clone(),
-            keep_running: false,
-        });
+    /// Backoff spans several probes, so some find restart not yet due
+    const FAST: SupervisePace = SupervisePace {
+        probe: Duration::from_millis(1),
+        restart: Duration::from_millis(50),
+        restart_max: Duration::from_millis(100),
+    };
+
+    /// Supervision that never probes within a test
+    const IDLE: SupervisePace = SupervisePace {
+        probe: Duration::from_secs(3600),
+        ..FAST
+    };
+
+    impl FakePg {
+        fn owner(&self, keep_running: bool) -> ShadowOwner {
+            ShadowOwner::spawn(Shadow::new(self.shadow.config().clone()), keep_running)
+        }
     }
 
     #[tokio::test]
-    async fn probe_blocking_reports_panicked_op_as_none() {
+    async fn owner_drop_survives_failed_stop_and_probe() {
         let fake = FakePg::new();
-        let none: Option<()> = probe_blocking(&fake.shadow, |_| panic!("op")).await;
-        assert!(none.is_none());
+        fake.set("stop", "1");
+        drop(fake.owner(false));
+        assert_eq!(fake.calls(" stop"), 1);
+        std::fs::remove_file(fake.bin.join("pg_ctl")).unwrap();
+        assert!(fake.shadow.is_running().is_err());
+        drop(fake.owner(false));
+    }
+
+    #[tokio::test]
+    async fn probe_blocking_reports_failed_or_panicked_op_as_none() {
+        let fake = FakePg::new();
+        let failed: Option<()> =
+            probe_blocking(&fake.shadow, |_| Err(ShadowError::Cancelled)).await;
+        assert!(failed.is_none());
+        let panicked: Option<()> = probe_blocking(&fake.shadow, |_| panic!("op")).await;
+        assert!(panicked.is_none());
     }
 
     #[tokio::test]
     async fn supervisor_resumes_floor_pause_and_restarts_stopped_shadow() {
-        let fake = FakePg::new();
-        let pace = SupervisePace {
-            probe: Duration::from_millis(1),
-            restart: Duration::from_millis(1),
-            restart_max: Duration::from_millis(2),
-        };
-        use tracing::instrument::WithSubscriber;
         use tracing_subscriber::layer::SubscriberExt;
+        let fake = FakePg::new();
         let messages = crate::housekeeping::tests::Messages::default();
-        let cancel = CancellationToken::new();
-        let supervise =
-            ShadowLifecycle::supervise(fake.shadow.clone(), "host=x".into(), cancel.clone(), pace);
-        let task = tokio::spawn(
-            supervise.with_subscriber(tracing_subscriber::registry().with(messages.clone())),
-        );
+        let _log =
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(messages.clone()));
+        let owner = fake.owner(false);
+        owner.supervise("host=x".into(), FAST).await;
         // Floor above running settings is a GUC-floor pause, resumed
         fake.set("pause", "paused");
         fake.set("running", "10|10|10|10|10");
@@ -535,6 +655,7 @@ mod tests {
         fake.called("pause_state", fake.calls("pause_state") + 2)
             .await;
         assert_eq!(fake.calls("pg_wal_replay_resume"), resumed);
+        assert_eq!(messages.count("shadow replay paused for a reason other than GUC floor (eg operator pg_wal_replay_pause); leaving paused"), 1);
         // Failed probe ignored
         fake.set("psql", "1");
         fake.called("pause_state", fake.calls("pause_state") + 1)
@@ -543,44 +664,145 @@ mod tests {
         fake.set("start", "1");
         fake.set("status", "3");
         fake.called(" start", 2).await;
+        messages.wait("shadow restart failed", 2).await;
         fake.set("start", "0");
         messages.wait("shadow restarted", 1).await;
-        // Status probe that cannot run is skipped, once no restart is in flight
+        // Status probe that cannot run is skipped
         fake.set("status", "0");
         fake.called("pause_state", fake.calls("pause_state") + 1)
             .await;
-        std::fs::remove_file(fake.bin.join("pg_ctl")).unwrap();
-        messages
-            .wait("shadow op failed", messages.count("shadow op failed") + 1)
-            .await;
-        cancel.cancel();
-        task.await.unwrap();
+        std::fs::rename(fake.bin.join("pg_ctl"), fake.bin.join("pg_ctl.off")).unwrap();
+        messages.wait("shadow status probe failed", 1).await;
+        std::fs::rename(fake.bin.join("pg_ctl.off"), fake.bin.join("pg_ctl")).unwrap();
+        owner.shutdown().await;
         let conf = std::fs::read_to_string(fake.shadow.config().data_dir.join("postgresql.conf"));
         assert!(conf.unwrap().contains("max_connections = 20\n"));
     }
 
+    /// Adopted postmaster stuck short of ready lets shutdown through
     #[tokio::test]
-    async fn lifecycle_shutdown_survives_failed_stop() {
+    async fn dropped_start_leaves_adopted_wait() {
         let fake = FakePg::new();
-        fake.set("stop", "1");
-        let lifecycle = ShadowLifecycle {
-            guard: OwnedShadow {
-                shadow: fake.shadow.clone(),
-                keep_running: true,
-            },
-            supervisor: Some(tokio::spawn(async { panic!("supervisor") })),
-            cancel: CancellationToken::new(),
-        };
-        lifecycle.shutdown().await;
-        assert_eq!(fake.calls("stop"), 0, "keep_running leaves shadow up");
-        let lifecycle = ShadowLifecycle::spawn(
-            OwnedShadow {
-                shadow: fake.shadow.clone(),
-                keep_running: false,
-            },
-            "host=x".into(),
+        let pid = fake.state.with_file_name("data").join("postmaster.pid");
+        std::fs::write(pid, "1\n\n\n\n\n\n\nstarting\n").unwrap();
+        let owner = fake.owner(true);
+        tokio::select! {
+            _ = owner.start(None, true) => panic!("starting shadow adopted"),
+            () = fake.called("status", 2) => {}
+        }
+        owner.shutdown().await;
+        assert_eq!(fake.calls(" start") + fake.calls(" stop"), 0);
+    }
+
+    /// Shutdown during recovery ends start's wait for consistency, then
+    /// stops postmaster unless `keep_running`
+    #[tokio::test]
+    async fn dropped_start_leaves_recovering_postmaster_to_owner() {
+        for keep_running in [false, true] {
+            let fake = FakePg::new();
+            fake.set("status", "3");
+            fake.set("hold", "");
+            let owner = fake.owner(keep_running);
+            tokio::select! {
+                _ = owner.start(None, false) => panic!("start passed recovery"),
+                () = fake.called(" start", 1) => {}
+            }
+            owner.shutdown().await;
+            assert_eq!(fake.calls(" stop"), usize::from(!keep_running));
+            assert!(
+                fake.shadow
+                    .config()
+                    .data_dir
+                    .join("standby.signal")
+                    .exists()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn teardown_ends_restart_in_recovery() {
+        for keep_running in [false, true] {
+            let fake = FakePg::new();
+            fake.set("status", "3");
+            fake.set("hold", "");
+            let owner = fake.owner(keep_running);
+            owner.supervise("host=x".into(), FAST).await;
+            fake.called(" start", 1).await;
+            owner.shutdown().await;
+            assert_eq!(fake.calls(" stop") == 0, keep_running);
+        }
+    }
+
+    /// Commands queue behind op in flight, and close drops them unrun
+    #[tokio::test]
+    async fn owner_serializes_and_fences_commands() {
+        let fake = FakePg::new();
+        fake.set("status", "3");
+        fake.set("hold", "");
+        let owner = Arc::new(fake.owner(true));
+        let first = task_scope::spawn({
+            let owner = owner.clone();
+            async move { owner.start(None, false).await }
+        });
+        fake.called(" start", 1).await;
+        let point = task_scope::spawn({
+            let owner = owner.clone();
+            async move { owner.supervise("host=y".into(), IDLE).await }
+        });
+        let queued = task_scope::spawn({
+            let owner = owner.clone();
+            async move { owner.start(None, false).await }
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!point.is_finished());
+        assert_eq!(fake.calls(" reload"), 0, "reload ran during start");
+        // Recovery reaches consistency
+        std::fs::remove_file(fake.state.join("hold")).unwrap();
+        first.await.unwrap().unwrap();
+        point.await.unwrap();
+        assert_eq!(fake.calls(" reload"), 1);
+        queued.await.unwrap().unwrap();
+        assert_eq!(fake.calls(" start"), 2);
+
+        fake.set("hold", "");
+        fake.set("status", "3");
+        let held = task_scope::spawn({
+            let owner = owner.clone();
+            async move { owner.start(None, false).await }
+        });
+        fake.called(" start", 3).await;
+        let fenced = task_scope::spawn({
+            let owner = owner.clone();
+            async move { owner.start(None, false).await }
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        // Close as shutdown does, while callers still hold owner
+        owner.closing.cancel();
+        let err = fenced.await.unwrap().unwrap_err();
+        assert!(
+            format!("{err:#}").contains("shadow owner closed"),
+            "{err:#}"
         );
-        lifecycle.shutdown().await;
-        assert_eq!(fake.calls("stop"), 2, "shutdown stop, then drop's retry");
+        assert!(held.await.unwrap().is_err());
+        Arc::into_inner(owner).unwrap().shutdown().await;
+        assert_eq!(fake.calls(" start"), 3);
+    }
+
+    #[tokio::test]
+    async fn owner_stop_reports_failure_and_overrides_keep_running() {
+        let fake = FakePg::new();
+        let owner = fake.owner(true);
+        // No conf before first start, so pointing fails and is logged
+        owner.supervise("host=y".into(), IDLE).await;
+        assert_eq!(fake.calls(" reload"), 0);
+        owner.shutdown().await;
+        assert_eq!(fake.calls(" stop"), 0, "keep_running leaves shadow up");
+        fake.owner(true).stop().await.unwrap();
+        assert_eq!(fake.calls(" stop"), 1);
+        fake.set("stop", "1");
+        let err = fake.owner(false).stop().await.unwrap_err();
+        assert!(format!("{err:#}").contains("stop shadow"), "{err:#}");
+        fake.owner(false).shutdown().await;
+        assert_eq!(fake.calls(" stop"), 3);
     }
 }

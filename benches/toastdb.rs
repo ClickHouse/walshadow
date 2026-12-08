@@ -13,6 +13,7 @@ use clap::Parser;
 use foldhash::HashSet;
 use walshadow::manifest::SourceIdentity;
 use walshadow::pos::Pos;
+use walshadow::task_scope;
 use walshadow::toast::fetched::FetchedValue;
 use walshadow::toast::{ChunkStore, ToastRow};
 use walshadow::toastdb::ToastDb;
@@ -356,7 +357,7 @@ async fn bench(args: &Args) {
             let (store, stop, head, ids) =
                 (store.clone(), stop.clone(), head.clone(), live_ids.clone());
             let (size, batch) = (args.chunks_per_value as usize * CHUNK, args.fetch_batch);
-            tokio::spawn(async move {
+            task_scope::spawn(async move {
                 let mut rng = Rng(0xD1B5_4A32_D192_ED03 ^ (r as u64 + 1));
                 let mut lat = Lat::default();
                 let mut got = 0;

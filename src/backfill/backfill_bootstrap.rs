@@ -29,8 +29,8 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
 use tokio_postgres::Client;
+use tokio_util::task::AbortOnDropHandle;
 use walrus::pg::walparser::{Oid, RelFileNode};
 
 use crate::backfill::backup_page_walk::{BOOTSTRAP_TUPLE_CHANNEL_CAP, CatalogMap, PageWalkSink};
@@ -41,6 +41,7 @@ use crate::backfill::backup_source::{BackupSink, BackupSource, EndInfo, PumpStat
 use crate::backfill::tuple::BackfillTuple;
 use crate::emit::stats::PageWalkStats;
 use crate::schema::{RelAttr, RelDescriptor, RelName, ReplIdent};
+use crate::task_scope;
 
 /// Live counter handles, readable while the pump runs. The pump publishes
 /// into these, so a caller ticks `/metrics` off them instead of waiting for
@@ -174,12 +175,12 @@ pub fn spawn_greenfield_bootstrap(
     store_toast: bool,
 ) -> (
     mpsc::Receiver<Vec<BackfillTuple>>,
-    JoinHandle<Result<BootstrapOutcome>>,
+    AbortOnDropHandle<Result<BootstrapOutcome>>,
 ) {
     // Bounded: PageWalkSink::chunk awaits a free slot, so a slow drain
     // backpressures the source instead of buffering the whole relation
     let (tx, rx) = mpsc::channel::<Vec<BackfillTuple>>(BOOTSTRAP_TUPLE_CHANNEL_CAP);
-    let pump = tokio::spawn(async move {
+    let pump = task_scope::spawn(async move {
         tokio::fs::create_dir_all(&cfg.shadow_data_dir)
             .await
             .with_context(|| {
@@ -233,7 +234,7 @@ pub async fn run_greenfield_bootstrap(
     store_toast: bool,
 ) -> Result<(BootstrapOutcome, Vec<BackfillTuple>)> {
     let (mut rx, pump) = spawn_greenfield_bootstrap(cfg, source, catalog_map, store_toast);
-    let drain = tokio::spawn(async move {
+    let drain = task_scope::spawn(async move {
         let mut out = Vec::new();
         while let Some(slab) = rx.recv().await {
             out.extend(slab);

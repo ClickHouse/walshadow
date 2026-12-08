@@ -55,6 +55,7 @@ use walshadow::mimalloc;
 use walshadow::pipeline::bootstrap;
 use walshadow::pos::{EmitterAck, Monotone};
 use walshadow::schema::{INT4OID, RelAttr, RelDescriptor, RelName, ReplIdent, TEXTOID};
+use walshadow::task_scope;
 use walshadow::toast::ToastResolver;
 
 const DB_NODE: u32 = 5;
@@ -377,7 +378,7 @@ async fn bench_pump(shape: Shape) -> Report {
 
     let started = Instant::now();
     let (mut rx, pump) = spawn_greenfield_bootstrap(cfg, source, catalog.clone(), false);
-    let drained = tokio::spawn(async move {
+    let drained = task_scope::spawn(async move {
         let (mut n, mut digest) = (0u64, 0i64);
         while let Some(slab) = rx.recv().await {
             for t in &slab {
@@ -429,7 +430,7 @@ async fn bench_drain(shape: Shape) -> Report {
 
     let per_rel = shape.pages_per_segment as u64 * shape.tuples_per_page as u64;
     let text = "x".repeat(shape.text);
-    let feeder = tokio::spawn(async move {
+    let feeder = task_scope::spawn(async move {
         for r in rels {
             // Slab at the walk's grain so the drain sees production shape
             for slab_start in (0..per_rel).step_by(shape.tuples_per_page * 16) {

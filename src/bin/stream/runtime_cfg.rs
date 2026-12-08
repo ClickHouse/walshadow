@@ -12,6 +12,7 @@ use walshadow::mapping::{InitialLoadMode, MappingHandle};
 use walshadow::pg::quote_ident;
 use walshadow::schema::RelName;
 use walshadow::shadow_catalog::ShadowCatalog;
+use walshadow::task_scope;
 
 /// Reload on each `sig` item, returning once signals end
 pub(crate) async fn sighup_reload(
@@ -43,7 +44,7 @@ pub(crate) fn spawn_shutdown_signals() -> anyhow::Result<CancellationToken> {
     let mut int = signal(SignalKind::interrupt()).context("install SIGINT handler")?;
     let token = CancellationToken::new();
     let cancel = token.clone();
-    tokio::spawn(async move {
+    task_scope::detach(async move {
         loop {
             tokio::select! {
                 _ = term.recv() => {}
@@ -282,7 +283,7 @@ mod tests {
         let (tx, rx) = watch::channel(Arc::new(ResolvedConfig::default()));
         let mapping = walshadow::mapping::mapping_handle(Default::default());
         let before = mapping.snapshot();
-        let task = tokio::spawn(refresh_mapping(rx, mapping.clone()));
+        let task = task_scope::spawn(refresh_mapping(rx, mapping.clone()));
         tx.send(Arc::new(ResolvedConfig::default())).unwrap();
         drop(tx);
         task.await.unwrap();

@@ -317,6 +317,7 @@ pub fn quote_ident(name: &str) -> String {
 mod tests {
     use super::*;
     use crate::emitter_config::{EmitterConfig, InstanceConfig};
+    use crate::task_scope;
 
     #[tokio::test]
     async fn settle_waits_for_attempts_entered_before_it() {
@@ -376,7 +377,7 @@ mod tests {
             },
             ..EmitterConfig::default()
         };
-        let server = tokio::spawn(async move { drop(listener.accept().await.unwrap()) });
+        let server = task_scope::spawn(async move { drop(listener.accept().await.unwrap()) });
         let e = connect_client(&config)
             .await
             .err()
@@ -456,7 +457,7 @@ mod tests {
     async fn connect_sends_configured_sni_not_host() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let hello = tokio::spawn(capture_client_hello(listener));
+        let hello = task_scope::spawn(capture_client_hello(listener));
         let sni = "svc.clickhouse.cloud";
         let config = secure_config("127.0.0.1", port, sni);
         // Server drops after the ClientHello, so the client errors; the

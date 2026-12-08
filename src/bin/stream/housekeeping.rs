@@ -7,10 +7,12 @@ use std::time::Duration;
 
 use anyhow::Result;
 use tokio_postgres::types::PgLsn;
+use tokio_util::task::AbortOnDropHandle;
 use walshadow::manifest;
 use walshadow::pos::{FilterDurable, Floor, Gate, Monotone, Pos, ShadowReplay};
 use walshadow::retention::trim_below_lsn;
 use walshadow::segment_sink::SegFsync;
+use walshadow::task_scope;
 
 /// Max unsynced segments queued before the pump blocks on `on_segment`;
 pub(crate) const SEGMENT_FSYNC_QUEUE: usize = 64;
@@ -32,9 +34,9 @@ pub(crate) fn spawn_segment_fsync(
     mut rx: tokio::sync::mpsc::Receiver<SegFsync>,
     durable_lsn: Arc<Monotone<FilterDurable>>,
     fatal: walshadow::emit::pipeline::fatal::Fatal,
-) -> tokio::task::JoinHandle<()> {
+) -> AbortOnDropHandle<()> {
     let dir = Arc::new(out_dir);
-    tokio::spawn(async move {
+    task_scope::spawn(async move {
         while let Some(mut last) = rx.recv().await {
             while let Ok(next) = rx.try_recv() {
                 last = std::cmp::max_by_key(last, next, SegFsync::end_lsn);
@@ -144,9 +146,7 @@ pub(crate) async fn trim_retention(
 
 pub(crate) async fn open_retention_client(conninfo: &str) -> Result<tokio_postgres::Client> {
     let (client, conn) = tokio_postgres::connect(conninfo, tokio_postgres::NoTls).await?;
-    tokio::spawn(async move {
-        let _ = conn.await;
-    });
+    task_scope::detach(conn);
     Ok(client)
 }
 
@@ -383,7 +383,7 @@ pub(crate) mod tests {
 
         let messages = Messages::default();
         let replay = Arc::new(Monotone::<ShadowReplay>::default());
-        let task = tokio::spawn(
+        let task = task_scope::spawn(
             trim_retention(
                 out_dir.clone(),
                 1,

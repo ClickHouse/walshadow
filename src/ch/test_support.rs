@@ -2,10 +2,11 @@ use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::task::JoinHandle;
+use tokio_util::task::AbortOnDropHandle;
 
 use crate::ch::CompressionChoice;
 use crate::emitter_config::{EmitterConfig, InstanceConfig, RetryConfig};
+use crate::task_scope;
 
 /// Server expecting `sql` then `blocks` one-row Data blocks per attempt.
 /// First attempt drops connection without reply, after `cut` blocks when set.
@@ -17,7 +18,7 @@ pub(crate) async fn retry_server(
     blocks: usize,
     idle: bool,
     cut: Option<usize>,
-) -> (EmitterConfig, JoinHandle<()>) {
+) -> (EmitterConfig, AbortOnDropHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let config = EmitterConfig {
         conn: InstanceConfig {
@@ -66,7 +67,7 @@ pub(crate) async fn retry_server(
     if blocks > 0 {
         expected.extend_from_slice(EMPTY_DATA);
     }
-    let server = tokio::spawn(async move {
+    let server = task_scope::spawn(async move {
         tokio::time::timeout(Duration::from_secs(5), async {
             for connection in 0..=max_attempts + u32::from(idle) {
                 let (mut stream, _) = listener.accept().await.unwrap();

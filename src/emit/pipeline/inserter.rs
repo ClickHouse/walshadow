@@ -13,7 +13,7 @@
 //! without this batch.
 
 use clickhouse_c::QueryOpts;
-use tokio::task::JoinHandle;
+use tokio_util::task::AbortOnDropHandle;
 
 use crate::ch::conn::ChConn;
 use crate::ch::{EmitterError, EndOfStream, INSERT_GATE, drain_to_end_of_stream};
@@ -24,6 +24,7 @@ use crate::emit::pipeline::fatal::Fatal;
 use crate::emit::pipeline::resolver::ResolvedBatch;
 use crate::emit::pipeline::sealed::SealedBlock;
 use crate::emit::stats::EmitterStats;
+use crate::task_scope;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -137,7 +138,7 @@ pub(crate) async fn spawn_pool(
     ack: AckHandle,
     stats: Arc<EmitterStats>,
     fatal: Fatal,
-) -> Result<Vec<JoinHandle<()>>, EmitterError> {
+) -> Result<Vec<AbortOnDropHandle<()>>, EmitterError> {
     let mut handles = Vec::with_capacity(n.max(1));
     for _ in 0..n.max(1) {
         let inserter = Inserter {
@@ -147,7 +148,7 @@ pub(crate) async fn spawn_pool(
         };
         let rx = rx.clone();
         let fatal = fatal.clone();
-        handles.push(tokio::spawn(inserter.run(rx, fatal)));
+        handles.push(task_scope::spawn(inserter.run(rx, fatal)));
     }
     Ok(handles)
 }

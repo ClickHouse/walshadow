@@ -18,6 +18,7 @@ use crate::mapping::{MappingSnapshot, SystemColumns};
 use crate::mimalloc;
 use crate::ops::oracle::Oracle;
 use crate::schema::FIRST_NORMAL_OBJECT_ID;
+use crate::task_scope;
 
 pub const ORACLE_PORT: u16 = 55440;
 /// Use a distinct bootstrap superuser name to avoid source role conflicts
@@ -229,9 +230,7 @@ async fn seed_catalog_in_snapshot(source: &Client, socket_dir: &Path, seeds: &[O
         .user(ORACLE_USER)
         .dbname("postgres");
     let (oracle, conn) = cfg.connect(NoTls).await.context("connect oracle")?;
-    tokio::spawn(async move {
-        let _ = conn.await;
-    });
+    task_scope::detach(conn);
     oracle.batch_execute("SET extra_float_digits = 3").await?;
 
     let major = "SELECT current_setting('server_version_num')::int / 10000";

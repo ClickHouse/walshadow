@@ -1086,6 +1086,7 @@ mod tests {
     use crate::source::shadow_stream::ShadowStreamSink;
     use crate::source::shadow_stream::fake_source::{self, FakeSource};
     use crate::source::source_feed::is_wal_segment_removed;
+    use crate::task_scope;
 
     #[tokio::test]
     async fn seed_ancestor_histories_without_source_files() {
@@ -1731,7 +1732,7 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let dir = tempfile::tempdir().unwrap();
         let listener = tokio::net::UnixListener::bind(dir.path().join(".s.PGSQL.5432")).unwrap();
-        tokio::spawn(async move {
+        task_scope::detach(async move {
             let (mut sock, _) = listener.accept().await.unwrap();
             let len = sock.read_u32().await.unwrap() as usize;
             sock.read_exact(&mut vec![0; len - 4]).await.unwrap();

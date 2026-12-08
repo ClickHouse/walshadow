@@ -13,7 +13,9 @@ use anyhow::{Context, Result, bail};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Mutex;
+use tokio::task::JoinSet;
 use tokio_postgres::Client;
+use tokio_util::task::AbortOnDropHandle;
 use toml::{Table, Value};
 
 use walrus::pg::backup::format_pg_lsn;
@@ -23,6 +25,7 @@ use crate::introspect;
 use crate::metrics::MetricsRegistry;
 use crate::schema::RelName;
 use crate::source_feed::open_sql_client;
+use crate::task_scope;
 
 /// Holds the running session's resolver so the control socket + SIGHUP can
 /// trigger a live `reload()`. The daemon streams one session; there is no
@@ -167,8 +170,8 @@ fn ok_toml(t: &Table) -> String {
 // ---------------------------------------------------------------------------
 
 /// Bind the control socket (unlinking any stale one, 0600) and serve one
-/// request per connection until the runtime tears down.
-pub fn serve(path: PathBuf, ctx: SharedCtx) -> Result<tokio::task::JoinHandle<()>> {
+/// request per connection until returned handle drops
+pub fn serve(path: PathBuf, ctx: SharedCtx) -> Result<AbortOnDropHandle<()>> {
     // Bare file name: parent is "", which create_dir_all accepts
     let dir = path.parent().unwrap_or(Path::new(""));
     std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
@@ -180,12 +183,14 @@ pub fn serve(path: PathBuf, ctx: SharedCtx) -> Result<tokio::task::JoinHandle<()
     let listener = UnixListener::bind(&path).with_context(|| format!("bind {}", path.display()))?;
     set_mode_600(&path)?;
     tracing::info!(target: "walshadow::control", socket = %path.display(), "control socket listening");
-    Ok(tokio::spawn(async move {
+    Ok(task_scope::spawn(async move {
+        let mut conns = JoinSet::new();
         loop {
+            while conns.try_join_next().is_some() {}
             match listener.accept().await {
                 Ok((stream, _)) => {
                     let ctx = ctx.clone();
-                    tokio::spawn(async move {
+                    conns.spawn(async move {
                         if let Err(e) = handle_conn(stream, &ctx).await {
                             tracing::debug!(target: "walshadow::control", error = %e, "connection errored");
                         }

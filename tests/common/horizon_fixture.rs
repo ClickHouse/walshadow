@@ -157,9 +157,12 @@ impl Rig {
         Ok(())
     }
 
-    pub fn superseded(&self) -> Result<u64> {
+    /// Values filled NULL since shadow lost them. Read racing VACUUM replay
+    /// can see a run pruned on some pages only, which counts as mismatch
+    pub fn lost(&self) -> Result<u64> {
         let metrics = fx::http_get(self.daemon.metrics_addr, "/metrics")?;
-        fx::parse_metric(&metrics, "walshadow_toast_values_filled_superseded_total")
-            .context("superseded metric")
+        let count = |name: &'static str| fx::parse_metric(&metrics, name).context(name);
+        Ok(count("walshadow_toast_values_filled_superseded_total")?
+            + count("walshadow_toast_values_filled_mismatch_total")?)
     }
 }

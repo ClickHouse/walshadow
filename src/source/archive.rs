@@ -6,6 +6,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use futures::{StreamExt, stream as futures_stream};
+use tokio_util::task::AbortOnDropHandle;
 use walrus::config::Settings;
 use walrus::storage::DynStorage;
 
@@ -13,6 +14,7 @@ use walrus::pg::wal::segment::SegmentName;
 
 use crate::record::WAL_SEG_SIZE;
 use crate::source::timeline::{TimelineHistory, history_filename};
+use crate::task_scope;
 
 /// Initialize archive storage once so invalid `[backup]` settings fail at startup.
 #[derive(Clone)]
@@ -112,7 +114,7 @@ impl Archive {
         let budget = Arc::new(tokio::sync::Semaphore::new(concurrency));
         let fetch_nanos = Arc::new(AtomicU64::new(0));
         let elapsed = fetch_nanos.clone();
-        let task = tokio::spawn(async move {
+        let task = task_scope::spawn(async move {
             let starts = std::iter::successors(Some(start), |lsn| {
                 (lsn / WAL_SEG_SIZE + 1).checked_mul(WAL_SEG_SIZE)
             })
@@ -148,7 +150,7 @@ impl Archive {
         ArchiveFeed {
             wait_nanos: AtomicU64::new(0),
             rx,
-            task,
+            _task: task,
             fetch_nanos,
         }
     }
@@ -234,7 +236,7 @@ type ArchiveSegment = (u64, Vec<u8>, tokio::sync::OwnedSemaphorePermit);
 pub struct ArchiveFeed {
     pub wait_nanos: AtomicU64,
     rx: tokio::sync::mpsc::Receiver<Result<ArchiveSegment>>,
-    task: tokio::task::JoinHandle<()>,
+    _task: AbortOnDropHandle<()>,
     pub fetch_nanos: Arc<AtomicU64>,
 }
 
@@ -258,12 +260,6 @@ impl Drop for ArchiveWait<'_> {
     fn drop(&mut self) {
         self.nanos
             .fetch_add(self.started.elapsed().as_nanos() as u64, Ordering::Relaxed);
-    }
-}
-
-impl Drop for ArchiveFeed {
-    fn drop(&mut self) {
-        self.task.abort();
     }
 }
 
@@ -566,21 +562,6 @@ mod tests {
         assert_eq!(lsn, WAL_SEG_SIZE);
         assert_eq!(bytes, vec![2; 0xA0], "cut at ancestor's switchpoint");
         assert!(feed.next().await.is_none(), "feed ends at switchpoint");
-    }
-
-    #[tokio::test]
-    async fn archive_prefetch_drop_cancels_worker() {
-        let (_tx, rx) = tokio::sync::mpsc::channel(1);
-        let task = tokio::spawn(std::future::pending::<()>());
-        let abort = task.abort_handle();
-        drop(ArchiveFeed {
-            wait_nanos: AtomicU64::new(0),
-            rx,
-            task,
-            fetch_nanos: Arc::new(AtomicU64::new(0)),
-        });
-        tokio::task::yield_now().await;
-        assert!(abort.is_finished());
     }
 
     #[tokio::test]

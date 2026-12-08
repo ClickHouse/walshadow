@@ -98,6 +98,8 @@ use crate::pg::{current_wal_lsn, quote_ident};
 use crate::pos::{Pos, Snapshot};
 use crate::schema::{RelAttr, RelDescriptor, RelName};
 use crate::source::source_feed::open_sql_client;
+use crate::task_scope;
+use crate::task_scope::TaskScope;
 use crate::toast::{ToastResolver, ToastRow};
 
 /// Rows per COPY-backfill channel hop. Byte trigger below bounds the wide-row
@@ -839,6 +841,8 @@ pub struct CopyBackfiller {
     /// Pending visibility ledger live apply folds commits into; backup passes
     /// add their tables to this same instance
     pending_rows: SharedPendingLedger,
+    /// Detached backfills end with session, ledger resumes them
+    scope: TaskScope,
 }
 
 impl CopyBackfiller {
@@ -858,6 +862,7 @@ impl CopyBackfiller {
         source_major: u32,
         system_id: u64,
         pending_rows: SharedPendingLedger,
+        scope: TaskScope,
     ) -> std::io::Result<Self> {
         let ledger = Ledger::load(spill_dir, system_id).await?;
         {
@@ -904,6 +909,7 @@ impl CopyBackfiller {
             pending_by_mode,
             coalesce_window: BACKUP_COALESCE_WINDOW,
             pending_rows,
+            scope,
         })
     }
 
@@ -1070,16 +1076,14 @@ impl CopyBackfiller {
             (s_lsn, mode, spawn_pass, resume)
         };
         if let Some((s_lsn, staging_uuid, staging_target)) = resume {
-            let this = self.clone();
-            tokio::spawn(async move {
-                this.resume_swap(rel, s_lsn, staging_uuid, staging_target)
-                    .await
-            });
+            self.scope.spawn(
+                self.clone()
+                    .resume_swap(rel, s_lsn, staging_uuid, staging_target),
+            );
             return;
         }
         if spawn_pass {
-            let this = self.clone();
-            tokio::spawn(async move { this.run_backup_pass(mode).await });
+            self.scope.spawn(self.clone().run_backup_pass(mode));
         } else if mode == InitialLoadMode::Copy {
             // Caller releases live apply past `S` once this returns
             if let Err(e) = self.seed_toast(desc, s_lsn).await {
@@ -1094,9 +1098,7 @@ impl CopyBackfiller {
                 self.refresh_gauges(&inner.ledger);
                 return;
             }
-            let this = self.clone();
-            let desc = desc.clone();
-            tokio::spawn(async move { this.run(desc, s_lsn).await });
+            self.scope.spawn(self.clone().run(desc.clone(), s_lsn));
         }
     }
 
@@ -1195,7 +1197,7 @@ impl CopyBackfiller {
                     "backup backfill pass failed before reading the backup; tables stay pending",
                 );
                 let this = self.clone();
-                tokio::spawn(async move {
+                self.scope.spawn(async move {
                     tokio::time::sleep(delay).await;
                     this.run_backup_pass(mode).await
                 });
@@ -1947,7 +1949,7 @@ impl CopyBackfiller {
         let mut catalog = CatalogMap::new();
         catalog.insert(desc.clone());
         let (tup_tx, tup_rx) = mpsc::channel::<Vec<BackfillTuple>>(BOOTSTRAP_TUPLE_CHANNEL_CAP);
-        let drain = tokio::spawn(bootstrap::drain(
+        let drain = task_scope::spawn(bootstrap::drain(
             tup_rx,
             catalog,
             freeze_routes(

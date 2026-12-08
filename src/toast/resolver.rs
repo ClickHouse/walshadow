@@ -25,6 +25,7 @@ use crate::decode::heap_decoder::{VARLENA_EXTSIZE_BITS, decompress_varlena};
 use crate::emit::stats::EmitterStats;
 use crate::emitter_config::{EmitterConfig, InlineValueOverflow, ToastMode};
 use crate::mimalloc;
+use crate::task_scope;
 use crate::toast::fetched::{FETCH_REQUEST_BYTES, FetchedValue};
 use crate::toast::read_ahead::{
     AHEAD_BATCH, PendingReads, ReadValue, VARHDRSZ, pointer_extsize, pointer_footprint,
@@ -1684,7 +1685,8 @@ impl ToastResolver {
             };
             let this = self.clone();
             let shared = ahead.clone();
-            tokio::spawn(async move {
+            // Ends once fetched or every waiter abandons
+            task_scope::detach(async move {
                 let _slot = slot;
                 let _held = held;
                 let values: Vec<(u32, usize, u64)> =
@@ -2205,9 +2207,7 @@ impl ChunkPuts {
         let rows = std::mem::take(&mut self.batch);
         self.batch_bytes = 0;
         let resolver = self.resolver.clone();
-        self.inflight = Some(AbortOnDropHandle::new(tokio::spawn(async move {
-            resolver.put(&rows).await
-        })));
+        self.inflight = Some(task_scope::spawn(async move { resolver.put(&rows).await }));
         Ok(())
     }
 
@@ -2388,7 +2388,7 @@ mod tests {
         let (store, mut puts) = gated_puts(GatedStore::new());
         store.permits.close();
         puts.push(row(7, 0, (1, 1), 1, b"a")).await.unwrap();
-        let joined = tokio::spawn(async move { puts.flush().await }).await;
+        let joined = task_scope::spawn(async move { puts.flush().await }).await;
         assert!(joined.unwrap_err().is_panic());
     }
 

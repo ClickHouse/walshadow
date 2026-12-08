@@ -27,6 +27,8 @@ use smallvec::SmallVec;
 use thiserror::Error;
 use tokio::net::{TcpListener, UnixListener};
 use tokio::sync::Mutex;
+use tokio::task::JoinSet;
+use tokio_util::task::AbortOnDropHandle;
 use walrus::pg::backup::format_pg_lsn;
 use walrus::pg::replication::server::{
     self, ServerError, TimelineSwitch, WalSenderConn, decode_standby_status,
@@ -38,6 +40,7 @@ use crate::pos::{
     SourceReceived,
 };
 use crate::record::{RecordBytesSink, SinkError};
+use crate::task_scope;
 use foldhash::{HashMap, HashMapExt};
 
 /// libpq environment for shadow's walreceiver. This walsender speaks protocol
@@ -775,14 +778,18 @@ pub async fn spawn_listener(
     addr: WalSenderAddr,
     state: Arc<Mutex<ShadowStreamState>>,
     flush_interval: Duration,
-) -> Result<tokio::task::JoinHandle<()>, ShadowStreamError> {
+) -> Result<AbortOnDropHandle<()>, ShadowStreamError> {
     match addr {
         WalSenderAddr::Unix(path) => {
             let _ = tokio::fs::remove_file(&path).await;
             // Root and empty paths have no parent, `""` is a no-op create
             tokio::fs::create_dir_all(path.parent().unwrap_or(Path::new(""))).await?;
             let listener = UnixListener::bind(&path)?;
-            Ok(tokio::spawn(run_listener(listener, state, flush_interval)))
+            Ok(task_scope::spawn(run_listener(
+                listener,
+                state,
+                flush_interval,
+            )))
         }
         WalSenderAddr::Tcp(addr) => {
             // SO_REUSEADDR (tokio sets it on unix): a prior bind in TIME_WAIT
@@ -791,7 +798,11 @@ pub async fn spawn_listener(
             let listener = TcpListener::bind(addr)
                 .await
                 .map_err(|e| io::Error::new(e.kind(), format!("bind {addr}: {e}")))?;
-            Ok(tokio::spawn(run_listener(listener, state, flush_interval)))
+            Ok(task_scope::spawn(run_listener(
+                listener,
+                state,
+                flush_interval,
+            )))
         }
     }
 }
@@ -824,10 +835,12 @@ async fn run_listener(
     state: Arc<Mutex<ShadowStreamState>>,
     flush_interval: Duration,
 ) {
+    let mut conns = JoinSet::new();
     loop {
+        while conns.try_join_next().is_some() {}
         match listener.accept_conn().await {
             Ok(sock) => {
-                tokio::spawn(handle_connection(sock, state.clone(), flush_interval));
+                conns.spawn(handle_connection(sock, state.clone(), flush_interval));
             }
             Err(e) => {
                 tracing::warn!(target: "walshadow", error = %e, "walsender listener accept failed");
@@ -1060,7 +1073,8 @@ pub mod fake_source {
         let socket = WalSenderAddr::Unix(dir.join("sock/.s.PGSQL.5432"));
         spawn_listener(socket, state, Duration::from_millis(5))
             .await
-            .unwrap();
+            .unwrap()
+            .detach();
         PgConfig {
             host: dir.join("sock").display().to_string(),
             port: 5432,
@@ -1262,7 +1276,7 @@ mod tests {
     async fn failed_accept_backs_off_and_retries() {
         let accepts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let state = Arc::new(Mutex::new(fresh_state()));
-        let task = tokio::spawn(run_listener(
+        let task = task_scope::spawn(run_listener(
             FailsOnce(accepts.clone()),
             state,
             Duration::from_millis(10),
@@ -1756,7 +1770,7 @@ mod tests {
             id
         };
         let (mut client, server) = tokio::io::duplex(64);
-        let looped = tokio::spawn({
+        let looped = task_scope::spawn({
             let state = state.clone();
             async move {
                 let mut conn = WalSenderConn::new(server);

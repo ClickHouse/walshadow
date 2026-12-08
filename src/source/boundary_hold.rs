@@ -468,6 +468,7 @@ impl RecordSink for BoundaryHoldSink {
 mod tests {
     use super::*;
     use crate::record::CountingRecordSink;
+    use crate::task_scope;
 
     fn gate_with(
         state: Arc<Mutex<ShadowStreamState>>,
@@ -500,7 +501,7 @@ mod tests {
             .register_connection(0x1000, 1, None)
             .expect("current timeline");
         let gate = gate_with(s.clone(), Duration::from_secs(5));
-        let waiter = tokio::spawn({
+        let waiter = task_scope::spawn({
             let s = s.clone();
             async move {
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -536,7 +537,7 @@ mod tests {
                 poll_interval: Duration::from_secs(4),
             },
         );
-        let waiter = tokio::spawn({
+        let waiter = task_scope::spawn({
             let s = s.clone();
             async move {
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -567,7 +568,7 @@ mod tests {
             .expect("current timeline");
         let gate = gate_with(s.clone(), Duration::from_secs(5));
         let queued = s.lock().await.queued();
-        let prodded = tokio::spawn({
+        let prodded = task_scope::spawn({
             let s = s.clone();
             async move {
                 // Wait on listener wake, not runtime task order
@@ -634,7 +635,7 @@ mod tests {
         // releases even after a stall warning
         let s = state();
         let gate = gate_with(s.clone(), Duration::from_millis(10));
-        let attach = tokio::spawn({
+        let attach = task_scope::spawn({
             let s = s.clone();
             async move {
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -758,7 +759,7 @@ mod tests {
         let q = QueueingRecordSink::spawn(Count(counter.clone()), 64, 1024, None);
         let gate = gate_with(s.clone(), Duration::from_secs(5));
         let mut sink = BoundaryHoldSink::new(q, gate);
-        let releaser = tokio::spawn({
+        let releaser = task_scope::spawn({
             let s = s.clone();
             async move {
                 tokio::time::sleep(Duration::from_millis(20)).await;

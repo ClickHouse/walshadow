@@ -68,6 +68,7 @@ use walshadow::backfill_bootstrap::{BootstrapConfig, run_greenfield_bootstrap, s
 use walshadow::backup_source_object_store::ObjectStoreSource;
 use walshadow::datum::Datum;
 use walshadow::shadow::{Shadow, ShadowConfig};
+use walshadow::task_scope;
 
 /// Row count loaded into the user table before push runs. Must be >0
 /// and small enough that one heap page fits the lot — at one
@@ -204,9 +205,7 @@ async fn object_store_source_self_hosted_via_wal_rs_push() {
     let (client, conn) = tokio_postgres::connect(&conninfo, tokio_postgres::NoTls)
         .await
         .expect("source tokio_postgres connect");
-    tokio::spawn(async move {
-        let _ = conn.await;
-    });
+    task_scope::detach(conn);
 
     let catalog_map = seed_in_snapshot(&client).await.expect("seed catalog");
     assert!(

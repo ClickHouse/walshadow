@@ -24,7 +24,7 @@ use std::time::Duration;
 
 use clickhouse_c::Allocator;
 use tokio::sync::{mpsc, oneshot, watch};
-use tokio::task::JoinHandle;
+use tokio_util::task::AbortOnDropHandle;
 // Use Tokio clock so tests can pause time
 use tokio::time::Instant;
 
@@ -46,6 +46,7 @@ use crate::emit::route::RouteSnapshot;
 use crate::emit::stats::EmitterStats;
 use crate::mimalloc;
 use crate::schema::{RelDescriptor, TableKey};
+use crate::task_scope;
 use foldhash::HashMap;
 
 /// Byte half of dual trigger with configured row cap on one batcher hop.
@@ -211,7 +212,7 @@ pub enum BatcherMsg {
     Segments(Vec<PlacedSegment>),
     /// Encode job for segments staged across commits, merged once it
     /// finishes; later messages wait behind it
-    Encoded(JoinHandle<Result<EncodedRun, String>>),
+    Encoded(AbortOnDropHandle<Result<EncodedRun, String>>),
     /// Load rows, encoded straight into their destinations' open blocks
     Load(Slab),
     /// Seal every open table, push to inserters, reply. Barrier (drain before
@@ -341,8 +342,8 @@ pub(crate) fn spawn(
     fatal: Fatal,
     stats: Arc<EmitterStats>,
     mut config_rx: Option<watch::Receiver<Arc<ResolvedConfig>>>,
-) -> JoinHandle<()> {
-    tokio::spawn(async move {
+) -> AbortOnDropHandle<()> {
+    task_scope::spawn(async move {
         let alloc = Allocator::global(&mimalloc::MiMalloc);
         let out = BatchOutput {
             sender: out,
@@ -1283,7 +1284,7 @@ mod tests {
         mpsc::Sender<BatcherMsg>,
         async_channel::Receiver<InsertBatch>,
         Fatal,
-        JoinHandle<()>,
+        AbortOnDropHandle<()>,
     ) {
         let (msg_tx, msg_rx) = mpsc::channel(64);
         let (batches_tx, batches_rx) = async_channel::bounded(64);
@@ -2007,7 +2008,7 @@ mod tests {
             chunks: seg.chunks.into_iter().map(|c| (c, vec![(0, 1)])).collect(),
             permit: None,
         };
-        let job = tokio::spawn(async { Ok(run) });
+        let job = task_scope::spawn(async { Ok(run) });
         let msg = batcher_fatal(vec![BatcherMsg::Encoded(job)], true, true).await;
         assert!(
             msg.starts_with("batcher: ") && msg.contains("layout differs"),
@@ -2017,7 +2018,7 @@ mod tests {
         let msg = batcher_fatal(vec![load(0, &text_table("Nullable("), &["a"])], true, true).await;
         assert!(msg.starts_with("batcher: type: Nullable("), "{msg}");
 
-        let job = tokio::spawn(std::future::pending());
+        let job = task_scope::spawn(std::future::pending());
         job.abort();
         let msg = batcher_fatal(vec![BatcherMsg::Encoded(job)], true, true).await;
         assert!(

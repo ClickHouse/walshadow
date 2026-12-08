@@ -3767,6 +3767,7 @@ mod tests {
     use crate::decode::datum::{Datum, build};
     use crate::decode::heap_decoder::{DecodedTuple, HeapOp, VARLENA_EXTSIZE_BITS};
     use crate::emitter_config::InlineValueOverflow;
+    use crate::task_scope;
     use tempfile::tempdir;
     use walrus::pg::walparser::RelFileNode;
 
@@ -4441,7 +4442,7 @@ mod tests {
         let mut heap = heap_with_value(1, 0x100, 0);
         heap.descriptor = Arc::new(bytea_rel());
         heap.decoded.new = Some(toast_ptr_tuple(55));
-        let resolve = tokio::spawn(async move {
+        let resolve = task_scope::spawn(async move {
             let permit = detoast_heap(&mut heap, None, &[], &resolver).await.unwrap();
             (heap, permit)
         });

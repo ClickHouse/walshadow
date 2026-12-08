@@ -788,6 +788,7 @@ impl WalStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::task_scope;
     use std::pin::Pin;
     use tokio::sync::mpsc;
     use walrus::pg::walparser::RmId;
@@ -1716,7 +1717,7 @@ mod tests {
         let stats = gate.stats.clone();
         let mut sink = BoundaryHoldSink::new(q, gate);
         let mut ws = ws.start();
-        let pump = tokio::spawn(async move {
+        let pump = task_scope::spawn(async move {
             let mut seg = CollectingSegmentSink::default();
             ws.push(0, &page, &mut sink, &mut seg).await.unwrap();
             (sink, seg.segments.len())

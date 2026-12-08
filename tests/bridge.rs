@@ -30,6 +30,7 @@ use walshadow::pg::{Xid8, socket_conninfo};
 use walshadow::schema::{NUMERICOID, ReplIdent};
 use walshadow::shadow::{BridgeConf, Shadow, ShadowConfig};
 use walshadow::shadow_catalog::{CatalogError, ParkedAt, ShadowCatalog};
+use walshadow::task_scope;
 
 /// Build tree holding `walshadow.so`, fed to shadow as `dynamic_library_path`.
 /// Module is not optional, so an unbuilt tree fails rather than skips
@@ -93,9 +94,7 @@ async fn connect_sql(sh: &Shadow) -> Client {
     let (client, connection) = tokio_postgres::connect(&conninfo, NoTls)
         .await
         .expect("sql connect");
-    tokio::spawn(async move {
-        let _ = connection.await;
-    });
+    task_scope::detach(connection);
     client
 }
 
@@ -1242,7 +1241,7 @@ async fn bridge_fetch_toast_refuses_malformed_frames() {
 /// a live standby mid-stream; the daemon-side branch is the same either way.
 fn spawn_moving_worker(listener: tokio::net::UnixListener, upstream: PathBuf) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    tokio::spawn(async move {
+    task_scope::detach(async move {
         while let Ok((mut sock, _)) = listener.accept().await {
             let mut up = tokio::net::UnixStream::connect(&upstream)
                 .await
@@ -1295,10 +1294,10 @@ fn spawn_moving_worker(listener: tokio::net::UnixListener, upstream: PathBuf) {
 fn spawn_toast_worker(
     listener: tokio::net::UnixListener,
     lsn: Arc<std::sync::atomic::AtomicU64>,
-) -> tokio::task::JoinHandle<()> {
+) -> tokio_util::task::AbortOnDropHandle<()> {
     use std::sync::atomic::Ordering;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    tokio::spawn(async move {
+    task_scope::spawn(async move {
         while let Ok((mut sock, _)) = listener.accept().await {
             loop {
                 let mut hdr = [0u8; 4];
@@ -1372,7 +1371,7 @@ async fn shadow_store_read_survives_worker_restart() {
     let store = Arc::new(
         ShadowToastStore::new(bridge.clone()).with_replay_wait_max(Duration::from_secs(5)),
     );
-    let read = tokio::spawn({
+    let read = task_scope::spawn({
         let store = store.clone();
         async move { store.fetch_many(0, 16500, &[(7, 4)], 0x2000).await }
     });
@@ -1738,7 +1737,7 @@ async fn bridge_worker_pool_serves_concurrent_requests() {
         for _ in 0..tasks {
             let bridge = bridge.clone();
             let cells = cells.clone();
-            set.push(tokio::spawn(async move {
+            set.push(task_scope::spawn(async move {
                 let columns = [OracleRequestColumn {
                     ordinal: 0,
                     name: "c0",

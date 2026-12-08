@@ -27,11 +27,13 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
+use tokio_util::task::AbortOnDropHandle;
 
 use tracing::Instrument;
 
 use crate::ops::trace::TxnSpanRegistry;
 use crate::record::{Done, Record, RecordSink, SinkError};
+use crate::task_scope;
 
 /// Records batched before a channel send. Amortises per-send overhead
 /// (atomic + alloc + wakeup).
@@ -147,7 +149,7 @@ pub struct QueueingRecordSink {
     processed: Arc<AtomicU64>,
     send_wait_nanos: u64,
     clock: Arc<WorkerClock>,
-    worker: Option<JoinHandle<()>>,
+    worker: Option<AbortOnDropHandle<()>>,
     /// Per-txn span map; `Some` only with OTLP on. `flush_buf` stamps each
     /// shipped record's ship instant (`note_shipped`).
     span_registry: Option<TxnSpanRegistry>,
@@ -206,7 +208,7 @@ impl QueueingRecordSink {
         // Unconstrained: the worker's per-record mutex awaits exhaust the coop
         // budget, and each forced yield requeues the serial stage behind every
         // other task
-        let worker = tokio::spawn(tokio::task::coop::unconstrained(async move {
+        let worker = task_scope::spawn(tokio::task::coop::unconstrained(async move {
             // Park error, drop in-flight (`n`, or 0 on idle path),
             // close+drain so `in_flight` settles. Caller breaks after.
             let park_err_and_drain =
@@ -463,16 +465,6 @@ impl QueueingRecordSink {
     fn worker_stopped(&self) -> SinkError {
         self.take_pending_error()
             .unwrap_or_else(|| SinkError::Other("queueing record sink worker stopped".into()))
-    }
-}
-
-impl Drop for QueueingRecordSink {
-    fn drop(&mut self) {
-        if let Some(handle) = self.worker.take() {
-            // No `close()`: best-effort abort so the task doesn't leak.
-            // Graceful shutdown should `close().await` first.
-            handle.abort();
-        }
     }
 }
 

@@ -471,6 +471,11 @@ async fn object_store_bootstrap_resumes_past_extraction() {
         drill
             .daemon
             .wait_for_log("bootstrap visibility gate settled", Duration::from_secs(60))?;
+        // Initial resume manifest, checked against local TOAST store, precedes it
+        drill.daemon.wait_for_log(
+            "parallel decode+insert pipeline starting",
+            Duration::from_secs(60),
+        )?;
         let log = drill.daemon.stderr();
         anyhow::ensure!(
             log.contains("resuming an incomplete bootstrap past extraction"),
