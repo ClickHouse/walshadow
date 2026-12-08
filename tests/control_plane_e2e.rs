@@ -1051,8 +1051,13 @@ async fn ch_password_rotation_via_ctl_keeps_streaming() {
         assert!(h.alive(), "daemon exited after the password rotation");
 
         // An external value dials the TOAST mirror, which is a CH connection
-        // of its own and has to carry the rotated credential too
-        h.psql("UPDATE demo.users SET name = repeat('t', 200000) WHERE id = 1")?;
+        // of its own and has to carry the rotated credential too. Incompressible,
+        // PG 19 lz4 default would keep repeat() inline
+        let puts = h.metric("walshadow_toast_chunk_puts_total")?;
+        h.psql(
+            "UPDATE demo.users SET name = (SELECT string_agg(md5(i::text), '' ORDER BY i) \
+             FROM generate_series(1, 6250) i) WHERE id = 1",
+        )?;
         h.wait_ch(
             "SELECT length(argMax(name, _lsn)) FROM demo.demo_users WHERE _is_deleted = 0 AND id = 1",
             "200000",
@@ -1060,6 +1065,11 @@ async fn ch_password_rotation_via_ctl_keeps_streaming() {
         )
         .await
         .context("TOASTed row after the password rotation never reached CH")?;
+        // Mirror flushes with floor, not with the row. Chunks still pending
+        // would flush under the bad password below, failing ahead of inserter
+        h.wait_metric("walshadow_toast_chunk_puts_total", puts + 1, Duration::from_secs(30))
+            .await
+            .context("TOAST mirror never flushed under the rotated password")?;
         assert!(h.alive(), "daemon exited on the TOAST mirror dial");
 
         // A credential the server rejects must surface as the inserter's own

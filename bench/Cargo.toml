@@ -39,6 +39,7 @@ serde_json = "1"
 tiny-skia = "0.12"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time", "net", "sync", "io-util", "process"] }
 tokio-postgres = "0.7"
+tokio-util = { version = "0.7", features = ["rt"] }
 url = "2"
 
 [dev-dependencies]

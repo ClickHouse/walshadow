@@ -229,6 +229,7 @@ mod tests {
     use super::*;
     use crate::emitter_config::EmitterConfig;
     use crate::pos::{Durable, Monotone};
+    use crate::task_scope;
     use crate::toast::{ChunkStore, ToastRow};
 
     fn source() -> SourceIdentity {
@@ -283,7 +284,7 @@ mod tests {
         };
         store.put(&[chunk]).await.unwrap();
         m.begin().await.unwrap();
-        let task = tokio::spawn(m.run_retrying());
+        let task = task_scope::spawn(m.run_retrying());
         while !matches!(
             store.state().unwrap(),
             LocalState::Seeded {
@@ -323,7 +324,7 @@ mod tests {
         source.host = "127.0.0.1".into();
         source.port = 1;
         let seed = SeedDatabase { oid: 5, source };
-        let task = tokio::spawn(migration(&store, &floor, vec![seed]).run_retrying());
+        let task = task_scope::spawn(migration(&store, &floor, vec![seed]).run_retrying());
         tokio::time::sleep(RETRY * 3).await;
         assert!(!task.is_finished());
         task.abort();

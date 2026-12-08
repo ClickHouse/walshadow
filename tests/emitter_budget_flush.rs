@@ -34,6 +34,7 @@ use walshadow::pipeline::batcher::{BatcherMsg, PlacedSegment};
 use walshadow::pipeline::tail;
 use walshadow::pos::{EmitterAck, Monotone, Pos};
 use walshadow::schema::{RelAttr, RelDescriptor, RelName, ReplIdent};
+use walshadow::task_scope;
 
 const RFN: RelFileNode = RelFileNode {
     spc_node: 1663,
@@ -240,7 +241,7 @@ async fn stall_proxy(upstream: u16, gate: tokio::sync::watch::Receiver<bool>) ->
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    tokio::spawn(async move {
+    task_scope::detach(async move {
         while let Ok((client, _)) = listener.accept().await {
             let server = tokio::net::TcpStream::connect(("127.0.0.1", upstream))
                 .await
@@ -248,7 +249,7 @@ async fn stall_proxy(upstream: u16, gate: tokio::sync::watch::Receiver<bool>) ->
             let (mut client_rx, mut client_tx) = client.into_split();
             let (mut server_rx, mut server_tx) = server.into_split();
             let mut gate = gate.clone();
-            tokio::spawn(async move {
+            task_scope::detach(async move {
                 let mut buf = vec![0; 64 << 10];
                 while let Ok(n @ 1..) = client_rx.read(&mut buf).await {
                     if gate.wait_for(|open| *open).await.is_err()
@@ -258,7 +259,7 @@ async fn stall_proxy(upstream: u16, gate: tokio::sync::watch::Receiver<bool>) ->
                     }
                 }
             });
-            tokio::spawn(async move {
+            task_scope::detach(async move {
                 let _ = tokio::io::copy(&mut server_rx, &mut client_tx).await;
             });
         }
@@ -338,7 +339,7 @@ async fn stalled_inserters_backpressure_many_tables_then_drain() {
     let commit = |i: usize| 0x10_0000 + 0x100 * i as u64;
     let producer = {
         let (msg_tx, ack) = (msg_tx.clone(), ack.clone());
-        tokio::spawn(async move {
+        task_scope::spawn(async move {
             let mut seqs = ack.seqs(0);
             for i in 0..ROWS {
                 let (rel, route) = &tables[i % TABLES];

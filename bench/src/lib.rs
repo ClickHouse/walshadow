@@ -23,6 +23,7 @@
 pub mod initial_load;
 pub mod plot;
 pub mod suite;
+pub mod task_scope;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
@@ -30,6 +31,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, ValueEnum};
+use task_scope::{detach, spawn};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_postgres::NoTls;
@@ -548,7 +550,7 @@ pub async fn run_sustained(
         let dest = dest.clone();
         let expected_rows = expected_rows.clone();
         let hard_stop = load_started_at + duration + row_timeout;
-        tokio::spawn(async move {
+        spawn(async move {
             let mut tick = tokio::time::interval(count_interval);
             // Cadence is a floor, not a quota: a count slower than the interval
             // must not make the next ticks fire back-to-back to catch up.
@@ -585,7 +587,7 @@ pub async fn run_sustained(
     let clock = {
         let slot = slot.clone();
         let stop_at = load_started_at + duration;
-        tokio::spawn(async move {
+        spawn(async move {
             let mut tick = tokio::time::interval(probe_interval);
             // A starved clock must not burst a backlog of ticks and record them
             // all as skips.
@@ -613,7 +615,7 @@ pub async fn run_sustained(
     for (w, conn) in (0i64..).zip(conns) {
         let tx = tx.clone();
         let slot = slot.clone();
-        let handle = tokio::spawn(async move {
+        let handle = spawn(async move {
             // Tick once per transaction; each inserts `rows_per_txn` rows, so
             // the row rate stays `rate` and the txn rate is rate/rows_per_txn.
             let txn_interval = Duration::from_secs_f64(rows_per_txn as f64 / per_worker_rate);
@@ -794,7 +796,7 @@ pub async fn run_interleaved(
     for w in 0..threads {
         let pg_cfg = pg_cfg.clone();
         let dest = dest.clone();
-        let handle = tokio::spawn(async move {
+        let handle = spawn(async move {
             let pg = PgClient::connect(&pg_cfg)
                 .await
                 .with_context(|| format!("connect xact worker {w}"))?;
@@ -1032,7 +1034,7 @@ async fn pg_connect(cfg: &PgConfig) -> Result<tokio_postgres::Client> {
         .await
         .with_context(|| format!("tokio_postgres::connect ({conninfo})"))?;
     // The connection object drives the protocol and must be polled.
-    tokio::spawn(async move {
+    detach(async move {
         if let Err(e) = connection.await {
             eprintln!("postgres connection error: {e}");
         }

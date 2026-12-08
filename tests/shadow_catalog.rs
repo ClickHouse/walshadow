@@ -20,6 +20,7 @@ use walshadow::pg::socket_conninfo;
 use walshadow::schema::{RelName, ReplIdent};
 use walshadow::shadow::{BridgeConf, Shadow, ShadowConfig};
 use walshadow::shadow_catalog::{ShadowCatalog, with_transient_retry};
+use walshadow::task_scope;
 
 fn make_shadow(tmp: &tempfile::TempDir, port: u16) -> Shadow {
     let mut cfg = ShadowConfig::new(tmp.path().join("data"), tmp.path().join("filtered"));
@@ -395,7 +396,7 @@ async fn source_sql_fast_defaults_match_shadow_reads() {
     let (client, conn) = tokio_postgres::connect(&conninfo, tokio_postgres::NoTls)
         .await
         .expect("sql connect");
-    tokio::spawn(conn);
+    task_scope::detach(conn);
     let seeded = walshadow::backfill_bootstrap::seed_catalog_from_source(&client)
         .await
         .expect("seed catalog")

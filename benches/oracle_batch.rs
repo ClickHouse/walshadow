@@ -27,6 +27,7 @@ use walshadow::mimalloc;
 use walshadow::oracle::{Oracle, OracleCell, OracleColumnBuf, OracleRequestColumn};
 use walshadow::schema::NUMERICOID;
 use walshadow::shadow::{BridgeConf, Shadow, ShadowConfig};
+use walshadow::task_scope;
 
 /// Port outside the integration suites' allocation
 const PG_PORT: u16 = 55450;
@@ -156,9 +157,9 @@ async fn batches(
         for _ in 0..wave {
             let oracle = oracle.clone();
             let buf = buf.clone();
-            set.push(tokio::spawn(
-                async move { one_batch(&oracle, &buf, rows).await },
-            ));
+            set.push(task_scope::spawn(async move {
+                one_batch(&oracle, &buf, rows).await
+            }));
         }
         for h in set {
             sum += h.await.unwrap();

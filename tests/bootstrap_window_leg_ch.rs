@@ -23,6 +23,7 @@ use walshadow::mapping::{ColumnMapping, TableMapping, TableTarget};
 use walshadow::record::WAL_SEG_SIZE;
 use walshadow::schema::RelName;
 use walshadow::source_feed::{SourceFeed, open_sql_client};
+use walshadow::task_scope;
 use walshadow::toast::fetched::FetchedValue;
 use walshadow::toast::{ChunkStore, ChunkStoreError, MemChunkStore, ToastResolver};
 use walshadow::visibility::PgXactPatch;
@@ -530,7 +531,7 @@ async fn leg_reports_tail_failures_at_flush_and_finish() {
     no_retry.retry.max_attempts = 0;
     cfg.dest = walshadow::config::DestEmitter::new(Arc::new(no_retry), None);
     let writer = open_sql_client(&pg).await.unwrap();
-    let inserts = tokio::spawn(async move {
+    let inserts = task_scope::spawn(async move {
         for id in 100..10_000 {
             writer
                 .batch_execute(&format!("INSERT INTO {SCHEMA}.t VALUES ({id}, 'x')"))

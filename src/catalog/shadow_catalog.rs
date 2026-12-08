@@ -33,6 +33,7 @@ use crate::ops::bridge::{
 #[cfg(test)]
 use crate::pg::socket_conninfo;
 use crate::schema::{FIRST_NORMAL_OBJECT_ID, RelDescriptor, RelName, ReplIdent};
+use crate::task_scope;
 use foldhash::{HashMap, HashMapExt};
 
 #[derive(Debug, Error)]
@@ -128,9 +129,7 @@ impl ShadowCatalog {
     /// so the client can be rebuilt when shadow PG bounces.
     pub async fn connect(conninfo: &str, bridge: Arc<Bridge>) -> Result<Self> {
         let (client, conn) = tokio_postgres::connect(conninfo, NoTls).await?;
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
+        task_scope::detach(conn);
         Ok(Self {
             client,
             conninfo: conninfo.to_string(),
@@ -219,9 +218,7 @@ impl ShadowCatalog {
     /// [`with_transient_retry`].
     async fn reconnect(&mut self) -> Result<()> {
         let (client, conn) = tokio_postgres::connect(&self.conninfo, NoTls).await?;
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
+        task_scope::detach(conn);
         self.client = client;
         self.stats.reconnects += 1;
         Ok(())

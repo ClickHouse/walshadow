@@ -25,6 +25,7 @@ use tokio_postgres::{Client, NoTls};
 use walshadow::bridge::{Bridge, BridgeError};
 use walshadow::pg::{Xid8, socket_conninfo};
 use walshadow::shadow::{BridgeConf, Shadow, ShadowConfig};
+use walshadow::task_scope;
 use walshadow::toast::fetched::FetchedValue;
 
 /// Autovacuum off throughout, so every reclamation in here is one the test
@@ -61,9 +62,7 @@ async fn connect_sql(sh: &Shadow) -> Client {
     let (client, connection) = tokio_postgres::connect(&conninfo, NoTls)
         .await
         .expect("sql connect");
-    tokio::spawn(async move {
-        let _ = connection.await;
-    });
+    task_scope::detach(connection);
     client
 }
 

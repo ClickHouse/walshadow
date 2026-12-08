@@ -56,6 +56,7 @@ pub mod schema;
 pub mod source;
 pub mod source_db;
 pub mod table_rules;
+pub mod task_scope;
 pub mod ticker;
 pub mod toast;
 pub mod toastdb;

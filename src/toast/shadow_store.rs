@@ -440,6 +440,7 @@ impl ToastResolver {
 mod tests {
     use super::*;
     use crate::emitter_config::{EmitterConfig, ToastMode};
+    use crate::task_scope;
     use crate::toast::xid_ceiling::SAMPLE_CAP;
 
     fn fixed(cfg: EmitterConfig) -> Arc<DestEmitter> {
@@ -720,7 +721,7 @@ mod tests {
             applied: Some(applied.watch()),
         };
         let store = ShadowToastStore::late(read).with_replay_poll(Duration::from_secs(600));
-        let waker = tokio::spawn({
+        let waker = task_scope::spawn({
             let applied = applied.clone();
             async move {
                 loop {

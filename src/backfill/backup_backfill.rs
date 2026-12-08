@@ -88,6 +88,7 @@ use crate::mapping::InitialLoadMode;
 use crate::record::{Record, RecordSink, SinkError, WAL_SEG_SIZE, segments_covering_lineage};
 use crate::source::archive;
 use crate::source::timeline::TimelineHistory;
+use crate::task_scope;
 use crate::ticker::Ticker;
 use crate::toast::ToastResolver;
 use crate::xact::xact_buffer::{XactBuffer, XactBufferConfig};
@@ -639,7 +640,7 @@ async fn run_walk(
     // data_dir is never written: PageWalkSink only Taps/Skips
     let data_dir = ctx.scratch_dir.join("void");
     tokio::fs::create_dir_all(&data_dir).await.ok();
-    let gate = tokio::spawn(gate_task(
+    let gate = task_scope::spawn(gate_task(
         walk_rx,
         gated_tx,
         filter.clone(),
@@ -650,7 +651,7 @@ async fn run_walk(
         ctx.stats.clone(),
         barrier.clone(),
     ));
-    let drain = tokio::spawn(bootstrap::drain(
+    let drain = task_scope::spawn(bootstrap::drain(
         gated_rx,
         filter.clone(),
         freeze_routes(
@@ -1697,7 +1698,7 @@ mod tests {
         // Threshold 0: deferred tuples traverse a real spool file
         let tmp = tempfile::tempdir().unwrap();
         let spool_path = tmp.path().join("gate_deferred.bin");
-        let gate = tokio::spawn(gate_task(
+        let gate = task_scope::spawn(gate_task(
             walk_rx,
             gated_tx,
             filter,
@@ -1764,7 +1765,7 @@ mod tests {
         // Threshold 0: discard must unlink the spool file
         let tmp = tempfile::tempdir().unwrap();
         let spool_path = tmp.path().join("gate_deferred.bin");
-        let gate = tokio::spawn(gate_task(
+        let gate = task_scope::spawn(gate_task(
             walk_rx,
             gated_tx,
             filter,
@@ -1831,7 +1832,7 @@ mod tests {
         let (walk_tx, walk_rx) = mpsc::channel(16);
         let (gated_tx, mut gated_rx) = mpsc::channel(16);
         let (walk_ok_tx, walk_ok_rx) = oneshot::channel();
-        let gate = tokio::spawn(gate_task(
+        let gate = task_scope::spawn(gate_task(
             walk_rx,
             gated_tx,
             filter,
@@ -1876,7 +1877,7 @@ mod tests {
         let (walk_tx, walk_rx) = mpsc::channel(16);
         let (gated_tx, _gated_rx) = mpsc::channel(16);
         let (walk_ok_tx, walk_ok_rx) = oneshot::channel();
-        let gate = tokio::spawn(gate_task(
+        let gate = task_scope::spawn(gate_task(
             walk_rx,
             gated_tx,
             filter,

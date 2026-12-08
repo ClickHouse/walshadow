@@ -1053,6 +1053,7 @@ fn put_err(e: ChunkStoreError) -> String {
 
 #[cfg(test)]
 mod tests {
+    use crate::task_scope;
     #[test]
     fn deferred_replay_progress_preserves_other_lanes_on_drop() {
         use super::*;
@@ -1480,7 +1481,7 @@ mod tests {
         drop(tup_tx);
 
         let stats = Arc::new(EmitterStats::default());
-        let drain_task = tokio::spawn(drain(
+        let drain_task = task_scope::spawn(drain(
             tup_rx,
             catalog,
             freeze_routes(&mapping, None, &RowPolicy::default()),
@@ -1532,7 +1533,7 @@ mod tests {
         drop(tup_tx);
 
         let stats = Arc::new(EmitterStats::default());
-        let drain_task = tokio::spawn(drain(
+        let drain_task = task_scope::spawn(drain(
             tup_rx,
             catalog,
             freeze_routes(&mapping, None, &RowPolicy::default()),
@@ -1712,7 +1713,7 @@ mod tests {
 
         let stats = Arc::new(EmitterStats::default());
         let resolver = ToastResolver::disabled().with_stats(stats.clone());
-        let drain_task = tokio::spawn(drain(
+        let drain_task = task_scope::spawn(drain(
             tup_rx,
             catalog,
             freeze_routes(&mapping, None, &RowPolicy::default()),
@@ -1762,7 +1763,7 @@ mod tests {
         let resolver = ToastResolver::with_store(Arc::new(MemChunkStore::new()), stats.clone())
             .with_inline_value_max(4)
             .with_overflow(crate::emitter_config::InlineValueOverflow::Null);
-        let drain_task = tokio::spawn(drain(
+        let drain_task = task_scope::spawn(drain(
             tup_rx,
             catalog,
             freeze_routes(&mapping, None, &RowPolicy::default()),
@@ -1823,7 +1824,7 @@ mod tests {
 
         let stats = Arc::new(EmitterStats::default());
         let store = Arc::new(MemChunkStore::new());
-        let drain_task = tokio::spawn(drain(
+        let drain_task = task_scope::spawn(drain(
             tup_rx,
             catalog,
             freeze_routes(&mapping, None, &RowPolicy::default()),
@@ -1861,7 +1862,7 @@ mod tests {
         store: Arc<GatedStore>,
         put_batch_rows: usize,
         barrier: Option<Arc<WalkBarrier>>,
-    ) -> tokio::task::JoinHandle<Result<BootstrapDrainOutcome, String>> {
+    ) -> tokio_util::task::AbortOnDropHandle<Result<BootstrapDrainOutcome, String>> {
         let mut catalog = CatalogMap::new();
         catalog.insert(rel(16400));
         catalog.insert(toast_rel(16500));
@@ -1873,7 +1874,7 @@ mod tests {
         let stats = Arc::new(EmitterStats::default());
         let resolver =
             ToastResolver::with_store(store, stats.clone()).with_put_batch_rows(put_batch_rows);
-        tokio::spawn(drain(
+        task_scope::spawn(drain(
             tup_rx,
             catalog,
             freeze_routes(&mapping, None, &RowPolicy::default()),
@@ -2368,7 +2369,7 @@ mod tests {
 
         let stats = Arc::new(EmitterStats::default());
         let store = Arc::new(MemChunkStore::new());
-        let drain_task = tokio::spawn(drain(
+        let drain_task = task_scope::spawn(drain(
             tup_rx,
             catalog,
             freeze_routes(&mapping, None, &RowPolicy::default()),
@@ -2490,7 +2491,7 @@ mod tests {
         drop(tup_tx);
 
         let stats = Arc::new(EmitterStats::default());
-        let drain_task = tokio::spawn(drain(
+        let drain_task = task_scope::spawn(drain(
             tup_rx,
             catalog,
             freeze_routes(&mapping, None, &RowPolicy::default()),
@@ -2563,7 +2564,7 @@ mod tests {
         let stats = Arc::new(EmitterStats::default());
         let resolver = ToastResolver::with_store(Arc::new(MemChunkStore::new()), stats.clone())
             .with_budget(crate::budget::MemoryBudget::new(2 << 20));
-        let drain_task = tokio::spawn(drain(
+        let drain_task = task_scope::spawn(drain(
             tup_rx,
             catalog,
             freeze_routes(&mapping, None, &RowPolicy::default()),
@@ -2822,7 +2823,7 @@ mod tests {
         drop(tup_tx);
 
         let stats = Arc::new(EmitterStats::default());
-        let drain_task = tokio::spawn(drain(
+        let drain_task = task_scope::spawn(drain(
             tup_rx,
             catalog,
             freeze_routes(&mapping, None, &RowPolicy::default()),

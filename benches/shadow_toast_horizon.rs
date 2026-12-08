@@ -113,18 +113,18 @@ fn churn(o: &Opts, pin: bool) {
             &(u64::from(ROWS) + 2 * txns).to_string(),
             Duration::from_secs(60),
         )?;
-        let superseded = rig.superseded()?;
+        let lost = rig.lost()?;
         ages.sort_unstable();
         let p50 = ages.get(ages.len() / 2).copied().unwrap_or(0);
         let max = ages.last().copied().unwrap_or(0);
         eprintln!(
             "pin={pin} read_ahead={} xacts={txns} xid/s={} pin_age_xids p50={p50} max={max} \
-             slot_wal_max={wal_max} toast_dead_after_vacuum={toast_dead} superseded={superseded}",
+             slot_wal_max={wal_max} toast_dead_after_vacuum={toast_dead} lost={lost}",
             o.read_ahead,
             txns / u64::from(o.secs),
         );
         report_metrics(&rig, o.metrics)?;
-        ensure!(!pin || superseded == 0, "pinned values lost: {superseded}");
+        ensure!(!pin || lost == 0, "pinned values lost: {lost}");
         Ok(())
     })();
     fx::finish_daemon(guard, &rig.daemon, result);
@@ -182,11 +182,11 @@ fn drain(o: &Opts, txns: u32) {
         let (start, at_start) = first.context("no rows drained")?;
         eprintln!(
             "drain read_ahead={} rows={want} wal_mb={} secs={secs:.2} start={start:.2} \
-             steady_rows/s={:.0} superseded={}",
+             steady_rows/s={:.0} lost={}",
             o.read_ahead,
             wal >> 20,
             (want - at_start) as f64 / (secs - start),
-            rig.superseded()?,
+            rig.lost()?,
         );
         report_metrics(&rig, o.metrics)
     })();

@@ -10,6 +10,8 @@ use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{UnixListener, UnixStream};
+use tokio_util::task::AbortOnDropHandle;
+use walshadow::task_scope;
 
 /// Armed faults. Counters fire once per replication connection reaching that
 /// step, each needle in `drop_query` once
@@ -33,13 +35,7 @@ pub struct SourceProxy {
     pub dir: PathBuf,
     faults: Arc<Mutex<Faults>>,
     upstream: Arc<Mutex<PathBuf>>,
-    accept: tokio::task::JoinHandle<()>,
-}
-
-impl Drop for SourceProxy {
-    fn drop(&mut self) {
-        self.accept.abort();
-    }
+    _accept: AbortOnDropHandle<()>,
 }
 
 impl SourceProxy {
@@ -52,17 +48,17 @@ impl SourceProxy {
         let upstream = Arc::new(Mutex::new(upstream_dir.join(&socket)));
         let faults = Arc::new(Mutex::new(Faults::default()));
         let (shared, route) = (faults.clone(), upstream.clone());
-        let accept = tokio::spawn(async move {
+        let accept = task_scope::spawn(async move {
             while let Ok((client, _)) = listener.accept().await {
                 let to = route.lock().unwrap().clone();
-                tokio::spawn(relay(client, to, shared.clone()));
+                task_scope::detach(relay(client, to, shared.clone()));
             }
         });
         Self {
             dir: dir.to_path_buf(),
             faults,
             upstream,
-            accept,
+            _accept: accept,
         }
     }
 

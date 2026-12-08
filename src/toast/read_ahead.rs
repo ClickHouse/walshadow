@@ -13,6 +13,7 @@ use crate::budget::{MemoryBudget, MemoryPermit};
 use crate::decode::datum::{Datum, ToastPointer};
 use crate::decode::heap_decoder::VARLENA_EXTSIZE_MASK;
 
+use crate::task_scope;
 pub const AHEAD_READS: usize = crate::ops::bridge::MAX_BRIDGE_WORKERS;
 pub const AHEAD_QUEUE: usize = 4096;
 pub const AHEAD_BATCHED_READS: usize = 1024;
@@ -132,7 +133,8 @@ impl PendingReads {
         let read = read(permit, started.clone());
         let running = self.running.clone();
         let lazy = self.lazy;
-        let task = self.runtime.spawn({
+        let _runtime = self.runtime.enter();
+        let task = task_scope::spawn({
             let started = started.clone();
             async move {
                 let _queued = queued;
@@ -148,11 +150,7 @@ impl PendingReads {
             Entry {
                 db,
                 p: *p,
-                read: Pending {
-                    lsn,
-                    started,
-                    task: AbortOnDropHandle::new(task),
-                },
+                read: Pending { lsn, started, task },
             },
         );
     }

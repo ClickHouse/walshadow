@@ -361,6 +361,7 @@ impl<K> Gate<K> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::task_scope;
 
     #[test]
     fn only_rebase_lowers_a_cell() {
@@ -414,7 +415,7 @@ mod tests {
         let gate = m.watch();
         m.bump();
         assert_eq!(gate.advance(Pos::ZERO).await.expect("moved"), 1);
-        let waiting = tokio::spawn({
+        let waiting = task_scope::spawn({
             let gate = gate.clone();
             async move { gate.advance(Pos::new(1)).await }
         });

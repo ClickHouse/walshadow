@@ -1,0 +1,5 @@
+disallowed-methods = [
+    { path = "tokio::task::spawn", reason = "use task_scope::{spawn, detach} or TaskScope, a dropped JoinHandle leaves task running" },
+    { path = "tokio::runtime::Handle::spawn", reason = "enter runtime and use task_scope::spawn" },
+    { path = "tokio::runtime::Runtime::spawn", reason = "enter runtime and use task_scope::spawn" },
+]

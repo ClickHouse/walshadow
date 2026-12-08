@@ -32,6 +32,7 @@ use walshadow::mapping::{ColumnMapping, TableMapping, TableTarget};
 use walshadow::preflight::{Inputs, PreflightError};
 use walshadow::schema::RelName;
 use walshadow::shadow::{Shadow, ShadowConfig};
+use walshadow::task_scope;
 
 fn make_pg(tmp: &tempfile::TempDir, name: &str, port: u16) -> Shadow {
     let mut cfg = ShadowConfig::new(
@@ -71,9 +72,7 @@ async fn connect_sql(socket: &std::path::Path, port: u16) -> Result<tokio_postgr
         port,
     );
     let (client, conn) = tokio_postgres::connect(&conninfo, tokio_postgres::NoTls).await?;
-    tokio::spawn(async move {
-        let _ = conn.await;
-    });
+    task_scope::detach(conn);
     Ok(client)
 }
 

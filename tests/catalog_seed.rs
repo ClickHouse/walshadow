@@ -25,6 +25,7 @@ use walrus::pg::walparser::RelFileNode;
 use walshadow::catalog_tracker::{CatalogTracker, PG_CLASS_OID};
 use walshadow::pg::socket_conninfo;
 use walshadow::shadow::{Shadow, ShadowConfig};
+use walshadow::task_scope;
 
 fn local(db_node: u32, rel_node: u32) -> RelFileNode {
     RelFileNode {
@@ -86,9 +87,7 @@ async fn connect(sh: &Shadow) -> tokio_postgres::Client {
     let (client, conn) = tokio_postgres::connect(&conninfo, NoTls)
         .await
         .expect("connect");
-    tokio::spawn(async move {
-        let _ = conn.await;
-    });
+    task_scope::detach(conn);
     client
 }
 

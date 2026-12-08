@@ -56,6 +56,7 @@ mod tests {
     use tokio::net::{TcpListener, TcpStream};
     use tokio::sync::mpsc;
 
+    use walshadow_bench::task_scope::detach;
     use walshadow_bench::{
         Bench, ChHttp, Destination, Summary, Throughput, wait_dest_empty, wait_visible,
     };
@@ -342,7 +343,7 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let (tx, rx) = mpsc::unbounded_channel();
 
-        tokio::spawn(async move {
+        detach(async move {
             for response in responses {
                 let Ok((mut socket, _peer)) = listener.accept().await else {
                     return;

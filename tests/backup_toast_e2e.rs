@@ -23,6 +23,7 @@ use walshadow::mapping::{
 };
 use walshadow::schema::{RelDescriptor, RelName};
 use walshadow::shadow::Shadow;
+use walshadow::task_scope;
 use walshadow::timeline::TimelineHistory;
 use walshadow::visibility_pending::PendingLedger;
 
@@ -249,6 +250,7 @@ async fn object_store_pass_resolves_deferred_toast_referrers() {
                 .await
                 .unwrap()
                 .shared(),
+            walshadow::task_scope::TaskScope::default(),
         )
         .await
         .unwrap(),
@@ -510,7 +512,7 @@ async fn object_store_pass_resumes_from_its_checkpoint() {
     });
     let ctx = passes.ctx(throttled, fresh.clone());
     let reqs = passes.reqs.clone();
-    let pass = tokio::spawn(async move {
+    let pass = task_scope::spawn(async move {
         walshadow::backup_backfill::run_pass(&ctx, InitialLoadMode::ObjectStore, &reqs).await
     });
     let pump = stats.backfill_backup_pump.clone();

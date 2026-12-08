@@ -200,6 +200,7 @@ impl ChunkStore for MigratingStore {
 mod tests {
     use super::*;
     use crate::emitter_config::EmitterConfig;
+    use crate::task_scope;
     use crate::toast::MemChunkStore;
     use crate::toastdb::tests::source;
     use bytes::Bytes;
@@ -412,7 +413,7 @@ mod tests {
         db.urgent_puts
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let seed = db.seeding();
-        let put = tokio::spawn(async move { seed.put(&[birth(0, 1, 10)]).await });
+        let put = task_scope::spawn(async move { seed.put(&[birth(0, 1, 10)]).await });
         db.put(&[birth(1, 2, 20)]).await.unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         assert_eq!(

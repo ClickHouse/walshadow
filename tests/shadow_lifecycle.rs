@@ -25,8 +25,9 @@ use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use tokio_util::sync::CancellationToken;
 use walrus::pg::wal::segment::is_wal_filename;
-use walshadow::shadow::{ResumeOutcome, Shadow, ShadowConfig, SourceGucFloor};
+use walshadow::shadow::{ResumeOutcome, Shadow, ShadowConfig, ShadowError, SourceGucFloor};
 
 fn make_shadow(tmp: &tempfile::TempDir, port: u16) -> Shadow {
     let mut cfg = ShadowConfig::new(tmp.path().join("data"), tmp.path().join("filtered"));
@@ -102,9 +103,10 @@ fn standby_mode_lifecycle() {
     // boots cleanly into recovery.
     shadow.write_standby_signal().expect("standby signal");
     shadow
-        .start_with_floor_retry(Some(
-            "host=/dev/null port=1 user=walshadow application_name=test",
-        ))
+        .start_with_floor_retry(
+            Some("host=/dev/null port=1 user=walshadow application_name=test"),
+            &CancellationToken::new(),
+        )
         .expect("start (standby)");
     let started = scopeguard_stop(&shadow);
 
@@ -133,6 +135,37 @@ fn standby_mode_lifecycle() {
     assert_eq!(h.pg_proc_relname, "pg_proc");
 
     drop(started);
+}
+
+/// Cancel ends wait on a start whose recovery waits on `restore_command`, as
+/// teardown during a slow archive fetch does
+#[test]
+fn cancelled_start_leaves_postmaster_blocked_in_restore() {
+    if !pg_available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let shadow = make_shadow(&tmp, ports::PG_SHADOW_PORT);
+    shadow.initdb().expect("initdb");
+    shadow.write_standby_signal().expect("standby signal");
+    // `recovery_target_timeline = 'latest'` probes next timeline history
+    // before consistency, and `cp` from a writerless FIFO never returns
+    let fifo = tmp.path().join("filtered/00000002.history");
+    let status = Command::new("mkfifo").arg(&fifo).status().expect("mkfifo");
+    assert!(status.success());
+    let cancel = CancellationToken::new();
+    let res = std::thread::scope(|scope| {
+        let start = scope.spawn(|| shadow.start_with_floor_retry(None, &cancel));
+        wait_for("postmaster up", Duration::from_secs(15), || {
+            shadow.is_running().unwrap().then_some(())
+        });
+        cancel.cancel();
+        start.join().unwrap()
+    });
+    assert!(matches!(res, Err(ShadowError::Cancelled)), "{res:?}");
+    assert!(shadow.is_running().unwrap());
+    shadow.stop().expect("fast stop ends restore wait");
+    assert!(!shadow.is_running().unwrap());
 }
 
 #[test]
@@ -225,7 +258,7 @@ fn guc_floor_pause_resumes_then_restarts() {
     copy_tree(&pre_raise, &data);
     shadow.write_standby_signal().expect("standby signal");
     shadow
-        .start_with_floor_retry(None)
+        .start_with_floor_retry(None, &CancellationToken::new())
         .expect("start (standby)");
     let started = scopeguard_stop(&shadow);
 
@@ -251,7 +284,7 @@ fn guc_floor_pause_resumes_then_restarts() {
     });
     shadow.clear_stale_pid().expect("clear stale pid");
     shadow
-        .start_with_floor_retry(None)
+        .start_with_floor_retry(None, &CancellationToken::new())
         .expect("restart on raised floor");
     let conf = std::fs::read_to_string(data.join("postgresql.conf")).unwrap();
     assert!(

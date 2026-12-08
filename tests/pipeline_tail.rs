@@ -12,6 +12,7 @@ use walshadow::emit::stats::EmitterStats;
 use walshadow::emitter_config::{EmitterConfig, InstanceConfig};
 use walshadow::pipeline::tail;
 use walshadow::pos::{EmitterAck, Monotone};
+use walshadow::task_scope;
 
 fn emitter(port: u16) -> EmitterConfig {
     EmitterConfig {
@@ -115,7 +116,7 @@ async fn tail_finish_fatal_during_drain() {
     // Flush has no rows so it acks immediately; finish then parks on the
     // durability drain (watermark never reaches u64::MAX). Trip fatal there.
     let f = fatal.clone();
-    tokio::spawn(async move {
+    task_scope::detach(async move {
         tokio::time::sleep(Duration::from_millis(150)).await;
         f.set("drain boom".into());
     });

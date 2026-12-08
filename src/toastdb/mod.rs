@@ -1479,6 +1479,7 @@ pub fn open_configured(toast: &ToastSettings) -> Result<Option<ToastDb>, ChunkSt
 mod tests {
     use super::*;
     use crate::pos::{Durable, Monotone, Pos};
+    use crate::task_scope;
     use crate::toast::MemChunkStore;
     use std::os::unix::fs::FileExt;
 
@@ -2181,7 +2182,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = ToastDb::open(dir.path()).unwrap();
         let floor = Monotone::<Floor>::new(Pos::new(5));
-        let task = tokio::spawn(db.clone().release_on(floor.watch()));
+        let task = task_scope::spawn(db.clone().release_on(floor.watch()));
         floor.publish(Durable::new(Pos::new(20)));
         let retained = || db.meta.read().unwrap().retained;
         while retained() != 20 {
@@ -2372,7 +2373,7 @@ mod tests {
 
         // Recording floor 4 confirms the failed deletion at floor 3 returned.
         let floor = Monotone::<Floor>::new(Pos::new(2));
-        let task = tokio::spawn(db.clone().release_on(floor.watch()));
+        let task = task_scope::spawn(db.clone().release_on(floor.watch()));
         let retained = || db.meta.read().unwrap().retained;
         for at in [3, 4] {
             floor.publish(Durable::new(Pos::new(at)));
