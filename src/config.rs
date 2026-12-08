@@ -70,6 +70,8 @@ pub struct ResolvedConfig {
     pub flush_timeout: Duration,
     /// CH client retry budget (live: inserter reads per attempt loop)
     pub retry_max_attempts: u32,
+    /// Let new streaming INSERTs succeed if a materialized view fails (live)
+    pub materialized_views_ignore_errors: bool,
     /// CH connection (live: inserter + DDL applicator reconnect on change)
     pub conn: InstanceConfig,
     /// Wire compression (live: resolvers seal later batches in it)
@@ -98,6 +100,7 @@ impl ResolvedConfig {
             && cfg.conn == self.conn
             && cfg.compression == self.compression
             && cfg.retry.max_attempts == self.retry_max_attempts
+            && cfg.materialized_views_ignore_errors == self.materialized_views_ignore_errors
     }
 
     fn overlay_dest(&self, base: &EmitterConfig) -> EmitterConfig {
@@ -105,6 +108,7 @@ impl ResolvedConfig {
             instances: self.instances.clone(),
             conn: self.conn.clone(),
             compression: self.compression,
+            materialized_views_ignore_errors: self.materialized_views_ignore_errors,
             ..base.clone()
         };
         out.retry.max_attempts = self.retry_max_attempts;
@@ -701,6 +705,7 @@ impl ConfigResolver {
             byte_budget: base.byte_budget,
             flush_timeout: base.flush_timeout,
             retry_max_attempts: base.retry.max_attempts,
+            materialized_views_ignore_errors: base.materialized_views_ignore_errors,
             conn: base.conn.clone(),
             compression: base.compression,
             source: base.source.clone(),
@@ -2575,11 +2580,13 @@ mod tests {
                 secure: true,
                 ..Default::default()
             },
+            materialized_views_ignore_errors: true,
             ..ResolvedConfig::default()
         };
 
         let out = live.overlay_dest(&boot);
         assert_eq!(out.conn.host, "ch-b");
+        assert!(out.materialized_views_ignore_errors);
         assert_eq!(out.conn.port, 9440);
         assert!(out.conn.secure);
         assert_eq!(out.row_budget, boot.row_budget);

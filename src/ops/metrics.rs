@@ -263,6 +263,8 @@ snapshot! {
         rows_inserted_by_table: Vec<(String, String, u64)>,
         cells_inserted_by_type: Vec<(String, &'static str, u64)>,
         skipped_records_by_rel: Vec<SkippedRel>,
+        /// Ongoing INSERT failures for status and `walshadow_insert_failing_seconds`
+        insert_failures: Vec<InsertFailureRow>,
         /// `(worker, state, seconds)` for every serial worker, rendered
         /// `walshadow_worker_seconds_total{worker,state}`
         worker_seconds: Vec<(&'static str, WorkerState, f64)>,
@@ -600,6 +602,19 @@ pub struct SkippedRel {
     pub op: &'static str,
     pub reason: &'static str,
     pub records: u64,
+}
+
+/// An ongoing INSERT failure with its source database name
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InsertFailureRow {
+    pub database: String,
+    pub table: crate::schema::RelName,
+    pub instance: Option<String>,
+    pub code: i32,
+    pub message: String,
+    /// When the failure started, in Unix seconds
+    pub since: u64,
+    pub seconds: u64,
 }
 
 /// Declares [`DbSeries`] and the families a scrape renders off it, one
@@ -962,6 +977,25 @@ fn encode_snapshot(snap: &MetricsSnapshot, enc: &mut DescriptorEncoder<'_>) -> f
         }),
     )?;
 
+    let mut failing = BTreeMap::<(&str, String), u64>::new();
+    for f in &snap.insert_failures {
+        let seconds = failing
+            .entry((f.database.as_str(), f.code.to_string()))
+            .or_default();
+        *seconds = (*seconds).max(f.seconds);
+    }
+    let mut family = declare(
+        enc,
+        "walshadow_insert_failing_seconds",
+        "Seconds since the oldest current INSERT failure, grouped by source database and ClickHouse error code. Code 0 means ClickHouse reported no error code.",
+        MetricType::Gauge,
+    )?;
+    for ((database, code), seconds) in &failing {
+        family
+            .encode_family(&[("database", *database), ("code", code.as_str())])?
+            .encode_gauge(seconds)?;
+    }
+
     gauge(
         enc,
         "walshadow_crossing_wedged",
@@ -1245,10 +1279,19 @@ mod tests {
             cells_inserted_by_type: vec![(huge.clone(), "local", 9)],
             skipped_records_by_rel: vec![SkippedRel {
                 database: "app".into(),
-                rel_node: huge,
+                rel_node: huge.clone(),
                 op: "update",
                 reason: "not_covered",
                 records: 3,
+            }],
+            insert_failures: vec![InsertFailureRow {
+                database: huge,
+                table: crate::schema::RelName::new("public", "orders"),
+                instance: None,
+                code: 72,
+                message: String::new(),
+                since: 0,
+                seconds: 1,
             }],
             by_database: vec![DbSeries {
                 database: "app".into(),
@@ -1429,6 +1472,34 @@ mod tests {
             "walshadow_cells_inserted_total{type=\"Decimal(38, 9)\",encoding=\"oracle\"} 7",
             "walshadow_table_rows_inserted_total{database=\"app\",table=\"public.orders\"} 4096",
             "walshadow_decoder_skipped_records_total{database=\"app\",rel_node=\"16400\",op=\"update\",reason=\"not_covered\"} 3",
+        ] {
+            assert!(body.contains(want), "{want} missing from {body}");
+        }
+    }
+
+    /// Report the oldest failure when several tables have the same error code
+    #[test]
+    fn render_reports_longest_insert_failure_per_code() {
+        let failure = |name: &str, code, seconds| InsertFailureRow {
+            database: "app".into(),
+            table: crate::schema::RelName::new("public", name),
+            instance: None,
+            code,
+            message: String::new(),
+            since: 0,
+            seconds,
+        };
+        let body = render(MetricsSnapshot {
+            insert_failures: vec![
+                failure("orders", 72, 40),
+                failure("audit", 72, 90),
+                failure("lines", 0, 5),
+            ],
+            ..MetricsSnapshot::default()
+        });
+        for want in [
+            "walshadow_insert_failing_seconds{database=\"app\",code=\"72\"} 90\n",
+            "walshadow_insert_failing_seconds{database=\"app\",code=\"0\"} 5\n",
         ] {
             assert!(body.contains(want), "{want} missing from {body}");
         }

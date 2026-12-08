@@ -2548,6 +2548,7 @@ async fn session_body(
         }
     };
     drop(path);
+    pipeline_handle.stop_retrying();
     tracing::info!(
         target: "walshadow",
         reason = shutdown_reason,

@@ -1,6 +1,11 @@
 //! Operator-visible counters shared across emit, backfill, and TOAST paths
 
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
+
+use crate::ch::EmitterError;
+use crate::schema::TableKey;
 
 /// Values-per-fetch buckets: 1 doubling to 256, where one means no batching
 /// and the top is past a typical deferred-resolution batch
@@ -170,6 +175,85 @@ crate::atomic_stats! {
         /// seal workspace), open batch slabs
         pub output_resident_bytes: Arc<std::sync::atomic::AtomicU64>,
         pub batcher_open_bytes,
+        pub insert_failures: InsertFailures,
+    }
+}
+
+/// An INSERT that keeps failing
+#[derive(Debug, Clone, PartialEq)]
+pub struct InsertFailure {
+    pub table: TableKey,
+    pub instance: Option<String>,
+    /// ClickHouse error code, or 0 if none was reported
+    pub code: i32,
+    pub message: String,
+    pub since: SystemTime,
+}
+
+/// Track each worker's failure until its batch succeeds
+#[derive(Debug, Default)]
+pub struct InsertFailures(Mutex<BTreeMap<usize, InsertFailure>>);
+
+impl InsertFailures {
+    /// Update the error and keep the start time for the same table and instance
+    pub fn fail(
+        &self,
+        inserter: usize,
+        table: &TableKey,
+        instance: Option<&str>,
+        error: &EmitterError,
+    ) {
+        let mut failures = self.0.lock().expect("insert failures poisoned");
+        let since = failures
+            .get(&inserter)
+            .filter(|f| f.table == *table && f.instance.as_deref() == instance)
+            .map(|f| f.since);
+        if since.is_none() {
+            tracing::warn!(
+                target: "walshadow::pipeline",
+                table = %table.rel,
+                instance = instance.unwrap_or("default"),
+                error = %error,
+                "Retrying failed ClickHouse INSERT",
+            );
+        }
+        failures.insert(
+            inserter,
+            InsertFailure {
+                table: table.clone(),
+                instance: instance.map(str::to_owned),
+                code: error.server_code(),
+                message: error.to_string(),
+                since: since.unwrap_or_else(SystemTime::now),
+            },
+        );
+    }
+
+    pub fn clear(&self, inserter: usize) {
+        self.0
+            .lock()
+            .expect("insert failures poisoned")
+            .remove(&inserter);
+    }
+
+    /// Show the oldest failure for each source table and destination instance.
+    /// List oldest failures first
+    pub fn snapshot(&self) -> Vec<InsertFailure> {
+        let failures = self.0.lock().expect("insert failures poisoned");
+        let mut by_target: BTreeMap<(&TableKey, &Option<String>), &InsertFailure> = BTreeMap::new();
+        for f in failures.values() {
+            by_target
+                .entry((&f.table, &f.instance))
+                .and_modify(|kept| {
+                    if f.since < kept.since {
+                        *kept = f;
+                    }
+                })
+                .or_insert(f);
+        }
+        let mut out: Vec<_> = by_target.into_values().cloned().collect();
+        out.sort_by_key(|f| f.since);
+        out
     }
 }
 
@@ -199,5 +283,48 @@ crate::atomic_stats! {
         /// Blocked on a free tuple-channel slot: the bootstrap
         /// backpressure point, so this is emitter drain time seen by the walk
         pub channel_block_nanos,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::schema::RelName;
+
+    /// Keep the start time across retries and report the oldest failure
+    /// when several workers retry the same target
+    #[test]
+    fn insert_failures_keep_start_per_target() {
+        let failures = InsertFailures::default();
+        let orders = TableKey::new(5, RelName::new("public", "orders"));
+        let audit = TableKey::new(5, RelName::new("public", "audit"));
+        let refused = |code| EmitterError::ServerException {
+            code,
+            message: "while pushing to view".into(),
+        };
+        failures.fail(0, &orders, None, &refused(72));
+        let [first] = &failures.snapshot()[..] else {
+            panic!()
+        };
+        failures.fail(0, &orders, None, &refused(6));
+        failures.fail(1, &orders, None, &refused(72));
+        let [merged] = &failures.snapshot()[..] else {
+            panic!()
+        };
+        assert_eq!((merged.since, merged.code), (first.since, 6));
+        assert_eq!(
+            merged.message,
+            "CH server exception 6: while pushing to view"
+        );
+
+        failures.fail(0, &orders, Some("east"), &refused(72));
+        failures.fail(1, &audit, None, &std::io::Error::other("reset").into());
+        let snap = failures.snapshot();
+        assert_eq!(snap.len(), 2);
+        assert!(snap.iter().all(|f| f.since >= first.since));
+        assert!(snap.iter().any(|f| f.table == audit && f.code == 0));
+        failures.clear(0);
+        failures.clear(1);
+        assert_eq!(failures.snapshot(), []);
     }
 }

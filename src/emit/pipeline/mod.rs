@@ -105,6 +105,11 @@ pub struct PipelineHandle {
 }
 
 impl PipelineHandle {
+    /// Apply the retry limit to failing INSERTs during shutdown
+    pub fn stop_retrying(&self) {
+        self.tail.stop_retrying();
+    }
+
     /// Await the drain cascade: batcher flushes-all + exits → inserters drain
     /// to `EndOfStream` + exit → ack collector exits. Surfaces any fatal
     /// error.
