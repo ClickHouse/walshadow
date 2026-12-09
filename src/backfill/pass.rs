@@ -19,6 +19,9 @@ use crate::source::timeline::TimelineHistory;
 pub struct PassContext {
     pub pg: PgConfig,
     pub dest: Arc<crate::config::DestEmitter>,
+    pub insert_gate: Arc<crate::ch::InsertGate>,
+    /// Live pipeline's local TOAST store
+    pub toastdb: Option<crate::toastdb::ToastDb>,
     /// Routing for this pass's rows; staging targets while a pass is
     /// unpublished
     pub mapping: MappingHandle,

@@ -3779,9 +3779,7 @@ mod tests {
 
     #[test]
     fn txn_span_registry_full_lifecycle() {
-        let _g = crate::ops::trace::SAMPLE_TEST_GUARD.blocking_lock();
-        crate::ops::trace::set_sample_ratio(1.0);
-        let reg = TxnSpanRegistry::new();
+        let reg = TxnSpanRegistry::new(1.0);
 
         reg.open(0, 1);
         reg.note_shipped(0);
@@ -3984,9 +3982,7 @@ mod tests {
     /// Sampled xact opens its own span off the registry; abort prunes it
     #[tokio::test(flavor = "current_thread")]
     async fn abort_prunes_sampled_xact_span() {
-        let _g = crate::ops::trace::SAMPLE_TEST_GUARD.lock().await;
-        crate::ops::trace::set_sample_ratio(1.0);
-        let reg = TxnSpanRegistry::new();
+        let reg = TxnSpanRegistry::new(1.0);
         reg.open(7, 100);
         let tmp = tempdir().unwrap();
         let mut b = XactBuffer::new(cfg(tmp.path().to_path_buf()))
@@ -7322,8 +7318,6 @@ mod tests {
     async fn sink_decodes_under_span_and_drops_uninterpretable_config() {
         use crate::catalog::desc_log::{BatchRecord, LogValue};
         use crate::decode::heap_decoder::XLOG_HEAP_INSERT;
-        let _g = crate::ops::trace::SAMPLE_TEST_GUARD.lock().await;
-        crate::ops::trace::set_sample_ratio(1.0);
         let live = int4_descriptor(16530);
         let mut config = (*int4_descriptor(16531)).clone();
         config.rel_name =
@@ -7345,7 +7339,7 @@ mod tests {
         let buffer = Arc::new(Mutex::new(
             XactBuffer::new(cfg(spill_dir.path().to_path_buf())).unwrap(),
         ));
-        let reg = TxnSpanRegistry::new();
+        let reg = TxnSpanRegistry::new(1.0);
         reg.open(7, 0x200);
         reg.note_shipped(7);
         assert!(reg.note_popped(7));

@@ -302,6 +302,7 @@ async fn session_body(
 ) -> Result<()> {
     // Clone the Arc-backed registry so the body's `&metrics` uses are unchanged.
     let metrics = metrics.clone();
+    let stages = metrics.stages();
     let mut tasks = SessionTasks::default();
     let sighup = futures::stream::poll_fn(move |cx| sighup.poll_recv(cx));
     tasks.spawn("sighup reload", sighup_reload(sighup, reloader.clone()));
@@ -363,6 +364,7 @@ async fn session_body(
         .transpose()
         .context("open toastdb")?
         .flatten();
+    let insert_gate = Arc::new(walshadow::ch::InsertGate::default());
     // A migration fills the store without serving reads from it
     let toastdb_serves = ch_config
         .as_ref()
@@ -442,6 +444,8 @@ async fn session_body(
                 &bootstrap_plan,
                 attempt.clone(),
                 ch_config.clone(),
+                toastdb.clone(),
+                insert_gate.clone(),
                 BootstrapObservers {
                     metrics: &metrics,
                     emitter_stats: emitter_stats.clone(),
@@ -480,7 +484,8 @@ async fn session_body(
             );
             or_signal(
                 shutdown,
-                walshadow::ops::stages::SHADOW_REPLAY
+                stages
+                    .shadow_replay
                     .measure(owned.start(bootstrap_end_lsn, args.keep_shadow_running)),
             )
             .await?;
@@ -963,7 +968,7 @@ async fn session_body(
     // Txn-span registry, shared by pump + decoder + buffer; `Some` only with OTLP on
     let span_registry = (args.otlp_endpoint.is_some()
         || std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT").is_ok())
-    .then(TxnSpanRegistry::new);
+    .then(|| TxnSpanRegistry::new(args.trace_sample_ratio));
     let mut xact_buffer = XactBuffer::new(xact_buf_cfg)
         .context("initialize transaction buffer and scratch directory")?;
     if let Some(reg) = &span_registry {
@@ -1251,6 +1256,9 @@ async fn session_body(
                 pending_rows: &pending_rows,
                 tasks: &mut tasks,
                 backfills,
+                toastdb: toastdb.as_ref(),
+                insert_gate: &insert_gate,
+                stages: &stages,
             })
             .await
             .context(format!("wire source database {}", conn.name))?;
@@ -1309,6 +1317,8 @@ async fn session_body(
             pending_rows,
             resume_floor: resume_floor.clone(),
             budget: Some(pipeline_budget),
+            toastdb: toastdb.clone(),
+            insert_gate: insert_gate.clone(),
         }
     } else {
         // Metrics-only (no CH): the identical pipeline with a null tail —
@@ -1355,6 +1365,8 @@ async fn session_body(
             pending_rows: walshadow::visibility_pending::PendingLedger::empty().shared(),
             resume_floor: resume_floor.clone(),
             budget: None,
+            toastdb: None,
+            insert_gate: insert_gate.clone(),
         }
     };
 
@@ -2446,6 +2458,7 @@ async fn session_body(
             &boundary_hold_stats,
             metrics_dbs.iter().map(DbMetricSources::series).collect(),
             StageCounters {
+                stages: &stages,
                 emitter: emitter_stats,
                 db_name: &|oid| {
                     db_conns

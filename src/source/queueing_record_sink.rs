@@ -1012,9 +1012,7 @@ mod tests {
 
     #[tokio::test]
     async fn sampled_xact_opens_txn_span() {
-        let _g = crate::ops::trace::SAMPLE_TEST_GUARD.lock().await;
-        crate::ops::trace::set_sample_ratio(1.0);
-        let reg = TxnSpanRegistry::new();
+        let reg = TxnSpanRegistry::new(1.0);
         let mut r = synth(1);
         r.parsed.header.xact_id = 7;
         reg.open(7, r.source_lsn);

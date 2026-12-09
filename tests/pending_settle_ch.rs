@@ -243,6 +243,7 @@ async fn ship_discards_unmapped_rows_and_names_failed_rebuild() {
                 spool,
                 &live,
                 dest,
+                Arc::default(),
                 Arc::new(EmitterStats::default()),
                 ToastResolver::disabled(),
                 None,

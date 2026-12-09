@@ -79,7 +79,7 @@ fn main() -> Result<()> {
         let rest = std::iter::once(format!("{} init", argv[0])).chain(argv.into_iter().skip(2));
         let opts = InitArgs::parse_from(rest).into_opts();
         return runtime(None)?.block_on(async {
-            init_tracing(None);
+            init_tracing(None, None);
             walshadow::init::run(opts).await
         });
     }
@@ -96,14 +96,14 @@ fn runtime(workers: Option<NonZeroUsize>) -> std::io::Result<tokio::runtime::Run
 }
 
 async fn daemon(args: Args) -> Result<()> {
-    walshadow::trace::set_sample_ratio(args.trace_sample_ratio);
     // `--otlp-endpoint` wins; otherwise honor the conventional env var.
     let otlp_endpoint = args
         .otlp_endpoint
         .clone()
         .or_else(|| std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT").ok());
-    let tracer_provider = init_tracing(otlp_endpoint.as_deref());
-    let result = run(args).await;
+    let metrics = MetricsRegistry::new();
+    let tracer_provider = init_tracing(otlp_endpoint.as_deref(), Some(metrics.log_events()));
+    let result = run(args, metrics).await;
     // The batch span processor lives on a background thread, so a bare
     // process exit drops whatever it hasn't flushed. Drain it before we
     // return (best-effort — a failed flush must not mask `run`'s result).
@@ -153,7 +153,7 @@ async fn run_ctl(socket: &Path, cmd: walshadow::ctl::Command) -> Result<()> {
 /// Process-lifetime entry: bind metrics + control socket + SIGHUP, then stream
 /// one session. Every reconfigure (socket / SIGHUP) is a live reload — no
 /// restart. SIGINT/SIGTERM break the pump loop and drain gracefully.
-async fn run(mut args: Args) -> Result<()> {
+async fn run(mut args: Args, metrics: MetricsRegistry) -> Result<()> {
     use walshadow::control::{Reloader, SharedCtx};
 
     args.url_base = url_base(&args)?;
@@ -165,7 +165,6 @@ async fn run(mut args: Args) -> Result<()> {
         .context("install SIGHUP")?;
     let shutdown = spawn_shutdown_signals()?;
 
-    let metrics = MetricsRegistry::new();
     let reloader = Arc::new(Reloader::default());
 
     let _metrics_server = if let Some(addr) = args.metrics_bind {

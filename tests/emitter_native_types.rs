@@ -166,6 +166,7 @@ async fn native_numeric_time_timetz_round_trip() {
     let fatal = Fatal::new();
     let (msg_tx, ack, tail_parts) = tail::spawn(
         walshadow::config::DestEmitter::new(std::sync::Arc::new(cfg), None),
+        Arc::default(),
         1,
         stats,
         emitter_ack,

@@ -86,6 +86,7 @@ use crate::backfill::tuple::{BackfillTuple, TupleData};
 use crate::backfill::tuple::{CopyRow, WireKind, wire_kind};
 use crate::backfill::visibility_pending::{self, SharedPendingLedger};
 use crate::catalog::shadow_catalog::ShadowCatalog;
+use crate::ch::InsertGate;
 use crate::config::{DestEmitter, ResolvedConfig};
 use crate::emit::pipeline::bootstrap;
 use crate::emit::pipeline::fatal::Fatal;
@@ -94,6 +95,7 @@ use crate::emit::route::{Routing, freeze_routes, routing};
 use crate::emit::stats::EmitterStats;
 use crate::mapping::{InitialLoadMode, MappingHandle, TableTarget};
 use crate::ops::oracle::Oracle;
+use crate::ops::stages::Stages;
 use crate::pg::{current_wal_lsn, quote_ident};
 use crate::pos::{Pos, Snapshot};
 use crate::schema::{RelAttr, RelDescriptor, RelName};
@@ -101,6 +103,7 @@ use crate::source::source_feed::open_sql_client;
 use crate::task_scope;
 use crate::task_scope::TaskScope;
 use crate::toast::{ToastResolver, ToastRow};
+use crate::toastdb::ToastDb;
 
 /// Rows per COPY-backfill channel hop. Byte trigger below bounds the wide-row
 /// case, so this only caps the narrow-row hop rate
@@ -808,8 +811,13 @@ pub struct CopyBackfiller {
     /// Boot source endpoint; [`Self::source_pg`] prefers the live one
     pg: PgConfig,
     dest: Arc<DestEmitter>,
+    /// Live INSERTs hold it, a swap waits out those begun before it
+    insert_gate: Arc<InsertGate>,
+    /// Live pipeline's local TOAST store
+    toastdb: Option<ToastDb>,
     mapping: MappingHandle,
     stats: Arc<EmitterStats>,
+    stages: Arc<Stages>,
     /// Shadow catalog for backup passes: toast-rel descriptors by name
     catalog: Arc<Mutex<ShadowCatalog>>,
     /// Descriptor log for gap-replay record decode
@@ -850,8 +858,11 @@ impl CopyBackfiller {
     pub async fn new(
         pg: PgConfig,
         dest: Arc<DestEmitter>,
+        insert_gate: Arc<InsertGate>,
+        toastdb: Option<ToastDb>,
         mapping: MappingHandle,
         stats: Arc<EmitterStats>,
+        stages: Arc<Stages>,
         catalog: Arc<Mutex<ShadowCatalog>>,
         log: Arc<crate::catalog::desc_log::DescriptorLog>,
         spill_dir: &Path,
@@ -886,8 +897,11 @@ impl CopyBackfiller {
         Ok(Self {
             pg,
             dest,
+            insert_gate,
+            toastdb,
             mapping,
             stats,
+            stages,
             catalog,
             log,
             spill_dir: spill_dir.to_path_buf(),
@@ -1343,6 +1357,8 @@ impl CopyBackfiller {
         let ctx = PassContext {
             pg: self.source_pg(),
             dest: self.dest.clone(),
+            insert_gate: self.insert_gate.clone(),
+            toastdb: self.toastdb.clone(),
             mapping: staging.mapping.clone(),
             published: self.mapping.clone(),
             stats: self.stats.clone(),
@@ -1532,7 +1548,7 @@ impl CopyBackfiller {
         }
         // Copy-back may start only once live INSERTs that resolved the
         // pre-swap storage have landed; later attempts resolve the swapped-in table
-        crate::ch::INSERT_GATE.settle().await;
+        self.insert_gate.settle().await;
         for rel in swapped {
             if let Err(e) = self.finish_swapped(&mut sess, rel).await {
                 tracing::error!(
@@ -1584,9 +1600,7 @@ impl CopyBackfiller {
         let Some(permit) = self.mark_swapped(rel, uuid).await else {
             anyhow::bail!("ledger persist failed; exchange withheld");
         };
-        crate::ops::stages::PUBLISH
-            .measure(sess.exchange(permit))
-            .await?;
+        self.stages.publish.measure(sess.exchange(permit)).await?;
         self.activate_pending(&rel.rel).await;
         Ok(true)
     }
@@ -1596,7 +1610,7 @@ impl CopyBackfiller {
         sess: &mut StagingSession,
         rel: &StagingRel,
     ) -> anyhow::Result<()> {
-        let timing = crate::ops::stages::SETTLE.start();
+        let timing = self.stages.settle.start();
         sess.copy_back(rel).await?;
         sess.drop_staging(rel).await?;
         self.mark_done_entry(&rel.rel).await;
@@ -1694,7 +1708,7 @@ impl CopyBackfiller {
             Some(_) => {}
         }
         self.activate_pending(name).await;
-        crate::ch::INSERT_GATE.settle().await;
+        self.insert_gate.settle().await;
         sess.copy_back(&rel).await?;
         sess.drop_staging(&rel).await?;
         self.mark_done_entry(name).await;
@@ -1936,6 +1950,7 @@ impl CopyBackfiller {
         // Dedicated tail: own CH connection, own seq space, own fatal.
         let tail = OwnedTail::spawn(
             self.dest.clone(),
+            self.insert_gate.clone(),
             1,
             self.stats.clone(),
             Fatal::new(),
@@ -1969,7 +1984,9 @@ impl CopyBackfiller {
             None,
         ));
 
-        let copied = crate::ops::stages::COPY
+        let copied = self
+            .stages
+            .copy
             .measure(copy_rows_into(
                 client,
                 desc,
@@ -1991,7 +2008,8 @@ impl CopyBackfiller {
                 return Err(e);
             }
         };
-        crate::ops::stages::INSERT_FLUSH
+        self.stages
+            .insert_flush
             .measure(tail.finish(outcome.next_seq))
             .await
             .map_err(anyhow::Error::msg)?;
@@ -2028,8 +2046,13 @@ impl CopyBackfiller {
         if seeded {
             return Ok(());
         }
-        let resolver = ToastResolver::for_mode(self.dest.clone(), self.stats.clone(), None)
-            .map_err(anyhow::Error::msg)?;
+        let resolver = ToastResolver::for_mode(
+            self.dest.clone(),
+            self.stats.clone(),
+            None,
+            self.toastdb.clone(),
+        )
+        .map_err(anyhow::Error::msg)?;
         let client = self.open_copy_client().await?;
         let chunks = copy_toast_into(&client, &resolver, desc, s_lsn.get()).await?;
         tracing::info!(

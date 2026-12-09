@@ -19,8 +19,8 @@ use crate::pos::{AppliedWake, Gate, Pos};
 use crate::toast::fetched::{FETCH_REQUEST_BYTES, FetchedValue};
 use crate::toast::xid_ceiling::{XidCeiling, follows};
 use crate::toast::{ChunkStore, ChunkStoreError, ClickHouseChunkStore, ToastResolver};
+use crate::toastdb::ToastDb;
 use crate::toastdb::migration::MigratingStore;
-use crate::toastdb::open_configured;
 
 /// Poll cadence while waiting for shadow replay to cover a read. Reads ahead
 /// usually trail replay by a few records, so start short and back off
@@ -397,13 +397,14 @@ fn join(out: &mut Vec<FetchedChunks>, range: ToastRange, mut part: FetchedChunks
 impl ToastResolver {
     /// Build resolver for configured mode. Shadow requires `read`
     /// Bootstrap binds its bridge after starting PostgreSQL
+    /// `local` is the store [`crate::toastdb::open_configured`] opens for this config
     pub fn for_mode(
         dest: Arc<DestEmitter>,
         stats: Arc<EmitterStats>,
         read: Option<ShadowRead>,
+        local: Option<ToastDb>,
     ) -> Result<Self, String> {
         let emitter = dest.current();
-        let local = open_configured(&emitter.toast).map_err(|e| e.to_string())?;
         if !emitter.toast.mode.is_shadow() {
             let Some(db) = local else {
                 return Ok(Self::from_config(dest, stats));
@@ -442,6 +443,7 @@ mod tests {
     use crate::emitter_config::{EmitterConfig, ToastMode};
     use crate::task_scope;
     use crate::toast::xid_ceiling::SAMPLE_CAP;
+    use crate::toastdb::open_configured;
 
     fn fixed(cfg: EmitterConfig) -> Arc<DestEmitter> {
         DestEmitter::new(Arc::new(cfg), None)
@@ -453,8 +455,8 @@ mod tests {
         let stats = || Arc::new(EmitterStats::default());
         let ch = EmitterConfig::from_toml_str("[toast]\nmode = \"clickhouse\"\n").unwrap();
         assert!(!ch.toast.mode.is_shadow());
-        let r =
-            ToastResolver::for_mode(fixed(ch), stats(), None).expect("clickhouse needs no bridge");
+        let r = ToastResolver::for_mode(fixed(ch), stats(), None, None)
+            .expect("clickhouse needs no bridge");
         assert!(r.stores_chunks(), "the mirror takes writes");
 
         let default = EmitterConfig::from_toml_str("").unwrap();
@@ -462,7 +464,7 @@ mod tests {
 
         let shadow = EmitterConfig::from_toml_str("[toast]\nmode = \"shadow\"\n").unwrap();
         assert!(shadow.toast.mode.is_shadow());
-        let err = ToastResolver::for_mode(fixed(shadow), stats(), None)
+        let err = ToastResolver::for_mode(fixed(shadow), stats(), None, None)
             .err()
             .expect("shadow without a bridge must be a config error");
         assert!(err.contains("bridge"), "{err}");
@@ -473,7 +475,7 @@ mod tests {
         .unwrap();
         assert_eq!(disabled.toast.mode, ToastMode::Disabled);
         for r in [
-            ToastResolver::for_mode(fixed(disabled.clone()), stats(), None)
+            ToastResolver::for_mode(fixed(disabled.clone()), stats(), None, None)
                 .expect("disabled needs no bridge"),
             ToastResolver::from_config(fixed(disabled), stats()),
         ] {
@@ -500,35 +502,48 @@ mod tests {
         let at = |toml: &str, dir: Option<&std::path::Path>| {
             let mut cfg = EmitterConfig::from_toml_str(toml).unwrap();
             cfg.toast.local_dir = dir.map(Into::into);
-            fixed(cfg)
+            cfg
         };
+        let for_mode =
+            |cfg: EmitterConfig, read: Option<ShadowRead>, held: &mut Option<ToastDb>| {
+                // Drop the previous store first, a second open of one directory is refused
+                held.take();
+                *held = open_configured(&cfg.toast).unwrap();
+                ToastResolver::for_mode(fixed(cfg), stats(), read, held.clone()).unwrap()
+            };
+        let mut held = None;
         let local = "[toast]\nmode = \"local\"\n";
-        let r = ToastResolver::for_mode(at(local, Some(dir.path())), stats(), None).unwrap();
+        let r = for_mode(at(local, Some(dir.path())), None, &mut held);
         assert!(r.stores_chunks() && r.reads_own_chunks());
+        drop(r);
 
         let migrate = "[toast]\nmode = \"shadow\"\nnew_mode = \"local\"\n";
         let read = || Some(LateBridge::default().into());
-        let r = ToastResolver::for_mode(at(migrate, Some(dir.path())), stats(), read()).unwrap();
+        let r = for_mode(at(migrate, Some(dir.path())), read(), &mut held);
         assert!(r.stores_chunks() && !r.reads_own_chunks());
+        drop(r);
         let shadow = at("[toast]\nmode = \"shadow\"\n", Some(dir.path()));
-        let r = ToastResolver::for_mode(shadow, stats(), read()).unwrap();
+        let r = for_mode(shadow, read(), &mut held);
         assert!(!r.stores_chunks() && !r.reads_own_chunks());
         let from_ch = at("[toast]\nnew_mode = \"local\"\n", Some(dir.path()));
-        let r = ToastResolver::for_mode(from_ch, stats(), None).unwrap();
+        let r = for_mode(from_ch, None, &mut held);
         assert!(
             r.stores_chunks() && r.reads_own_chunks(),
             "the mirror still serves"
         );
+        drop((r, held));
 
-        let err = ToastResolver::for_mode(at(local, None), stats(), None)
+        let err = open_configured(&at(local, None).toast)
             .err()
-            .expect("no directory");
+            .expect("no directory")
+            .to_string();
         assert!(err.contains("local_dir"), "{err}");
         let file = dir.path().join("plain-file");
         std::fs::write(&file, b"").unwrap();
-        let err = ToastResolver::for_mode(at(migrate, Some(&file)), stats(), read())
+        let err = open_configured(&at(migrate, Some(&file)).toast)
             .err()
-            .expect("a file is no directory");
+            .expect("a file is no directory")
+            .to_string();
         assert!(err.contains("toast store"), "{err}");
     }
 

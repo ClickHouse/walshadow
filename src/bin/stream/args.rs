@@ -278,7 +278,7 @@ pub(crate) struct Args {
     #[arg(long)]
     pub(crate) otlp_endpoint: Option<String>,
     /// Fraction of transactions to trace, `[0.0, 1.0]`. Head-sampled per txn
-    /// (see `trace::should_sample`), so per-record span cost scales with it.
+    /// (see `TxnSpanRegistry::should_sample`), so per-record span cost scales with it.
     #[arg(long, default_value_t = 0.01)]
     pub(crate) trace_sample_ratio: f64,
     /// Tokio runtime worker threads. Absent defers to tokio:

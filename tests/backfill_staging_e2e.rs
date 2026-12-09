@@ -37,6 +37,7 @@ struct Fixture {
     stats: Arc<EmitterStats>,
     config: Option<Arc<walshadow::config::ResolvedConfig>>,
     budget: Option<walshadow::budget::MemoryBudget>,
+    insert_gate: Arc<walshadow::ch::InsertGate>,
     _tmp: tempfile::TempDir,
 }
 
@@ -129,6 +130,7 @@ impl Fixture {
             stats: Arc::new(EmitterStats::default()),
             config: None,
             budget: None,
+            insert_gate: Arc::default(),
             _tmp: tmp,
         }
     }
@@ -158,8 +160,11 @@ impl Fixture {
             CopyBackfiller::new(
                 pg,
                 walshadow::config::DestEmitter::new(Arc::new(self.emitter.clone()), None),
+                self.insert_gate.clone(),
+                None,
                 self.mapping.clone(),
                 self.stats.clone(),
+                Arc::default(),
                 self.catalog.clone(),
                 self.log.clone(),
                 dir,
@@ -1772,7 +1777,7 @@ async fn backup_opt_ins_coalesce_into_one_pass() {
     let backfiller = fx.backfiller(dir.path()).await;
     let mut sess = staging_session(&fx).await;
     // Stand-in live INSERT holds copy-back until opt-out lands
-    let live_insert = walshadow::ch::INSERT_GATE.enter();
+    let live_insert = fx.insert_gate.enter();
     for desc in [&fx.desc, &u] {
         backfiller
             .note_opt_in(desc, InitialLoadMode::BaseBackup, 100)
@@ -1831,7 +1836,7 @@ async fn pending_rows_outlast_unreachable_source_and_failed_copy_back() {
     let blocker = stall_at_pending_hold(&fx, &backfiller, dir.path(), &logs).await;
     fx.source.psql_one("ALTER ROLE ws_pass NOLOGIN").unwrap();
     // Stand-in live INSERT holds copy-back until staging is gone
-    let live_insert = walshadow::ch::INSERT_GATE.enter();
+    let live_insert = fx.insert_gate.enter();
     std::fs::remove_dir(&blocker).unwrap();
     wait_exchanged(&mut sess, "default", "t").await;
     fx.ch.query("DROP TABLE default.t__wsstg").unwrap();

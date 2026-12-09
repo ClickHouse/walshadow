@@ -16,7 +16,7 @@ use clickhouse_c::QueryOpts;
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::ch::conn::ChConn;
-use crate::ch::{EmitterError, EndOfStream, INSERT_GATE, drain_to_end_of_stream};
+use crate::ch::{EmitterError, EndOfStream, InsertGate, drain_to_end_of_stream};
 use crate::config::DestEmitter;
 use crate::emit::pipeline::ack::AckHandle;
 use crate::emit::pipeline::batcher::BatchMeta;
@@ -30,6 +30,7 @@ use std::sync::atomic::Ordering;
 
 struct Inserter {
     client: ChConn,
+    gate: Arc<InsertGate>,
     ack: AckHandle,
     stats: Arc<EmitterStats>,
 }
@@ -43,11 +44,12 @@ impl Inserter {
         blocks: &[SealedBlock],
     ) -> Result<EndOfStream, EmitterError> {
         let started = std::time::Instant::now();
+        let gate = &self.gate;
         let result = self
             .client
             .retry(
                 |mut client| async move {
-                    let _pass = INSERT_GATE.enter();
+                    let _pass = gate.enter();
                     let result = async {
                         client.send_query(sql, &QueryOpts::new()).await?;
                         for sealed in blocks {
@@ -134,6 +136,7 @@ impl Inserter {
 pub(crate) async fn spawn_pool(
     n: usize,
     dest: Arc<DestEmitter>,
+    gate: Arc<InsertGate>,
     rx: async_channel::Receiver<ResolvedBatch>,
     ack: AckHandle,
     stats: Arc<EmitterStats>,
@@ -143,6 +146,7 @@ pub(crate) async fn spawn_pool(
     for _ in 0..n.max(1) {
         let inserter = Inserter {
             client: ChConn::connect(dest.clone()).await?,
+            gate: gate.clone(),
             ack: ack.clone(),
             stats: stats.clone(),
         };
@@ -198,6 +202,7 @@ mod tests {
             let stats = Arc::new(EmitterStats::default());
             let mut inserter = Inserter {
                 client,
+                gate: Arc::default(),
                 ack,
                 stats: stats.clone(),
             };

@@ -61,7 +61,6 @@ pub trait Backfiller: Send + Sync {
 /// - `replicate=false` → exclude (mid-stream drain).
 /// - `replicate=None` → no scope change (legacy `target`-override rows, handled
 ///   by the resolver's overlay merge).
-#[allow(clippy::too_many_arguments)]
 pub async fn apply_table_opt_in(
     resolver: &ConfigResolver,
     applicator: &mut DdlApplicator,

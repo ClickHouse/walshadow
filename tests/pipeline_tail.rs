@@ -43,6 +43,7 @@ async fn tail_finish_flushes_and_drains_clean() {
     let emitter_ack = Arc::new(Monotone::<EmitterAck>::default());
     let (msg_tx, ack, parts) = tail::spawn(
         walshadow::config::DestEmitter::new(std::sync::Arc::new(emitter(ch_tcp)), None),
+        Arc::default(),
         2,
         stats,
         emitter_ack,
@@ -73,6 +74,7 @@ async fn tail_finish_returns_fatal_message() {
     let emitter_ack = Arc::new(Monotone::<EmitterAck>::default());
     let (msg_tx, ack, parts) = tail::spawn(
         walshadow::config::DestEmitter::new(std::sync::Arc::new(emitter(ch_tcp)), None),
+        Arc::default(),
         2,
         stats,
         emitter_ack,
@@ -105,6 +107,7 @@ async fn tail_finish_fatal_during_drain() {
     let emitter_ack = Arc::new(Monotone::<EmitterAck>::default());
     let (msg_tx, ack, parts) = tail::spawn(
         walshadow::config::DestEmitter::new(std::sync::Arc::new(emitter(ch_tcp)), None),
+        Arc::default(),
         2,
         stats,
         emitter_ack,

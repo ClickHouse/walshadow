@@ -16,7 +16,7 @@ use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::task::AbortOnDropHandle;
 
-use crate::ch::EmitterError;
+use crate::ch::{EmitterError, InsertGate};
 use crate::config::{DestEmitter, ResolvedConfig};
 use crate::emit::pipeline::ack::{self, AckHandle};
 use crate::emit::pipeline::batcher::{self, BatcherConfig, BatcherMsg, InsertBatch};
@@ -130,6 +130,7 @@ impl OwnedTail {
 
     pub async fn spawn(
         dest: Arc<DestEmitter>,
+        gate: Arc<InsertGate>,
         inserter_pool_size: usize,
         stats: Arc<EmitterStats>,
         fatal: Fatal,
@@ -139,6 +140,7 @@ impl OwnedTail {
     ) -> Result<Self, String> {
         let (msg_tx, ack, parts) = spawn_with_config(
             dest,
+            gate,
             inserter_pool_size,
             stats,
             Arc::new(Monotone::<EmitterAck>::default()),
@@ -189,6 +191,7 @@ impl OwnedTail {
 /// before any other stage starts.
 pub async fn spawn(
     dest: Arc<DestEmitter>,
+    gate: Arc<InsertGate>,
     inserter_pool_size: usize,
     stats: Arc<EmitterStats>,
     emitter_ack: Arc<Monotone<EmitterAck>>,
@@ -196,6 +199,7 @@ pub async fn spawn(
 ) -> Result<(mpsc::Sender<BatcherMsg>, AckHandle, TailParts), EmitterError> {
     spawn_with_config(
         dest,
+        gate,
         inserter_pool_size,
         stats,
         emitter_ack,
@@ -308,6 +312,7 @@ pub fn spawn_discard(
 /// each republish. `None` == boot values only (bootstrap + tests use [`spawn`]).
 pub async fn spawn_with_config(
     dest: Arc<DestEmitter>,
+    gate: Arc<InsertGate>,
     inserter_pool_size: usize,
     stats: Arc<EmitterStats>,
     emitter_ack: Arc<Monotone<EmitterAck>>,
@@ -330,6 +335,7 @@ pub async fn spawn_with_config(
     let inserters = inserter::spawn_pool(
         n,
         dest,
+        gate,
         resolved_rx,
         ack.clone(),
         stats.clone(),
@@ -446,8 +452,17 @@ mod tests {
             ..Default::default()
         };
         let dest = DestEmitter::new(Arc::new(cfg), None);
-        let spawned =
-            OwnedTail::spawn(dest, 1, Arc::default(), Fatal::new(), None, None, "leg").await;
+        let spawned = OwnedTail::spawn(
+            dest,
+            Arc::default(),
+            1,
+            Arc::default(),
+            Fatal::new(),
+            None,
+            None,
+            "leg",
+        )
+        .await;
         let e = spawned.err().expect("dead port fails spawn");
         assert!(e.starts_with("leg: spawn insert tail: "), "{e}");
     }

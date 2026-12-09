@@ -1,7 +1,7 @@
 //! ClickHouse connection and query lifecycle
 
 use std::pin::Pin;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use clickhouse_c::tls::rustls::pki_types::ServerName;
@@ -256,13 +256,13 @@ pub async fn query_strings(
 /// write to the pre-swap storage
 pub struct InsertGate(Mutex<watch::Sender<()>>);
 
-pub static INSERT_GATE: LazyLock<InsertGate> = LazyLock::new(InsertGate::new);
-
-impl InsertGate {
-    fn new() -> Self {
+impl Default for InsertGate {
+    fn default() -> Self {
         Self(Mutex::new(watch::Sender::new(())))
     }
+}
 
+impl InsertGate {
     /// Hold for the length of one INSERT attempt
     #[must_use]
     pub fn enter(&self) -> watch::Receiver<()> {
@@ -321,7 +321,7 @@ mod tests {
 
     #[tokio::test]
     async fn settle_waits_for_attempts_entered_before_it() {
-        let gate = InsertGate::new();
+        let gate = InsertGate::default();
         let early = gate.enter();
         let mut first = std::pin::pin!(gate.settle());
         assert!(futures::poll!(first.as_mut()).is_pending());

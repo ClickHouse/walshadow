@@ -947,14 +947,18 @@ async fn build_pipeline_inner(
     // COPY backfiller (`initial_load='copy'` opt-ins): own source SQL session +
     // CH tail per backfill, resume ledger beside the spill dir (mirrors
     // bin/stream/runtime_cfg.rs when `[runtime_config] schema` is set).
+    let insert_gate = Arc::new(walshadow::ch::InsertGate::default());
     let backfiller: Option<Arc<dyn walshadow::opt_in::Backfiller>> =
         if ddl.as_ref().is_some_and(|d| d.config_schema.is_some()) {
             Some(Arc::new(
                 walshadow::copy_backfill::CopyBackfiller::new(
                     pgcfg.clone(),
                     dest.clone(),
+                    insert_gate.clone(),
+                    None,
                     mapping.clone(),
                     stats.clone(),
+                    Arc::default(),
                     catalog.clone(),
                     desc_log.clone(),
                     &spill_dir,
@@ -1015,6 +1019,8 @@ async fn build_pipeline_inner(
         pending_rows,
         resume_floor: resume_floor.clone(),
         budget: knobs.budget,
+        toastdb: None,
+        insert_gate,
     };
     let (booting, handle) = pcfg
         .spawn(emitter_ack.clone())
@@ -1101,7 +1107,6 @@ pub async fn pump_until<S: RecordSink + Send>(
 
 /// `pump_until` surfacing a sink error instead of panicking, for drills
 /// asserting a fail-closed path (fence, unmodelled op)
-#[allow(clippy::too_many_arguments)]
 pub async fn pump_until_res<S: RecordSink + Send>(
     feed: &mut SourceFeed,
     stream: &mut WalStream,
