@@ -35,6 +35,7 @@ pub(crate) struct ShadowMetricsView {
     pub(crate) socket_events: [u64; walshadow::shadow_stream::SocketEvent::COUNT],
     pub(crate) backfill_bytes_total: u64,
     pub(crate) send_queue_bytes: u64,
+    pub(crate) replay_stalled_seconds: f64,
 }
 
 /// Apply lag against the source head. A zero `shadow_replay` means no walreceiver
@@ -329,6 +330,7 @@ pub(crate) async fn populate_metrics(
         promotion_target_receive_lsn: timeline_view.promotion.receive_lsn,
         shadow_apply_lag_bytes: apply_lag_bytes,
         shadow_apply_lag_seconds: apply_lag_seconds,
+        shadow_replay_stalled_seconds: shadow_view.replay_stalled_seconds,
         shadow_stream_active_connections: shadow_view.active_connections,
         shadow_stream_sockets_by_event: shadow_view.socket_events,
         wal_bytes: [shadow_view.backfill_bytes_total],

@@ -303,6 +303,8 @@ pub fn stage(tmp: &Path, port: u16, io_timeout: Duration) -> Cluster {
     let mut bridge = BridgeConf::in_dir(&cfg.socket_dir);
     bridge.library_dir = Some(pgext_dir());
     bridge.io_timeout = io_timeout;
+    // Off, so fault occurrence counts see only the bridge listener
+    bridge.replay_socket = None;
     cfg.bridge = Some(bridge);
     fs::create_dir_all(&cfg.filter_out_dir).unwrap();
     fs::create_dir_all(&cfg.socket_dir).unwrap();

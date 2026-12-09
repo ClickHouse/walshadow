@@ -116,6 +116,15 @@ Watch:
 - pending backfills
 - timeline crossing and endpoint swap failures
 
+`walshadow_shadow_replay_stalled_seconds` counts time shadow replay has not
+moved while WAL waits for it. It resets when the shadow postmaster restarts,
+crash restarts included, since replay starts over from its restartpoint. A
+replay pause, such as `pg_wal_replay_pause()`, does not count. A stall logs
+one warning on target `walshadow::shadow` with the replay and walsender
+positions. Restarting
+shadow cannot supply missing WAL, so read shadow's `startup.log` for the
+position it waits on
+
 If decoder queue stays deep, check `walshadow_queue_records_out_total` for
 progress. Use rate of `walshadow_decoder_buffer_lock_wait_seconds_total` to
 measure time spent waiting for transaction buffer lock

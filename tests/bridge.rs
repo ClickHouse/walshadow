@@ -1170,7 +1170,7 @@ async fn bridge_error_frames_stay_parseable() {
     raw.write_all(&[0x04]).expect("write replay_lsn");
     let body = read_frame(&mut raw);
     assert_eq!(body[0], 0, "{body:?}");
-    assert_eq!(body.len(), 9);
+    assert_eq!(body.len(), 10);
 
     assert_eq!(bridge.replay_lsn().await.expect("still serving"), 0);
 }
@@ -1318,7 +1318,8 @@ fn spawn_toast_worker(
                         body.extend_from_slice(&16_384u32.to_be_bytes());
                     }
                     Some(&0x04) => {
-                        body.extend_from_slice(&lsn.load(Ordering::Relaxed).to_be_bytes())
+                        body.extend_from_slice(&lsn.load(Ordering::Relaxed).to_be_bytes());
+                        body.push(0);
                     }
                     // Refuse a floor above replay, as `ws_handle_fetch_toast` does
                     _ if u64::from_be_bytes(req[1..9].try_into().unwrap())

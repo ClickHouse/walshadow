@@ -61,6 +61,21 @@ pub enum ShadowError {
 
 pub type Result<T> = std::result::Result<T, ShadowError>;
 
+/// One postmaster run. A restart replays from its last restartpoint, so
+/// progress compares only within one instance
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PostmasterInstance {
+    pub pid: u32,
+    /// Unix seconds
+    pub started: i64,
+}
+
+/// Replay worker socket named after bridge socket, so clusters sharing a
+/// socket dir under distinct bridge sockets keep distinct replay sockets
+pub fn replay_beside(bridge_socket: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.replay", bridge_socket.display()))
+}
+
 /// pgext bridge worker settings, written into shadow's `postgresql.conf`.
 ///
 /// Shadow's catalog is a read-only physical copy of source's, so
@@ -71,6 +86,9 @@ pub type Result<T> = std::result::Result<T, ShadowError>;
 pub struct BridgeConf {
     /// `walshadow.socket_path`. Also what the daemon dials
     pub socket_path: PathBuf,
+    /// `walshadow.replay_socket_path`, served from postmaster start rather
+    /// than consistency, so replay progress shows through archive recovery
+    pub replay_socket: Option<PathBuf>,
     /// Prepended to `dynamic_library_path` when `walshadow.so` lives outside
     /// `$libdir`, ie a build tree rather than `make install`
     pub library_dir: Option<PathBuf>,
@@ -87,8 +105,10 @@ pub struct BridgeConf {
 impl BridgeConf {
     /// Socket beside shadow's own, so one directory covers both
     pub fn in_dir(socket_dir: &Path) -> Self {
+        let socket_path = socket_dir.join("walshadow-bridge.sock");
         Self {
-            socket_path: socket_dir.join("walshadow-bridge.sock"),
+            replay_socket: Some(replay_beside(&socket_path)),
+            socket_path,
             library_dir: None,
             io_timeout: Duration::from_secs(30),
             lock_timeout: Duration::from_secs(1),
@@ -147,6 +167,12 @@ impl BridgeConf {
             self.lock_timeout.as_millis(),
             self.worker_count(),
         ));
+        if let Some(path) = &self.replay_socket {
+            out.push_str(&format!(
+                "walshadow.replay_socket_path = '{}'\n",
+                quote_path(path)
+            ));
+        }
         out
     }
 }
@@ -354,6 +380,28 @@ impl Shadow {
         self.config.bridge.as_ref().map(|b| b.socket_path.as_path())
     }
 
+    /// Socket the replay worker listens on, `None` when unconfigured
+    pub fn replay_socket(&self) -> Option<&Path> {
+        self.config.bridge.as_ref()?.replay_socket.as_deref()
+    }
+
+    /// Running postmaster's pid and start time from lines 1 and 3 of
+    /// `postmaster.pid`, see PG `src/include/utils/pidfile.h`. `None` when
+    /// absent or still being written
+    pub fn postmaster_instance(&self) -> Result<Option<PostmasterInstance>> {
+        let body = match fs::read_to_string(self.config.data_dir.join("postmaster.pid")) {
+            Ok(body) => body,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let mut lines = body.lines();
+        let pid = lines.next().and_then(|l| l.trim().parse().ok());
+        let started = lines.nth(1).and_then(|l| l.trim().parse().ok());
+        Ok(pid
+            .zip(started)
+            .map(|(pid, started)| PostmasterInstance { pid, started }))
+    }
+
     // ----- lifecycle steps -------------------------------------------
 
     pub fn initdb(&self) -> Result<()> {
@@ -380,12 +428,12 @@ impl Shadow {
         Ok(())
     }
 
-    /// Worker slots the bridge needs, one per database per worker
+    /// Worker slots the bridge needs, one per database per worker plus the
+    /// replay worker
     fn bridge_worker_headroom(&self) -> u32 {
-        self.config
-            .bridge
-            .as_ref()
-            .map_or(0, |b| b.sockets() as u32)
+        self.config.bridge.as_ref().map_or(0, |b| {
+            b.sockets() as u32 + u32::from(b.replay_socket.is_some())
+        })
     }
 
     /// Append walshadow base settings to `postgresql.conf`. Each call
@@ -1176,12 +1224,21 @@ mod tests {
         Shadow::new(cfg).write_base_conf().unwrap();
 
         let conf = fs::read_to_string(data_dir.join("postgresql.conf")).unwrap();
-        let want = SourceGucFloor::default().max_worker_processes + 8;
+        // Eight bridge workers and the replay worker
+        let want = SourceGucFloor::default().max_worker_processes + 9;
         assert!(
             conf.contains(&format!("max_worker_processes = {want}\n")),
             "{conf}"
         );
         assert!(conf.contains("walshadow.bridge_workers = 8\n"), "{conf}");
+        let replay = tmp.path().join("sock/walshadow-bridge.sock.replay");
+        assert!(
+            conf.contains(&format!(
+                "walshadow.replay_socket_path = '{}'\n",
+                replay.display()
+            )),
+            "{conf}"
+        );
         assert!(
             conf.contains("walshadow.databases = '\"postgres\"'\n"),
             "{conf}"
@@ -1202,6 +1259,7 @@ mod tests {
         let mut bridge = BridgeConf::in_dir(&cfg.socket_dir);
         bridge.workers = 3;
         bridge.databases = vec!["app".into(), "Billing".into()];
+        bridge.replay_socket = None;
         cfg.bridge = Some(bridge.clone());
         Shadow::new(cfg).write_base_conf().unwrap();
 
@@ -1840,6 +1898,33 @@ cat "$dir/answers/$key""#,
     }
 
     /// Running postmaster without a pidfile has exited, unreadable one fails
+    #[test]
+    fn postmaster_instance_reads_pid_and_start_time() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        fs::create_dir_all(&data).unwrap();
+        let shadow = Shadow::new(ShadowConfig::new(data.clone(), tmp.path().join("f")));
+        assert_eq!(shadow.postmaster_instance().unwrap(), None);
+        let pid = data.join("postmaster.pid");
+        // Postmaster writes the file in steps
+        fs::write(&pid, "4242\n").unwrap();
+        assert_eq!(shadow.postmaster_instance().unwrap(), None);
+        fs::write(&pid, "4242\n/data\n1765000000\n5432\n").unwrap();
+        assert_eq!(
+            shadow.postmaster_instance().unwrap(),
+            Some(PostmasterInstance {
+                pid: 4242,
+                started: 1765000000
+            })
+        );
+        fs::remove_file(&pid).unwrap();
+        fs::create_dir(&pid).unwrap();
+        assert!(matches!(
+            shadow.postmaster_instance(),
+            Err(ShadowError::Io(e)) if e.kind() == std::io::ErrorKind::IsADirectory
+        ));
+    }
+
     #[test]
     fn wait_started_reads_pidfile_absence_and_faults() {
         let tmp = tempfile::tempdir().unwrap();

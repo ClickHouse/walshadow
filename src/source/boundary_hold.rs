@@ -32,18 +32,16 @@ use tokio::sync::{Mutex, watch};
 use tokio::time::Instant;
 
 use crate::catalog::shadow_catalog::ParkedAt;
-use crate::ops::bridge::Bridge;
 use crate::ops::metrics::MetricsRegistry;
 use crate::pos::{Pos, ShadowReplay};
 use crate::record::{BoundaryKind, Record, RecordSink, Route, SinkError};
 use crate::source::catalog_capture::CaptureSet;
 use crate::source::queueing_record_sink::QueueingRecordSink;
+use crate::source::recovery_progress::ReplayProbe;
 use crate::source::shadow_stream::ShadowStreamState;
 
 const DEFAULT_STALL_WARNING: Duration = Duration::from_secs(30);
 const REPLAY_PROBE_INTERVAL: Duration = Duration::from_millis(250);
-// Dropping a probe mid round trip closes its bridge socket
-const REPLAY_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Apply-LSN poll cadence. Listener flushes queued frames every ~50ms, so
 /// finer polling only spins the lock.
@@ -88,7 +86,7 @@ impl Default for BoundaryGateConfig {
 pub struct CatalogBoundaryGate {
     state: Arc<Mutex<ShadowStreamState>>,
     config: BoundaryGateConfig,
-    probe: Option<(Arc<Bridge>, MetricsRegistry)>,
+    probe: Option<(Mutex<ReplayProbe>, MetricsRegistry)>,
     pub stats: Arc<BoundaryHoldStats>,
 }
 
@@ -102,8 +100,13 @@ impl CatalogBoundaryGate {
         }
     }
 
-    pub fn with_local_shadow(mut self, bridge: Arc<Bridge>, metrics: MetricsRegistry) -> Self {
-        self.probe = Some((bridge, metrics));
+    /// Replay worker answers before consistency starts bridge workers
+    pub fn with_local_shadow(
+        mut self,
+        replay_socket: Option<PathBuf>,
+        metrics: MetricsRegistry,
+    ) -> Self {
+        self.probe = Some((Mutex::new(ReplayProbe::new(replay_socket)), metrics));
         self
     }
 
@@ -144,14 +147,12 @@ impl CatalogBoundaryGate {
             let mut apply = agg.min_apply_lsn.unwrap_or(Pos::ZERO);
             if agg.active_connections == 0
                 && Instant::now() >= next_probe
-                && let Some((bridge, _)) = &self.probe
+                && let Some((probe, _)) = &self.probe
             {
                 // Archive replay has no receiver. Probe shared memory since SQL can
                 // wait on a catalog lock that replay releases after this record.
-                if let Ok(Ok(lsn)) =
-                    tokio::time::timeout(REPLAY_PROBE_TIMEOUT, bridge.replay_lsn()).await
-                {
-                    apply = Pos::new(lsn);
+                if let Some(read) = probe.lock().await.replay_state().await {
+                    apply = Pos::new(read.lsn);
                 }
                 next_probe = Instant::now() + REPLAY_PROBE_INTERVAL;
             }
@@ -599,13 +600,13 @@ mod tests {
         let (_dir, path) = spawn_worker(vec![
             Some(hello_body(PROTO_VERSION, PROJECTION_VERSION)),
             Some(remote_body("replay position unavailable")),
+            Some(hello_body(PROTO_VERSION, PROJECTION_VERSION)),
             Some(lsn_body(0x1000)),
             Some(lsn_body(0x2000)),
         ]);
-        let bridge = Arc::new(Bridge::connect(path).await.unwrap());
         let metrics = MetricsRegistry::new();
         let gate = gate_with(state(), Duration::from_millis(10))
-            .with_local_shadow(bridge, metrics.clone());
+            .with_local_shadow(Some(path), metrics.clone());
         let hold = gate.hold(0x1F00, Pos::new(0x2000), || true);
         tokio::pin!(hold);
 

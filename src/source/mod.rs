@@ -5,6 +5,7 @@ pub mod catalog_capture;
 mod header_only_tests;
 pub mod manifest;
 pub mod queueing_record_sink;
+pub mod recovery_progress;
 mod resume_prefix;
 pub mod segment_sink;
 pub mod shadow_stream;
