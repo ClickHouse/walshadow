@@ -32,6 +32,9 @@ Put operating guides in [docs](docs/README.md), system design in
   uses the value it extracts.
 - Store namespace and name separately in structs, map keys, events and config.
   Join them into `ns.rel` or `db.table` only when building SQL.
+- Avoid mutable global state in production code, including `static mut` and
+  statics with interior mutability. Keep runtime state on its owning struct and
+  pass it where needed. Tests may use mutable statics.
 - Keep lint and coverage checks enabled. Get maintainer approval before adding
   `#[allow]`, `#[coverage(off)]`, exclusions or lower thresholds.
 

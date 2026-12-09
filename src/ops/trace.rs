@@ -1,38 +1,10 @@
-//! Process-global tracing knobs, set once at startup.
+//! Per-transaction tracing spans
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use foldhash::HashMap;
-
-// f64 bits so it can be a plain static (0x3FF... == 1.0).
-static SAMPLE_RATIO: AtomicU64 = AtomicU64::new(0x3FF0_0000_0000_0000);
-static COUNTER: AtomicU64 = AtomicU64::new(0);
-
-// Serializes tests touching SAMPLE_RATIO or COUNTER; tokio so async tests hold it across awaits
-#[cfg(test)]
-pub(crate) static SAMPLE_TEST_GUARD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-pub fn set_sample_ratio(ratio: f64) {
-    SAMPLE_RATIO.store(ratio.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
-}
-
-/// One head-sampling decision; called once per txn (verdict then cached), so a
-/// 1-in-N stride suffices.
-pub fn should_sample() -> bool {
-    let ratio = f64::from_bits(SAMPLE_RATIO.load(Ordering::Relaxed));
-    if ratio >= 1.0 {
-        return true;
-    }
-    if ratio <= 0.0 {
-        return false;
-    }
-    let stride = ((1.0 / ratio).round() as u64).max(1);
-    COUNTER
-        .fetch_add(1, Ordering::Relaxed)
-        .is_multiple_of(stride)
-}
 
 struct TxnSpans {
     txn: Option<tracing::Span>,
@@ -43,14 +15,37 @@ struct TxnSpans {
     sampled: bool,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct TxnSpanRegistry {
     inner: Arc<std::sync::Mutex<HashMap<u32, TxnSpans>>>,
+    /// Sample one txn in `stride`, none when 0
+    stride: u64,
+    opened: Arc<AtomicU64>,
 }
 
 impl TxnSpanRegistry {
-    pub fn new() -> Self {
-        Self::default()
+    /// Trace `ratio` of transactions, clamped to `[0.0, 1.0]`
+    pub fn new(ratio: f64) -> Self {
+        let stride = if ratio > 0.0 {
+            ((1.0 / ratio.min(1.0)).round() as u64).max(1)
+        } else {
+            0
+        };
+        Self {
+            inner: Arc::default(),
+            stride,
+            opened: Arc::default(),
+        }
+    }
+
+    /// One head-sampling decision; called once per txn (verdict then cached), so a
+    /// 1-in-N stride suffices.
+    fn should_sample(&self) -> bool {
+        self.stride != 0
+            && self
+                .opened
+                .fetch_add(1, Ordering::Relaxed)
+                .is_multiple_of(self.stride)
     }
 
     pub fn is_sampled(&self, xid: u32) -> bool {
@@ -75,7 +70,7 @@ impl TxnSpanRegistry {
                 read_at: Instant::now(),
                 shipped_at: None,
                 decode_parent: None,
-                sampled: should_sample(),
+                sampled: self.should_sample(),
             });
     }
 
@@ -183,20 +178,17 @@ mod tests {
 
     #[test]
     fn ratio_endpoints_and_distribution() {
-        let _g = SAMPLE_TEST_GUARD.blocking_lock();
+        let always = TxnSpanRegistry::new(1.0);
+        assert!((0..1000).all(|_| always.should_sample()));
 
-        set_sample_ratio(1.0);
-        assert!((0..1000).all(|_| should_sample()));
+        let never = TxnSpanRegistry::new(0.0);
+        assert!(!(0..1000).any(|_| never.should_sample()));
 
-        set_sample_ratio(0.0);
-        assert!(!(0..1000).any(|_| should_sample()));
-
-        set_sample_ratio(0.1);
-        let hits = (0..10_000).filter(|_| should_sample()).count();
+        let tenth = TxnSpanRegistry::new(0.1);
+        let hits = (0..10_000).filter(|_| tenth.should_sample()).count();
         assert_eq!(hits, 1000);
 
-        set_sample_ratio(5.0); // clamps to always
-        assert!(should_sample());
-        set_sample_ratio(1.0);
+        let clamped = TxnSpanRegistry::new(5.0);
+        assert!((0..1000).all(|_| clamped.should_sample()));
     }
 }

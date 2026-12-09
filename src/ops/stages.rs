@@ -1,8 +1,8 @@
-//! Process-wide elapsed timings, including waits and overlapping work
+//! Daemon-wide elapsed timings, including waits and overlapping work
 
 use std::fmt;
 use std::future::Future;
-use std::sync::OnceLock;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -16,6 +16,7 @@ use crate::ops::metrics::encode::{declare, gauge};
 
 const UNSET: u64 = u64::MAX;
 
+#[derive(Debug)]
 pub struct Stage {
     name: &'static str,
     title: &'static str,
@@ -132,23 +133,45 @@ fn raise(slot: &AtomicU64, value: u64) {
 }
 
 macro_rules! stages {
-    ($($name:ident => ($label:literal, $title:literal, $order:literal)),+ $(,)?) => {
-        $(pub static $name: Stage = Stage::new($label, $title, $order);)+
-        static ALL: &[&Stage] = &[$(&$name),+];
+    ($($name:ident => ($title:literal, $order:literal)),+ $(,)?) => {
+        /// Timings one daemon keeps across its sessions
+        #[derive(Debug)]
+        pub struct Stages {
+            epoch: f64,
+            $(pub $name: Stage,)+
+        }
+
+        impl Default for Stages {
+            fn default() -> Self {
+                Self {
+                    epoch: SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap()
+                        .as_secs_f64(),
+                    $($name: Stage::new(stringify!($name), $title, $order),)+
+                }
+            }
+        }
+
+        impl Stages {
+            fn all(&self) -> impl Iterator<Item = &Stage> {
+                [$(&self.$name),+].into_iter()
+            }
+        }
     };
 }
 
 stages! {
-    BOOTSTRAP => ("bootstrap", "Initial load", "010"),
-    BOOTSTRAP_WALK => ("bootstrap_walk", "Backup page walk", "020"),
-    BOOTSTRAP_WINDOW => ("bootstrap_window", "Backup window replay", "030"),
-    SHADOW_REPLAY => ("shadow_replay", "Shadow start", "040"),
-    BOOTSTRAP_DEFERRED => ("bootstrap_deferred", "Large-value fill", "050"),
-    BOOTSTRAP_GATE => ("bootstrap_gate", "Visibility check", "060"),
-    COPY => ("copy", "Table COPY", "070"),
-    INSERT_FLUSH => ("insert_flush", "Insert flush", "080"),
-    PUBLISH => ("publish", "Publish", "090"),
-    SETTLE => ("settle", "Settle", "100"),
+    bootstrap => ("Initial load", "010"),
+    bootstrap_walk => ("Backup page walk", "020"),
+    bootstrap_window => ("Backup window replay", "030"),
+    shadow_replay => ("Shadow start", "040"),
+    bootstrap_deferred => ("Large-value fill", "050"),
+    bootstrap_gate => ("Visibility check", "060"),
+    copy => ("Table COPY", "070"),
+    insert_flush => ("Insert flush", "080"),
+    publish => ("Publish", "090"),
+    settle => ("Settle", "100"),
 }
 
 fn stage_counter<'a, V: EncodeCounterValue>(
@@ -182,59 +205,57 @@ fn stage_gauge<'a, V: EncodeGaugeValue>(
 }
 
 fn set_values<'a>(
+    stages: &'a Stages,
     field: impl Fn(&'a Stage) -> &'a AtomicU64,
 ) -> impl Iterator<Item = (&'a Stage, u64)> {
-    ALL.iter().filter_map(move |s| {
+    stages.all().filter_map(move |s| {
         let v = field(s).load(Ordering::Relaxed);
-        (v != UNSET).then_some((*s, v))
+        (v != UNSET).then_some((s, v))
     })
 }
 
-/// Stage families off the process-wide registry, one series per stage
+/// Stage families, one series per stage
 #[derive(Debug)]
-pub struct StageCollector;
+pub struct StageCollector(pub Arc<Stages>);
 
 impl Collector for StageCollector {
     fn encode(&self, mut enc: DescriptorEncoder) -> fmt::Result {
-        static EPOCH: OnceLock<f64> = OnceLock::new();
-        let epoch = EPOCH.get_or_init(|| {
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_secs_f64()
-        });
+        let stages = &*self.0;
         gauge(
             &mut enc,
             "walshadow_stage_epoch_seconds",
             "Timing registry identity, changes after restart",
-            *epoch,
+            stages.epoch,
         )?;
         stage_counter(
             &mut enc,
             "walshadow_stage_seconds_total",
             "Elapsed seconds of finished attempts, including waits and overlaps",
-            ALL.iter()
-                .map(|s| (*s, s.nanos.load(Ordering::Relaxed) as f64 / 1e9)),
+            stages
+                .all()
+                .map(|s| (s, s.nanos.load(Ordering::Relaxed) as f64 / 1e9)),
         )?;
         stage_counter(
             &mut enc,
             "walshadow_stage_completed_total",
             "Successfully finished stage attempts",
-            ALL.iter()
-                .map(|s| (*s, s.completed.load(Ordering::Relaxed))),
+            stages
+                .all()
+                .map(|s| (s, s.completed.load(Ordering::Relaxed))),
         )?;
         stage_counter(
             &mut enc,
             "walshadow_stage_interrupted_total",
             "Failed or cancelled stage attempts",
-            ALL.iter()
-                .map(|s| (*s, s.interrupted.load(Ordering::Relaxed))),
+            stages
+                .all()
+                .map(|s| (s, s.interrupted.load(Ordering::Relaxed))),
         )?;
         stage_gauge(
             &mut enc,
             "walshadow_stage_active",
             "Currently running stage attempts",
-            ALL.iter().map(|s| (*s, s.active.load(Ordering::Relaxed))),
+            stages.all().map(|s| (s, s.active.load(Ordering::Relaxed))),
         )?;
         let mut counts = declare(
             &mut enc,
@@ -250,7 +271,7 @@ impl Collector for StageCollector {
             (StageMeasure::WorkDone, |s: &Stage| &s.work_done),
             (StageMeasure::Rows, |s: &Stage| &s.rows),
         ] {
-            for (stage, value) in set_values(field) {
+            for (stage, value) in set_values(stages, field) {
                 let [stage_l, title_l, order_l] = stage.labels();
                 counts
                     .encode_family(&[stage_l, title_l, order_l, ("measure", measure.label())])?
@@ -285,7 +306,7 @@ mod tests {
         assert_eq!(stage.work_units.load(Ordering::Relaxed), 12);
         assert_eq!(stage.rows.load(Ordering::Relaxed), 40);
         assert_eq!(
-            BOOTSTRAP_WALK.labels(),
+            Stages::default().bootstrap_walk.labels(),
             [
                 ("stage", "bootstrap_walk"),
                 ("title", "Backup page walk"),

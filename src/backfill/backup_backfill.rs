@@ -316,7 +316,6 @@ type ReplayLeg = (Vec<(SegmentName, PathBuf)>, u64);
 
 /// Shared trunk: filter map (+ toast rels), gated walk into a dedicated
 /// insert tail, then an optional gap replay continuing the seq space.
-#[allow(clippy::too_many_arguments)]
 async fn walk_and_ship(
     ctx: &PassContext,
     source: Box<dyn BackupSource>,
@@ -354,6 +353,7 @@ async fn walk_and_ship(
         ctx.oracle
             .as_deref()
             .map(crate::toast::shadow_store::ShadowRead::from),
+        ctx.toastdb.clone(),
     )
     .map_err(anyhow::Error::msg)?;
     if let Some(b) = &ctx.budget {
@@ -363,6 +363,7 @@ async fn walk_and_ship(
     // live pipeline never blocks on a backfill (Regime A)
     let tail = OwnedTail::spawn(
         ctx.dest.clone(),
+        ctx.insert_gate.clone(),
         ctx.dest.current().inserter_pool_size.clamp(1, 3),
         ctx.stats.clone(),
         Fatal::new(),
@@ -536,6 +537,7 @@ async fn walk_and_ship(
         pending,
         &ctx.published.snapshot(),
         ctx.dest.clone(),
+        ctx.insert_gate.clone(),
         ctx.stats.clone(),
         resolver,
         ctx.config_rx.as_ref().map(|rx| rx.borrow().clone()),
@@ -550,7 +552,6 @@ async fn walk_and_ship(
 /// Page-walk leg: gate and drain the whole backup into `tail`, recording
 /// walked files behind proven inserts while it runs. Hands back what the
 /// drain deferred plus the undecided rows the gate parked
-#[allow(clippy::too_many_arguments)]
 async fn run_walk(
     ctx: &PassContext,
     source: Box<dyn BackupSource>,
@@ -726,7 +727,6 @@ async fn run_walk(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn gate_task(
     mut rx: mpsc::Receiver<Vec<BackfillTuple>>,
     tx: mpsc::Sender<Vec<BackfillTuple>>,
@@ -893,7 +893,6 @@ pub async fn fetch_segments(
 // ---------------------------------------------------------------------------
 
 /// Replay fetched gap segments between walk and live-stream coverage
-#[allow(clippy::too_many_arguments)]
 async fn replay_gap(
     ctx: &PassContext,
     segments: &[(SegmentName, PathBuf)],

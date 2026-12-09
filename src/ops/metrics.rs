@@ -35,9 +35,11 @@ use crate::atomic_stats::HistogramSnapshot;
 use crate::catalog::pending::DegradeReason;
 use crate::decode::heap_decoder::HEAP_OP_LABELS;
 use crate::ops::bridge::{OP_COUNT, OP_LABELS};
+use crate::ops::log_events::LogEvents;
 use crate::ops::metrics::encode::{
     counter, counter_pairs, counter_series, declare, gauge, gauge_series, histogram,
 };
+use crate::ops::stages::{StageCollector, Stages};
 use crate::pos::{Drain, EmitterAck, FilterDispatched, Floor, Pos, ShadowReplay, SourceReceived};
 use crate::source::shadow_stream::SocketEvent;
 use crate::source::transition::SWITCH_FAILURE_REASONS;
@@ -745,11 +747,23 @@ db_snapshot! {
 #[derive(Debug, Clone, Default)]
 pub struct MetricsRegistry {
     inner: Arc<RwLock<MetricsSnapshot>>,
+    stages: Arc<Stages>,
+    log_events: LogEvents,
 }
 
 impl MetricsRegistry {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Stage timings this registry reports
+    pub fn stages(&self) -> Arc<Stages> {
+        self.stages.clone()
+    }
+
+    /// Tracing layer feeding this registry's log event counts
+    pub fn log_events(&self) -> LogEvents {
+        self.log_events.clone()
     }
 
     /// Single writer (status-line loop), so the write lock is uncontended.
@@ -1130,12 +1144,12 @@ fn encode_snapshot(snap: &MetricsSnapshot, enc: &mut DescriptorEncoder<'_>) -> f
     Ok(())
 }
 
-/// Snapshot families, stage timings, then the OpenMetrics `# EOF` marker
-pub fn render(snap: MetricsSnapshot) -> String {
+/// Snapshot families, stage timings, log counts, then the OpenMetrics `# EOF` marker
+pub fn render(snap: MetricsSnapshot, stages: Arc<Stages>, log_events: LogEvents) -> String {
     let mut registry = Registry::default();
     registry.register_collector(Box::new(SnapshotCollector(snap)));
-    registry.register_collector(Box::new(crate::ops::stages::StageCollector));
-    registry.register_collector(Box::new(crate::ops::log_events::LogEventCollector));
+    registry.register_collector(Box::new(StageCollector(stages)));
+    registry.register_collector(Box::new(log_events));
     let mut out = String::with_capacity(16 << 10);
     text::encode(&mut out, &registry).expect("String write cannot fail");
     out
@@ -1198,7 +1212,11 @@ async fn handle_client(
     let mut buf = [0u8; 1024];
     let n = socket.read(&mut buf).await?;
     let _ = n;
-    let body = render(registry.snapshot().await);
+    let body = render(
+        registry.snapshot().await,
+        registry.stages(),
+        registry.log_events.clone(),
+    );
     let resp = format!(
         "HTTP/1.0 200 OK\r\n\
          Content-Type: application/openmetrics-text; version=1.0.0; charset=utf-8\r\n\
@@ -1216,6 +1234,10 @@ async fn handle_client(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn render(snap: MetricsSnapshot) -> String {
+        super::render(snap, Arc::default(), LogEvents::default())
+    }
     use crate::atomic_stats::Histogram;
 
     /// Every family encodes through `?`, so a writer that gives out partway
@@ -1265,8 +1287,8 @@ mod tests {
 
         let mut registry = Registry::default();
         registry.register_collector(Box::new(SnapshotCollector(snap)));
-        registry.register_collector(Box::new(crate::ops::log_events::LogEventCollector));
-        registry.register_collector(Box::new(crate::ops::stages::StageCollector));
+        registry.register_collector(Box::new(LogEvents::default()));
+        registry.register_collector(Box::new(StageCollector(Arc::default())));
         let mut whole = FailAfter {
             writes: usize::MAX,
             out: String::new(),
@@ -1322,8 +1344,8 @@ mod tests {
             for pad in (0..4096).step_by(8) {
                 let mut registry = Registry::default();
                 registry.register_collector(Box::new(Pad("p".repeat(pad))));
-                registry.register_collector(Box::new(crate::ops::stages::StageCollector));
-                registry.register_collector(Box::new(crate::ops::log_events::LogEventCollector));
+                registry.register_collector(Box::new(StageCollector(Arc::default())));
+                registry.register_collector(Box::new(LogEvents::default()));
                 let mut whole = String::new();
                 text::encode(&mut whole, &registry).unwrap();
                 let mut refuse = Refuse { allow, offered: 0 };

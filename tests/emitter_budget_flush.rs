@@ -171,6 +171,7 @@ async fn budget_trips_seal_complete_inserts() {
     let fatal = Fatal::new();
     let (msg_tx, ack, tail_parts) = tail::spawn(
         walshadow::config::DestEmitter::new(std::sync::Arc::new(cfg), None),
+        Arc::default(),
         1,
         stats.clone(),
         emitter_ack.clone(),
@@ -311,6 +312,7 @@ async fn stalled_inserters_backpressure_many_tables_then_drain() {
     let fatal = Fatal::new();
     let (msg_tx, ack, tail_parts) = tail::spawn(
         walshadow::config::DestEmitter::new(Arc::new(cfg), None),
+        Arc::default(),
         2,
         stats.clone(),
         emitter_ack.clone(),

@@ -86,6 +86,10 @@ pub struct PipelineConfig {
     /// concurrently with the pipeline and must draw from the same pool.
     /// `None` builds one at spawn
     pub budget: Option<crate::budget::MemoryBudget>,
+    /// Session's local TOAST store, `None` outside local modes
+    pub toastdb: Option<crate::toastdb::ToastDb>,
+    /// Held by each INSERT so a backfill swap can wait out in-flight ones
+    pub insert_gate: Arc<crate::ch::InsertGate>,
 }
 
 /// Spawned-stage join handles + shared signals. The daemon drives the
@@ -139,6 +143,8 @@ impl PipelineConfig {
             pending_rows,
             resume_floor,
             budget,
+            toastdb,
+            insert_gate,
         } = self;
         let emitter = Arc::new(emitter);
         let dest = dbs.primary().dest.clone();
@@ -161,6 +167,7 @@ impl PipelineConfig {
                 oracle
                     .as_deref()
                     .map(crate::toast::shadow_store::ShadowRead::from),
+                toastdb,
             )
             .map_err(EmitterError::Config)?
         }
@@ -196,6 +203,7 @@ impl PipelineConfig {
             TailKind::ClickHouse => {
                 tail::spawn_with_config(
                     dest.clone(),
+                    insert_gate,
                     inserter_pool_size,
                     stats.clone(),
                     emitter_ack.clone(),

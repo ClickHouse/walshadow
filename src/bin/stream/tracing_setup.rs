@@ -26,6 +26,7 @@ pub(crate) fn build_otlp_provider(
 /// the stderr `fmt` layer; the returned provider must be `.shutdown()` at exit.
 pub(crate) fn init_tracing(
     otlp_endpoint: Option<&str>,
+    log_events: Option<walshadow::log_events::LogEvents>,
 ) -> Option<opentelemetry_sdk::trace::SdkTracerProvider> {
     use std::io::IsTerminal;
 
@@ -81,7 +82,7 @@ pub(crate) fn init_tracing(
         .with(filter)
         .with(fmt_layer)
         .with(otel_layer)
-        .with(walshadow::log_events::LogEventLayer)
+        .with(log_events)
         .try_init();
     provider
 }

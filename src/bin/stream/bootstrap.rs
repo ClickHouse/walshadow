@@ -156,6 +156,8 @@ pub(crate) async fn run_bootstrap(
     plan: &BootstrapPlan,
     attempt: BootstrapAttempt,
     ch_config: Option<EmitterConfig>,
+    toastdb: Option<walshadow::toastdb::ToastDb>,
+    insert_gate: Arc<walshadow::ch::InsertGate>,
     observers: BootstrapObservers<'_>,
 ) -> Result<(BootstrapHandoff, BootstrapMetrics)> {
     let BootstrapObservers {
@@ -163,7 +165,8 @@ pub(crate) async fn run_bootstrap(
         emitter_stats,
         uptime_from,
     } = observers;
-    let timing = walshadow::ops::stages::BOOTSTRAP.start();
+    let timings = metrics.stages();
+    let timing = timings.bootstrap.start();
     let bridge_workers = bridge_pool_size(ch_config.as_ref());
     let shadow_data_dir = args.bootstrap_shadow_data_dir.clone();
 
@@ -273,18 +276,14 @@ pub(crate) async fn run_bootstrap(
     // Shadow starts before backup WAL processing needs value lookups, so the
     // store reads through a cell this frame binds later. A migration to the
     // local store restarts once live streaming begins
-    let mut toastdb = ch_config
-        .as_ref()
-        .map(|cfg| walshadow::toastdb::open_configured(&cfg.toast))
-        .transpose()
-        .context("bootstrap: open toastdb")?
-        .flatten();
+    let mut toastdb = toastdb;
     let migrating = ch_config
         .as_ref()
         .is_some_and(|cfg| cfg.toast.migrates_to_local());
     if let Some(db) = toastdb.take_if(|_| migrating) {
         db.clear().context("bootstrap: void toast migration")?;
     }
+    let local_toast = toastdb.clone();
     let boot_dest = ch_config.as_ref().map(|cfg| {
         let mut cfg = cfg.clone();
         cfg.toast.new_mode = None;
@@ -296,6 +295,7 @@ pub(crate) async fn run_bootstrap(
             bootstrap_stats.clone(),
             // Backup replay has no pump to sample xid ceilings
             Some(shadow_toast_bridge.clone().into()),
+            local_toast,
         )
         .map_err(anyhow::Error::msg)?
         .with_budget(walshadow::budget::MemoryBudget::new(
@@ -465,6 +465,7 @@ pub(crate) async fn run_bootstrap(
     };
     let _ticker = task_scope::spawn({
         let metrics = metrics.clone();
+        let timings = timings.clone();
         let progress = progress.clone();
         let stats = bootstrap_stats.clone();
         let oracle_stats = oracle_stats.clone();
@@ -478,6 +479,7 @@ pub(crate) async fn run_bootstrap(
                         by_database: vec![boot_db.series()],
                         source_mode: SourceMode::InitialLoad.one_hot(),
                         ..stage_gauges(&StageCounters {
+                            stages: &timings,
                             emitter: Some(&stats),
                             db_name: &|_| boot_db.database.clone(),
                             oracle: [None, Some(&oracle_stats)],
@@ -490,9 +492,7 @@ pub(crate) async fn run_bootstrap(
             }
         }
     });
-    let walk_timing = resume
-        .is_none()
-        .then(|| walshadow::ops::stages::BOOTSTRAP_WALK.start());
+    let walk_timing = resume.is_none().then(|| timings.bootstrap_walk.start());
     let (rx, pump) = match &resume {
         Some(done) => {
             let (_tx, rx) = tokio::sync::mpsc::channel(1);
@@ -563,6 +563,7 @@ pub(crate) async fn run_bootstrap(
             tails.push(
                 OwnedTail::spawn(
                     lane_dest.clone(),
+                    insert_gate.clone(),
                     *inserters,
                     stats.clone(),
                     fatal.clone(),
@@ -588,6 +589,7 @@ pub(crate) async fn run_bootstrap(
         let mut window_cfg = (!drain_catalog.is_empty()).then(|| {
             walshadow::backfill::bootstrap_window::WindowLegConfig {
                 dest: bootstrap_dest.clone(),
+                insert_gate: insert_gate.clone(),
                 mapping: mapping.clone(),
                 config: resolved.clone(),
                 stats: stats.clone(),
@@ -613,6 +615,7 @@ pub(crate) async fn run_bootstrap(
             mapping: routes,
             config: resolved.clone(),
             dest: bootstrap_dest.clone(),
+            insert_gate: insert_gate.clone(),
             stats: stats.clone(),
             resolver: resolver.clone(),
             skip_initial,
@@ -718,7 +721,8 @@ pub(crate) async fn run_bootstrap(
         };
         let leg_fut = async {
             match live_cfg {
-                Some(cfg) => walshadow::ops::stages::BOOTSTRAP_WINDOW
+                Some(cfg) => timings
+                    .bootstrap_window
                     .measure(walshadow::backfill::bootstrap_window::stream_window(
                         cfg,
                         feed,
@@ -920,7 +924,8 @@ pub(crate) async fn run_bootstrap(
                 args.keep_shadow_running,
             ));
             // Recover to `end_lsn` from local pg_wal
-            walshadow::ops::stages::SHADOW_REPLAY
+            timings
+                .shadow_replay
                 .measure(started.start(Some(outcome.end.end_lsn), false))
                 .await
                 .context("bootstrap: start shadow to serve TOAST values")?;
@@ -941,7 +946,8 @@ pub(crate) async fn run_bootstrap(
         // Replay backup WAL before resolving deferred value references
         if let Some(mut cfg) = window_cfg {
             cfg.timeline = outcome.start.timeline;
-            let replayed = walshadow::ops::stages::BOOTSTRAP_WINDOW
+            let replayed = timings
+                .bootstrap_window
                 .measure(async {
                     let segments = walshadow::backfill::bootstrap_window::segments_in_dir(
                         &window_wal,
@@ -998,10 +1004,11 @@ pub(crate) async fn run_bootstrap(
         }
         let mut deferred_rows = 0;
         if !handback.is_empty() {
-            match walshadow::ops::stages::BOOTSTRAP_DEFERRED
+            match timings
+                .bootstrap_deferred
                 .measure(async {
                     let resolved = sink.resolve_deferred(handback, coverage.clone()).await;
-                    crate::metrics_publish::mirror_emitter_work(&bootstrap_stats);
+                    crate::metrics_publish::mirror_emitter_work(&bootstrap_stats, &timings);
                     resolved
                 })
                 .await
@@ -1141,11 +1148,12 @@ pub(crate) async fn run_bootstrap(
     // Resolve deferred tuples after window transaction overlay is complete
     let recorded = if let Some(pending) = pending_gate {
         let patch = std::mem::take(&mut *window_patch.lock().expect("window patch lock")).seal();
-        let (gate, pending_tables) = walshadow::ops::stages::BOOTSTRAP_GATE
+        let (gate, pending_tables) = timings
+            .bootstrap_gate
             .measure(async {
                 let resolved =
                     resolve_greenfield(pending, &shadow_data_dir, &patch, source_major).await;
-                crate::metrics_publish::mirror_emitter_work(&bootstrap_stats);
+                crate::metrics_publish::mirror_emitter_work(&bootstrap_stats, &timings);
                 resolved
             })
             .await

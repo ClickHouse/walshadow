@@ -1,8 +1,8 @@
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{LazyLock, PoisonError, RwLock};
+use std::sync::{Arc, PoisonError, RwLock};
 
-use foldhash::{HashMap, HashMapExt};
+use foldhash::HashMap;
 use prometheus_client::collector::Collector;
 use prometheus_client::encoding::DescriptorEncoder;
 
@@ -12,8 +12,9 @@ use tracing_subscriber::layer::{Context, Layer};
 
 type Key = (&'static str, &'static str);
 
-static EVENTS: LazyLock<RwLock<HashMap<Key, AtomicU64>>> =
-    LazyLock::new(|| RwLock::new(HashMap::new()));
+/// Log event counts, recorded as a tracing layer and read as a metrics collector
+#[derive(Debug, Clone, Default)]
+pub struct LogEvents(Arc<RwLock<HashMap<Key, AtomicU64>>>);
 
 const LEVELS: [Level; 5] = [
     Level::ERROR,
@@ -23,39 +24,36 @@ const LEVELS: [Level; 5] = [
     Level::TRACE,
 ];
 
-fn record(key: Key) {
-    if let Some(n) = EVENTS
-        .read()
-        .unwrap_or_else(PoisonError::into_inner)
-        .get(&key)
-    {
-        n.fetch_add(1, Ordering::Relaxed);
-        return;
+impl LogEvents {
+    fn record(&self, key: Key) {
+        if let Some(n) = self
+            .0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key)
+        {
+            n.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        self.0
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(key)
+            .or_default()
+            .fetch_add(1, Ordering::Relaxed);
     }
-    EVENTS
-        .write()
-        .unwrap_or_else(PoisonError::into_inner)
-        .entry(key)
-        .or_default()
-        .fetch_add(1, Ordering::Relaxed);
 }
 
-#[derive(Debug, Default, Clone, Copy)]
-pub struct LogEventLayer;
-
-impl<S: Subscriber> Layer<S> for LogEventLayer {
+impl<S: Subscriber> Layer<S> for LogEvents {
     fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
         let meta = event.metadata();
-        record((meta.level().as_str(), meta.target()));
+        self.record((meta.level().as_str(), meta.target()));
     }
 }
 
-#[derive(Debug)]
-pub struct LogEventCollector;
-
-impl Collector for LogEventCollector {
+impl Collector for LogEvents {
     fn encode(&self, mut enc: DescriptorEncoder) -> fmt::Result {
-        let map = EVENTS.read().unwrap_or_else(PoisonError::into_inner);
+        let map = self.0.read().unwrap_or_else(PoisonError::into_inner);
         let mut rows: Vec<_> = map
             .iter()
             .map(|(&(level, target), n)| (level, target, n.load(Ordering::Relaxed)))
@@ -96,8 +94,9 @@ mod tests {
 
     const TARGET: &str = "walshadow::log_events_test";
 
-    fn count(level: &str, target: &str) -> u64 {
-        EVENTS
+    fn count(events: &LogEvents, level: &str, target: &str) -> u64 {
+        events
+            .0
             .read()
             .expect("counter map")
             .iter()
@@ -107,7 +106,11 @@ mod tests {
 
     #[test]
     fn every_level_total_is_present_before_any_event() {
-        let out = render(MetricsSnapshot::default());
+        let out = render(
+            MetricsSnapshot::default(),
+            Arc::default(),
+            LogEvents::default(),
+        );
         for level in LEVELS.map(|l| l.as_str()) {
             assert!(
                 out.contains(&format!(
@@ -120,26 +123,27 @@ mod tests {
 
     #[test]
     fn counts_by_level_and_target_then_renders_them() {
+        let events = LogEvents::default();
         tracing::subscriber::with_default(
-            tracing_subscriber::registry().with(LogEventLayer),
+            tracing_subscriber::registry().with(events.clone()),
             || {
                 tracing::warn!(target: TARGET, "one");
                 tracing::info!(target: TARGET, "two");
                 tracing::info!(target: TARGET, "three");
             },
         );
-        assert_eq!(count("WARN", TARGET), 1);
-        assert_eq!(count("INFO", TARGET), 2);
-        assert_eq!(count("ERROR", TARGET), 0);
+        assert_eq!(count(&events, "WARN", TARGET), 1);
+        assert_eq!(count(&events, "INFO", TARGET), 2);
+        assert_eq!(count(&events, "ERROR", TARGET), 0);
 
-        let out = render(MetricsSnapshot::default());
+        let out = render(MetricsSnapshot::default(), Arc::default(), events.clone());
         assert!(
             out.contains(&format!(
                 "walshadow_log_events_total{{level=\"INFO\",target=\"{TARGET}\"}} 2"
             )),
             "{out}"
         );
-        let warns = count("WARN", TARGET);
+        let warns = count(&events, "WARN", TARGET);
         assert!(
             out.lines().any(|l| l
                 .strip_prefix("walshadow_log_level_events_total{level=\"WARN\"} ")

@@ -193,7 +193,6 @@ pub enum Deferral {
 }
 
 /// Drain baseline tuples into shared insert tail
-#[allow(clippy::too_many_arguments)]
 pub async fn drain(
     mut rx: mpsc::Receiver<Vec<BackfillTuple>>,
     catalog: CatalogMap,
@@ -371,7 +370,6 @@ pub async fn drain(
 /// Split from [`drain`] so a multi-lane caller resolves once every lane
 /// flushed its puts: one lane reaching its end proves nothing about a
 /// sibling's chunk files
-#[allow(clippy::too_many_arguments)]
 pub async fn drain_deferred(
     spool: Replayable,
     catalog: &CatalogMap,
@@ -401,7 +399,6 @@ pub struct ReplayCheckpoint<'a> {
 
 /// Route spooled referrers under one trailing seq, registered on the first
 /// row that routes so an all-unmapped spool leaves no seq to prove
-#[allow(clippy::too_many_arguments)]
 async fn resolve_spooled(
     spool: Replayable,
     routes: &FrozenRoutes,

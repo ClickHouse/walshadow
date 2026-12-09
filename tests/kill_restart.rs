@@ -497,7 +497,6 @@ async fn run_drill(strategy: Strategy) -> Result<()> {
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn run_cycle(
     strategy: Strategy,
     run: u32,

@@ -14,6 +14,7 @@ use walshadow::metrics::{
     Buffer, DbSeries, MetricsRegistry, MetricsSnapshot, RateEstimator, WorkerState,
     source_server_wal_end,
 };
+use walshadow::ops::stages::Stages;
 use walshadow::pipeline::row_ledger::TableRowCounts;
 use walshadow::pos::{
     Drain, EmitterAck, FilterDispatched, Floor, Pos, ShadowReplay, SourceReceived,
@@ -110,7 +111,6 @@ pub(crate) struct TimelineView {
     pub(crate) promotion: PromotionGate,
 }
 
-#[allow(clippy::too_many_arguments)]
 /// CPU seconds, RSS bytes and threads from `/proc/self`. Zero if
 /// unreadable. Assumes `CLK_TCK` 100 (USER_HZ) and `VmRSS` in kB.
 pub(crate) fn read_process_stats() -> (f64, u64, u64) {
@@ -475,6 +475,7 @@ pub(crate) async fn populate_pipeline_metrics(
 /// reset: the emitter handle is shared, and the two oracle bridges' cumulative
 /// counters sum into one series
 pub(crate) struct StageCounters<'a> {
+    pub(crate) stages: &'a Stages,
     pub(crate) emitter: Option<&'a walshadow::emit::stats::EmitterStats>,
     /// `database=` label for a source database oid
     pub(crate) db_name: &'a (dyn Fn(u32) -> String + Sync),
@@ -526,27 +527,34 @@ fn skipped_by_rel(
 }
 
 fn mirror_stage_work(v: &StageCounters<'_>) {
-    use walshadow::ops::stages::{BOOTSTRAP_WALK, BOOTSTRAP_WINDOW};
     let ld = |a: &AtomicU64| a.load(Ordering::Relaxed);
     let Some(p) = v.bootstrap else {
         return;
     };
-    BOOTSTRAP_WALK.set_work(ld(&p.pump.parts_done), ld(&p.pump.parts_total));
-    BOOTSTRAP_WALK.set_rows(ld(&p.page_walk.tuples_emitted));
+    let stages = v.stages;
+    stages
+        .bootstrap_walk
+        .set_work(ld(&p.pump.parts_done), ld(&p.pump.parts_total));
+    stages
+        .bootstrap_walk
+        .set_rows(ld(&p.page_walk.tuples_emitted));
     if let Some(s) = v.emitter {
-        BOOTSTRAP_WINDOW.set_rows(ld(&s.bootstrap_replay_covered_rows));
-        mirror_emitter_work(s);
+        stages
+            .bootstrap_window
+            .set_rows(ld(&s.bootstrap_replay_covered_rows));
+        mirror_emitter_work(s, stages);
     }
 }
 
-pub(crate) fn mirror_emitter_work(s: &EmitterStats) {
-    use walshadow::ops::stages::{BOOTSTRAP_DEFERRED, BOOTSTRAP_GATE};
+pub(crate) fn mirror_emitter_work(s: &EmitterStats, stages: &Stages) {
     let ld = |a: &AtomicU64| a.load(Ordering::Relaxed);
-    if BOOTSTRAP_DEFERRED.is_active() {
-        BOOTSTRAP_DEFERRED.set_work(ld(&s.bootstrap_filled_bytes), ld(&s.bootstrap_fill_bytes));
+    let deferred = &stages.bootstrap_deferred;
+    if deferred.is_active() {
+        deferred.set_work(ld(&s.bootstrap_filled_bytes), ld(&s.bootstrap_fill_bytes));
     }
-    if BOOTSTRAP_GATE.is_active() {
-        BOOTSTRAP_GATE.set_work(ld(&s.gate_rechecked), ld(&s.gate_recheck_total));
+    let gate = &stages.bootstrap_gate;
+    if gate.is_active() {
+        gate.set_work(ld(&s.gate_rechecked), ld(&s.gate_recheck_total));
     }
 }
 
@@ -967,6 +975,7 @@ mod tests {
                     boundary_hold: &boundary,
                     by_database: Vec::new(),
                     counters: StageCounters {
+                        stages: &Stages::default(),
                         db_name: &db_label,
                         emitter: Some(&emitter),
                         oracle: [None, None],
@@ -1008,6 +1017,7 @@ mod tests {
             .counter(&noise)
             .fetch_add(3, Ordering::Relaxed);
         let snap = stage_gauges(&StageCounters {
+            stages: &Stages::default(),
             db_name: &|oid| match oid {
                 5 => "app".to_owned(),
                 _ => db_label(oid),
@@ -1062,6 +1072,7 @@ mod tests {
         use walshadow::record::WAL_SEG_SIZE;
         let emitter = EmitterStats::default();
         let counters = StageCounters {
+            stages: &Stages::default(),
             db_name: &db_label,
             emitter: Some(&emitter),
             oracle: [None, None],
@@ -1117,6 +1128,7 @@ mod tests {
         boot_oracle.rows.fetch_add(7, Ordering::Relaxed);
 
         let snap = stage_gauges(&StageCounters {
+            stages: &Stages::default(),
             db_name: &db_label,
             emitter: None,
             oracle: [Some(&live_oracle), Some(&boot_oracle)],
@@ -1129,6 +1141,7 @@ mod tests {
         assert_eq!(snap.bootstrap_attempt, 2);
 
         let boot_only = stage_gauges(&StageCounters {
+            stages: &Stages::default(),
             db_name: &db_label,
             emitter: None,
             oracle: [None, Some(&boot_oracle)],

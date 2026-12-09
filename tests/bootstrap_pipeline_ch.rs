@@ -162,6 +162,7 @@ async fn bootstrap_tail_fans_out_n2() {
     let fatal = Fatal::new();
     let (msg_tx, ack, tail) = tail::spawn(
         walshadow::config::DestEmitter::new(std::sync::Arc::new(cfg.clone()), None),
+        Arc::default(),
         INSERTERS,
         stats.clone(),
         emitter_ack.clone(),

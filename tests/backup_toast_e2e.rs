@@ -235,8 +235,11 @@ async fn object_store_pass_resolves_deferred_toast_referrers() {
         CopyBackfiller::new(
             fx::pg_cfg(&source, "backup-toast"),
             walshadow::config::DestEmitter::new(Arc::new(emitter), None),
+            Arc::default(),
+            None,
             mapping,
             stats.clone(),
+            Arc::default(),
             Arc::new(Mutex::new(catalog)),
             log,
             dir.path(),
@@ -306,6 +309,8 @@ impl Passes {
         PassContext {
             pg: self.pg.clone(),
             dest: walshadow::config::DestEmitter::new(Arc::new(emitter), None),
+            insert_gate: Arc::default(),
+            toastdb: None,
             mapping: self.mapping.clone(),
             published: self.mapping.clone(),
             stats: self.stats.clone(),

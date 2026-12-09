@@ -535,7 +535,6 @@ impl Switchover<'_> {
     /// `slot` comes per call, not off the struct: it reloads with `[source]`,
     /// so a crossing after a repoint asks the descendant for the slot the
     /// promotion target owns.
-    #[allow(clippy::too_many_arguments)]
     pub async fn cross<C>(
         &self,
         feed: &mut SourceFeed,
@@ -584,7 +583,6 @@ impl Switchover<'_> {
         out
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn cross_inner<C>(
         &self,
         feed: &mut SourceFeed,

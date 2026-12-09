@@ -48,6 +48,9 @@ pub(crate) struct SourceDbInputs<'a> {
     pub(crate) pending_rows: &'a walshadow::visibility_pending::SharedPendingLedger,
     pub(crate) tasks: &'a mut SessionTasks,
     pub(crate) backfills: &'a TaskScope,
+    pub(crate) toastdb: Option<&'a walshadow::toastdb::ToastDb>,
+    pub(crate) insert_gate: &'a Arc<walshadow::ch::InsertGate>,
+    pub(crate) stages: &'a Arc<walshadow::ops::stages::Stages>,
 }
 
 pub(crate) struct BuiltSourceDb {
@@ -161,8 +164,11 @@ pub(crate) async fn build_source_db(input: SourceDbInputs<'_>) -> anyhow::Result
         walshadow::copy_backfill::CopyBackfiller::new(
             pg,
             dest.clone(),
+            input.insert_gate.clone(),
+            input.toastdb.cloned(),
             mapping.clone(),
             input.stats.clone(),
+            input.stages.clone(),
             conn.catalog.clone(),
             desc_log.clone(),
             &input.spill_dir,

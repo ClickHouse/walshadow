@@ -209,6 +209,7 @@ async fn unresolvable_multixact_fails_greenfield_resolution() {
             mapping: Default::default(),
             config: Arc::default(),
             dest: walshadow::config::DestEmitter::new(Arc::new(emitter), None),
+            insert_gate: Arc::default(),
             stats,
             resolver: walshadow::toast::ToastResolver::disabled(),
             skip_initial: Default::default(),

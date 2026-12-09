@@ -42,6 +42,7 @@ const STOP_POLL: Duration = Duration::from_millis(100);
 #[derive(Clone)]
 pub struct WindowLegConfig {
     pub dest: Arc<crate::config::DestEmitter>,
+    pub insert_gate: Arc<crate::ch::InsertGate>,
     pub mapping: MappingHandle,
     pub config: Arc<ResolvedConfig>,
     /// Shared emitter counters
@@ -198,6 +199,7 @@ impl Leg {
         let (filter_rfns, targets) = replay_scope(&cfg.catalog);
         let tail = OwnedTail::spawn(
             cfg.dest.clone(),
+            cfg.insert_gate.clone(),
             cfg.dest.current().inserter_pool_size,
             cfg.stats.clone(),
             cfg.fatal.clone(),
@@ -570,6 +572,7 @@ mod tests {
         let stats = Arc::new(EmitterStats::default());
         let cfg = WindowLegConfig {
             dest: crate::config::DestEmitter::new(Arc::default(), None),
+            insert_gate: Arc::default(),
             mapping: crate::mapping::mapping_handle(Default::default()),
             config: Arc::new(ResolvedConfig::default()),
             stats,

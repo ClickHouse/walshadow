@@ -228,11 +228,11 @@ pub struct PendingManifest {
 }
 
 /// Rebuild pending tables on retry so failed passes leave no stale rows
-#[allow(clippy::too_many_arguments)]
 pub async fn ship(
     pending: PendingSpool,
     live: &MappingSnapshot,
     dest: Arc<crate::config::DestEmitter>,
+    gate: Arc<crate::ch::InsertGate>,
     stats: Arc<EmitterStats>,
     resolver: ToastResolver,
     config: Option<Arc<ResolvedConfig>>,
@@ -243,6 +243,7 @@ pub async fn ship(
         pending,
         live,
         dest,
+        gate,
         stats,
         resolver,
         config,
@@ -253,11 +254,11 @@ pub async fn ship(
     .map_err(|e| format!("pending visibility: {e:#}"))
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn ship_rows(
     pending: PendingSpool,
     live: &MappingSnapshot,
     dest: Arc<crate::config::DestEmitter>,
+    gate: Arc<crate::ch::InsertGate>,
     stats: Arc<EmitterStats>,
     resolver: ToastResolver,
     config: Option<Arc<ResolvedConfig>>,
@@ -347,6 +348,7 @@ async fn ship_rows(
 
     let tail = OwnedTail::spawn(
         dest.clone(),
+        gate,
         1,
         stats.clone(),
         Fatal::new(),

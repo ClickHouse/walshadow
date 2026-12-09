@@ -23,7 +23,7 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock, RwLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -61,10 +61,6 @@ const MAX_FROZEN: usize = 2;
 /// Retry delay when compaction fails and the floor hasn't moved
 const RETRY_MIN: Duration = Duration::from_millis(if cfg!(test) { 1 } else { 1000 });
 const RETRY_MAX: Duration = Duration::from_secs(60);
-
-/// One handle per directory: bootstrap, backfills and the live pipeline
-/// each build a resolver, and the log has one writer
-static OPEN: LazyLock<Mutex<HashMap<PathBuf, Weak<Owner>>>> = LazyLock::new(Default::default);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -232,17 +228,13 @@ fn missing_file(id: u32) -> ChunkStoreError {
 }
 
 impl ToastDb {
-    /// Shared handle to the store under `dir`, created empty when absent.
-    /// Replays logs past the manifest, drops a torn tail and removes files
-    /// nothing references
+    /// Store under `dir`, created empty when absent. Replays logs past the
+    /// manifest, drops a torn tail and removes files nothing references.
+    /// Clone the handle to share it, a second open of `dir` fails on its lock
     pub fn open(dir: &Path) -> Result<Self, ChunkStoreError> {
         std::fs::create_dir_all(dir)?;
         let dir = std::fs::canonicalize(dir)?;
-        let mut open = OPEN.lock().expect("toastdb stores poisoned");
-        if let Some(owner) = open.get(&dir).and_then(Weak::upgrade) {
-            return Ok(Self { owner, seed: false });
-        }
-        let (core, rx) = Inner::open(dir.clone())?;
+        let (core, rx) = Inner::open(dir)?;
         let core = Arc::new(core);
         let flusher = core.clone();
         let merger = core.clone();
@@ -258,7 +250,6 @@ impl ToastDb {
             core.maybe_freeze(&mut core.writer(), false);
         }
         let owner = Arc::new(Owner { core, workers });
-        open.insert(dir, Arc::downgrade(&owner));
         Ok(Self { owner, seed: false })
     }
 
@@ -1829,12 +1820,11 @@ mod tests {
         db.reset().unwrap();
         let id = db.id().unwrap().unwrap();
         db.put(&[birth(0, 1, 1, 0, 10)]).await.unwrap();
-        let again = ToastDb::open(dir.path()).unwrap();
         assert!(
-            Arc::ptr_eq(&db.owner, &again.owner),
+            ToastDb::open(dir.path()).is_err(),
             "one handle per directory"
         );
-        drop((db, again));
+        drop(db);
         let intact = std::fs::metadata(&log).unwrap().len();
         let file = OpenOptions::new().write(true).open(&log).unwrap();
         file.write_all_at(&[7; 20], intact).unwrap();

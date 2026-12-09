@@ -119,6 +119,7 @@ async fn partial_transaction_failure_returns_from_live_and_archived_replay() {
         wind_down: Duration::from_secs(5),
         mapping: walshadow::mapping::mapping_handle(emitter.tables.clone()),
         dest: walshadow::config::DestEmitter::new(Arc::new(emitter), None),
+        insert_gate: Arc::default(),
         config: Arc::new(ResolvedConfig::default()),
         stats: stats.clone(),
         resolver: ToastResolver::with_store(Arc::new(MemChunkStore::new()), stats),
@@ -245,6 +246,7 @@ async fn leg_reads_through_end_lsn_inside_its_first_segment() {
         let cfg = WindowLegConfig {
             wind_down: Duration::from_secs(5),
             dest: walshadow::config::DestEmitter::new(Arc::new(emitter(slot.ch_tcp)), None),
+            insert_gate: Arc::default(),
             mapping: walshadow::mapping::mapping_handle(emitter(slot.ch_tcp).tables),
             config: Arc::new(ResolvedConfig::default()),
             stats: Arc::new(EmitterStats::default()),
@@ -304,6 +306,7 @@ fn leg_cfg(
     WindowLegConfig {
         wind_down: Duration::from_secs(5),
         dest: walshadow::config::DestEmitter::new(Arc::new(emitter(port)), None),
+        insert_gate: Arc::default(),
         mapping: walshadow::mapping::mapping_handle(emitter(port).tables),
         config: Arc::new(ResolvedConfig::default()),
         stats: Arc::new(EmitterStats::default()),

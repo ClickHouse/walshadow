@@ -3,3 +3,4 @@ disallowed-methods = [
     { path = "tokio::runtime::Handle::spawn", reason = "enter runtime and use task_scope::spawn" },
     { path = "tokio::runtime::Runtime::spawn", reason = "enter runtime and use task_scope::spawn" },
 ]
+too-many-arguments-threshold = 12
