@@ -34,7 +34,7 @@ use tokio::sync::watch;
 
 use crate::catalog::type_bridge::{self, ResolvedColumn};
 use crate::ch::conn::{ChConn, connect_creating_database};
-use crate::ch::{EmitterError, exec_drain, is_retryable, quote_ident, types};
+use crate::ch::{EmitterError, exec_drain, is_retryable, query_strings, quote_ident, types};
 use crate::column_rules::ColumnRules;
 use crate::config::{ConfigResolver, DestEmitter, ResolvedConfig};
 #[cfg(feature = "test-support")]
@@ -59,6 +59,7 @@ use crate::schema::{
     ReplIdent, SchemaDiff, SchemaEvent, replident_key_attnums,
 };
 use crate::table_rules::{PartitionRoute, TableRule, TableRules};
+use clickhouse_c::BoxedAsyncClient;
 use foldhash::{HashMap, HashSet};
 use tokio_postgres::types::Oid;
 
@@ -460,12 +461,25 @@ impl DdlApplicator {
         }
         // Mapped dest created from the mapping when missing; IF NOT EXISTS
         // no-ops an operator-managed table and re-creates after strategy=drop.
-        if let Some(m) = self.mapping_for(&desc.rel_name) {
+        // Mapping takes types an existing destination holds
+        if let Some(mut m) = self.mapping_for(&desc.rel_name) {
+            let adopted = adoptions(&m.columns, &self.existing_types(&m.target).await?);
+            fold_diff_into_mapping(
+                &mut m,
+                desc,
+                &SchemaDiff::default(),
+                &adopted,
+                &cfg.column_rules,
+            );
             let settings = cfg.rule_for(desc);
             let shape = cfg.create_shape(&settings);
             let cols = mapping_columns(&m);
             self.create_dest(desc, &cols, &m.target, &shape).await?;
             self.create_tees(desc, &m, &cols, &shape).await?;
+            if !adopted.is_empty() {
+                self.fold_mapping_diff(desc, &SchemaDiff::default(), &adopted, cfg)
+                    .await;
+            }
             return Ok(());
         }
         // Operator opt-out (`replicate=false`) beats namespace auto_create:
@@ -474,7 +488,8 @@ impl DdlApplicator {
             self.stats.skipped += 1;
             return Ok(());
         }
-        let Some((cols, mapping)) = derive_added(cfg, desc) else {
+        let existing = self.added_existing_types(cfg, desc).await?;
+        let Some((cols, mapping)) = derive_added(cfg, desc, &existing) else {
             self.stats.skipped += 1;
             return Ok(());
         };
@@ -542,12 +557,18 @@ impl DdlApplicator {
     /// — the [`crate::config::ConfigResolver`] owns the opt-in mapping so it
     /// survives the republish full-swap. Idempotent: `IF NOT EXISTS` no-ops
     /// a re-create.
-    pub async fn ensure_ch_table(&mut self, desc: &RelDescriptor) -> Result<(), EmitterError> {
+    /// Returns mapped columns, which keep types an existing destination holds
+    pub async fn ensure_ch_table(
+        &mut self,
+        desc: &RelDescriptor,
+    ) -> Result<Vec<ColumnMapping>, EmitterError> {
         self.refresh_config();
-        let settings = self.config.rule_for(desc);
-        let target = self.config.create_target(&settings, &desc.rel_name);
-        let shape = self.config.create_shape(&settings);
-        let cols = descriptor_columns(desc, &self.config.column_rules);
+        let cfg = self.config.clone();
+        let settings = cfg.rule_for(desc);
+        let target = cfg.create_target(&settings, &desc.rel_name);
+        let shape = cfg.create_shape(&settings);
+        let existing = self.existing_types(&target).await?;
+        let cols = bridged_columns(desc, &cfg.column_rules, &existing);
         self.ensure_database(&target).await?;
         self.execute(&target, &render_create_table(desc, &cols, &target, &shape))
             .await?;
@@ -557,7 +578,8 @@ impl DdlApplicator {
             columns: cols.iter().map(DestColumn::mapping).collect(),
             tees: settings.tee.clone().unwrap_or_default(),
         };
-        self.create_tees(desc, &mapping, &cols, &shape).await
+        self.create_tees(desc, &mapping, &cols, &shape).await?;
+        Ok(mapping.columns)
     }
 
     async fn apply_changed(
@@ -606,7 +628,9 @@ impl DdlApplicator {
         // ClickHouse can reject key retypes; defer renames, additions, and drops
         ensure_unmoved(&self.mapping, &key, &mapped_at)?;
         let columns = &mapping.columns;
-        let retypes = plan_retypes(old, new, diff, columns, &cfg.column_rules);
+        // Read before ADD COLUMN, as prediction does
+        let existing = self.added_column_types(diff, &mapping.target).await?;
+        let mut retypes = plan_retypes(old, new, diff, columns, &cfg.column_rules);
         for clause in retypes.iter().flat_map(retype_clauses) {
             self.alter(&targets, &clause).await.map_err(|e| match e {
                 EmitterError::ServerException {
@@ -641,16 +665,31 @@ impl DdlApplicator {
             );
             self.alter(&targets, &clause).await?;
         }
+        // Auto-extend the TableMapping so the emitter ships post-DDL
+        // rows against the new shape without TOML edits; operator-pinned
+        // `target_name` overrides survive (only touch entries the
+        // applicator could have produced, by src_attnum match)
+        let mut after = mapping.clone();
+        fold_diff_into_mapping(&mut after, new, diff, &retypes, &cfg.column_rules);
+        let adopted = added_adoptions(columns, &after, diff, &existing);
         let oracle = self.oracle.clone();
         for att in &diff.added_columns {
             let pk_member = replident_key_attnums(new).contains(&att.attnum);
             let att = resolve_disk_default(oracle.as_deref(), new.rfn.db_node, att).await;
-            let resolved = type_bridge::map(&att, pk_member);
-            let (name, resolved) = apply_column_rule(
+            let resolved = type_bridge::map(&att, pk_member, cfg.column_rules.decimal512());
+            let (name, mut resolved) = apply_column_rule(
                 &att.name,
                 resolved,
                 cfg.column_rules.settings(&new.rel_name, &att.name),
             );
+            // Tees lacking the column take the primary's type, all share one block.
+            // Default rendered for another type may not cast
+            if let Some(a) = adopted.iter().find(|r| r.src_attnum == att.attnum) {
+                resolved = ResolvedColumn {
+                    ch_type: a.target_type.clone(),
+                    default_sql: None,
+                };
+            }
             self.alter(&targets, &add_column_clause(&name, &resolved))
                 .await?;
         }
@@ -661,10 +700,8 @@ impl DdlApplicator {
             let clause = format!("DROP COLUMN IF EXISTS {}", quote_ident(&column.target_name));
             self.alter(&targets, &clause).await?;
         }
-        // Auto-extend the TableMapping so the emitter ships post-DDL
-        // rows against the new shape without TOML edits; operator-pinned
-        // `target_name` overrides survive (only touch entries the
-        // applicator could have produced, by src_attnum match)
+        // Publish once so no batch encodes an added column as a type it lacks
+        retypes.extend(adopted);
         self.fold_mapping_diff(new, diff, &retypes, cfg).await;
         Ok(())
     }
@@ -993,7 +1030,7 @@ impl DdlApplicator {
         event: &SchemaEvent,
         mapping: &MappingSnapshot,
         config: Option<&ResolvedConfig>,
-    ) -> Option<(RelName, Option<TableMapping>)> {
+    ) -> Result<Option<(RelName, Option<TableMapping>)>, EmitterError> {
         // Resolver owns opt-outs, frozen routing state does not include them
         let excluded = match event {
             SchemaEvent::Added { desc } | SchemaEvent::Changed { new: desc, .. }
@@ -1003,7 +1040,77 @@ impl DdlApplicator {
             }
             _ => false,
         };
-        predict_route_effect(&self.plan_config(config), mapping, event, excluded)
+        let cfg = self.plan_config(config);
+        // Read before apply creates the table or column, as apply does
+        let existing = match event {
+            SchemaEvent::Added { desc } => match mapping.get(&desc.rel_name) {
+                Some(m) => self.existing_types(&m.target).await?,
+                None => self.added_existing_types(&cfg, desc).await?,
+            },
+            SchemaEvent::Changed { new, diff, .. } if mapping.contains_key(&new.rel_name) => {
+                let target = &mapping[&new.rel_name].target;
+                self.added_column_types(diff, target).await?
+            }
+            SchemaEvent::Changed { old, new, .. } if old.is_partition() || new.is_partition() => {
+                self.added_existing_types(&cfg, new).await?
+            }
+            _ => HashMap::default(),
+        };
+        Ok(predict_route_effect(
+            &cfg, mapping, event, excluded, &existing,
+        ))
+    }
+
+    /// [`Self::existing_types`] of the destination `Added` would create
+    async fn added_existing_types(
+        &mut self,
+        cfg: &DdlConfig,
+        desc: &RelDescriptor,
+    ) -> Result<HashMap<String, String>, EmitterError> {
+        if !cfg.auto_creates(desc) {
+            return Ok(HashMap::default());
+        }
+        let target = cfg.create_target(&cfg.rule_for(desc), &desc.rel_name);
+        self.existing_types(&target).await
+    }
+
+    /// [`Self::existing_types`] when `diff` adds columns
+    async fn added_column_types(
+        &mut self,
+        diff: &SchemaDiff,
+        target: &TableTarget,
+    ) -> Result<HashMap<String, String>, EmitterError> {
+        if diff.added_columns.is_empty() {
+            return Ok(HashMap::default());
+        }
+        self.existing_types(target).await
+    }
+
+    /// Destination column types by name, empty while destination is absent
+    async fn existing_types(
+        &mut self,
+        target: &TableTarget,
+    ) -> Result<HashMap<String, String>, EmitterError> {
+        self.client.select(target.instance.as_deref())?;
+        // Type before name: type text escapes tabs, names may hold them
+        let sql = format!(
+            "SELECT concat(type, '\\t', name) FROM system.columns \
+             WHERE database = {} AND table = {}",
+            type_bridge::sql_string_literal(&target.database),
+            type_bridge::sql_string_literal(&target.table),
+        );
+        let sql = sql.as_str();
+        let rows = self
+            .retry_selected(sql, |mut client| async move {
+                let result = query_strings(&mut client, sql).await;
+                (client, result)
+            })
+            .await?;
+        Ok(rows
+            .iter()
+            .filter_map(|row| row.split_once('\t'))
+            .map(|(ty, name)| (name.to_owned(), ty.to_owned()))
+            .collect())
     }
 
     fn plan_config(&self, frozen: Option<&ResolvedConfig>) -> DdlConfig {
@@ -1065,6 +1172,27 @@ impl DdlApplicator {
     /// the second apply
     async fn execute_selected(&mut self, sql: &str) -> Result<(), EmitterError> {
         tracing::debug!(target: "walshadow::ch_ddl", sql = %sql, "applying");
+        self.retry_selected(sql, |mut client| async move {
+            let result = exec_drain(&mut client, sql).await;
+            (client, result)
+        })
+        .await?;
+        #[cfg(feature = "test-support")]
+        if sql.starts_with("ALTER TABLE ") {
+            crash_test::hit(crash_test::Point::AfterAlter, u64::MAX);
+        }
+        Ok(())
+    }
+
+    /// Run `op` for `sql` on selected instance, reconnecting on failure
+    async fn retry_selected<T, Fut>(
+        &mut self,
+        sql: &str,
+        op: impl FnMut(BoxedAsyncClient) -> Fut,
+    ) -> Result<T, EmitterError>
+    where
+        Fut: Future<Output = (BoxedAsyncClient, Result<T, EmitterError>)>,
+    {
         self.client
             .retry_when(
                 |e| {
@@ -1077,10 +1205,7 @@ impl DdlApplicator {
                             }
                         )
                 },
-                |mut client| async move {
-                    let result = exec_drain(&mut client, sql).await;
-                    (client, result)
-                },
+                op,
                 |e, attempt| {
                     tracing::warn!(
                         target: "walshadow::ch_ddl",
@@ -1089,12 +1214,7 @@ impl DdlApplicator {
                     );
                 },
             )
-            .await?;
-        #[cfg(feature = "test-support")]
-        if sql.starts_with("ALTER TABLE ") {
-            crash_test::hit(crash_test::Point::AfterAlter, u64::MAX);
-        }
-        Ok(())
+            .await
     }
 }
 
@@ -1106,13 +1226,24 @@ fn predict_route_effect(
     mapping: &MappingSnapshot,
     event: &SchemaEvent,
     excluded: bool,
+    existing: &HashMap<String, String>,
 ) -> Option<(RelName, Option<TableMapping>)> {
     match event {
         SchemaEvent::Added { desc } => {
-            if mapping.contains_key(&desc.rel_name) || excluded {
+            if let Some(m) = mapping.get(&desc.rel_name) {
+                let adopted = adoptions(&m.columns, existing);
+                if adopted.is_empty() || !matches!(routing(desc, Some(&cfg.rules)), Routing::Own) {
+                    return None;
+                }
+                let mut m = m.as_ref().clone();
+                let none = SchemaDiff::default();
+                fold_diff_into_mapping(&mut m, desc, &none, &adopted, &cfg.column_rules);
+                return Some((desc.rel_name.clone(), Some(m)));
+            }
+            if excluded {
                 return None;
             }
-            derive_added(cfg, desc).map(|(_, m)| (desc.rel_name.clone(), Some(m)))
+            derive_added(cfg, desc, existing).map(|(_, m)| (desc.rel_name.clone(), Some(m)))
         }
         SchemaEvent::Changed { old, new, diff } => {
             if old.is_partition() || new.is_partition() {
@@ -1122,15 +1253,19 @@ fn predict_route_effect(
                         if mapping.contains_key(&new.rel_name) || excluded {
                             return None;
                         }
-                        return derive_added(cfg, new)
+                        return derive_added(cfg, new, existing)
                             .map(|(_, m)| (new.rel_name.clone(), Some(m)));
                     }
                     Routing::Own => {}
                 }
             }
-            let mut m = mapping.get(&new.rel_name).map(|m| m.as_ref().clone())?;
+            let before = mapping.get(&new.rel_name)?;
+            let mut m = before.as_ref().clone();
             let retypes = plan_retypes(old, new, diff, &m.columns, &cfg.column_rules);
             fold_diff_into_mapping(&mut m, new, diff, &retypes, &cfg.column_rules);
+            let adopted = added_adoptions(&before.columns, &m, diff, existing);
+            let none = SchemaDiff::default();
+            fold_diff_into_mapping(&mut m, new, &none, &adopted, &cfg.column_rules);
             Some((new.rel_name.clone(), Some(m)))
         }
         SchemaEvent::Dropped { rel_name, .. } => {
@@ -1150,12 +1285,16 @@ fn predict_route_effect(
 /// `CREATE TABLE` plus row-routing mapping `Added` derives for an unmapped,
 /// unexcluded rel, so rows and DDL land in same place. `None` when out of
 /// scope
-fn derive_added(cfg: &DdlConfig, desc: &RelDescriptor) -> Option<(Vec<DestColumn>, TableMapping)> {
+fn derive_added(
+    cfg: &DdlConfig,
+    desc: &RelDescriptor,
+    existing: &HashMap<String, String>,
+) -> Option<(Vec<DestColumn>, TableMapping)> {
     if !cfg.auto_creates(desc) {
         return None;
     }
     let settings = cfg.rule_for(desc);
-    let cols = descriptor_columns(desc, &cfg.column_rules);
+    let cols = bridged_columns(desc, &cfg.column_rules, existing);
     let mapping = TableMapping {
         target: cfg.create_target(&settings, &desc.rel_name),
         columns: cols.iter().map(DestColumn::mapping).collect(),
@@ -1325,12 +1464,16 @@ fn plan_retypes(
         let Some(column) = columns.iter().find(|c| c.src_attnum == attr.attnum) else {
             continue;
         };
-        if column.type_pinned {
+        // Columns not holding type derived from `old` belong to destination
+        let old_key = replident_key_attnums(old_desc).contains(&old.attnum);
+        if column.type_pinned
+            || retyped_target(&old_desc.rel_name, column, old, old_key, rules).is_some()
+        {
             tracing::warn!(
                 target: "walshadow::ch_ddl",
                 relation = %new.rel_name,
                 column = %column.target_name,
-                "source type change keeps pinned destination type"
+                "source type change keeps destination type"
             );
             continue;
         }
@@ -1414,6 +1557,7 @@ fn col_def(name: &str, resolved: &ResolvedColumn) -> String {
 }
 
 /// Destination column as CREATE and ADD COLUMN render it
+#[derive(PartialEq)]
 struct DestColumn {
     attnum: i16,
     name: String,
@@ -1435,18 +1579,31 @@ impl DestColumn {
     }
 }
 
-/// Bridged descriptor columns
-fn descriptor_columns(desc: &RelDescriptor, rules: &ColumnRules) -> Vec<DestColumn> {
+/// Bridged columns, keeping types an `existing` destination holds
+fn bridged_columns(
+    desc: &RelDescriptor,
+    rules: &ColumnRules,
+    existing: &HashMap<String, String>,
+) -> Vec<DestColumn> {
     let pk_attnums = replident_key_attnums(desc);
     let mut cols = Vec::with_capacity(desc.attributes.len());
     for att in desc.attributes.iter().filter(|a| !a.dropped) {
         let pk_member = pk_attnums.contains(&att.attnum);
-        let resolved = type_bridge::map(att, pk_member);
-        let (name, resolved) = apply_column_rule(
+        let resolved = type_bridge::map(att, pk_member, rules.decimal512());
+        let (name, mut resolved) = apply_column_rule(
             &att.name,
             resolved,
             rules.settings(&desc.rel_name, &att.name),
         );
+        // Default rendered for another type may not cast
+        if let Some(ty) = existing.get(&name)
+            && *ty != resolved.ch_type
+        {
+            resolved = ResolvedColumn {
+                ch_type: ty.clone(),
+                default_sql: None,
+            };
+        }
         cols.push(DestColumn {
             attnum: att.attnum,
             name,
@@ -1454,6 +1611,48 @@ fn descriptor_columns(desc: &RelDescriptor, rules: &ColumnRules) -> Vec<DestColu
         });
     }
     cols
+}
+
+/// Retypes onto types `existing` destination columns hold
+fn adoptions<'a>(
+    columns: impl IntoIterator<Item = &'a ColumnMapping>,
+    existing: &HashMap<String, String>,
+) -> Vec<Retype> {
+    columns
+        .into_iter()
+        .filter_map(|c| {
+            let ty = existing
+                .get(&c.target_name)
+                .filter(|ty| **ty != c.target_type)?;
+            Some(Retype {
+                src_attnum: c.src_attnum,
+                target_name: c.target_name.clone(),
+                target_type: ty.clone(),
+                kind: RetypeKind::Modify,
+            })
+        })
+        .collect()
+}
+
+/// [`adoptions`] for columns `diff` adds to `after`, skipping names `diff`
+/// drops or renames away from `before`, which `existing` predates
+fn added_adoptions(
+    before: &[ColumnMapping],
+    after: &TableMapping,
+    diff: &SchemaDiff,
+    existing: &HashMap<String, String>,
+) -> Vec<Retype> {
+    let vacated: HashSet<&str> = before
+        .iter()
+        .filter(|c| diff.dropped_columns.contains(&c.src_attnum))
+        .map(|c| c.target_name.as_str())
+        .chain(diff.renamed_columns.iter().map(|(_, old, _)| old.as_str()))
+        .collect();
+    let added = after.columns.iter().filter(|c| {
+        diff.added_columns.iter().any(|a| a.attnum == c.src_attnum)
+            && !vacated.contains(c.target_name.as_str())
+    });
+    adoptions(added, existing)
 }
 
 /// Mapped columns, the emitter's INSERT contract. Mapping keeps no defaults
@@ -1767,24 +1966,39 @@ fn warn_partition_order_by(
 /// Create `[ch] database` when the server doesn't have it, over a session on
 /// `default` — every other client names it in the handshake, which CH refuses
 /// outright for an absent database, so no connected client can create its own.
-/// `Ok(false)` when it was already there. Sibling databases (per-namespace
+/// `created = false` when it was already there. Sibling databases (per-namespace
 /// `target_database`) go through the applicator's own `ensure_database` instead
-pub async fn ensure_boot_database(cfg: &EmitterConfig) -> Result<bool, EmitterError> {
-    let mut created = ensure_instance_database(cfg).await?;
+pub async fn ensure_boot_database(cfg: &EmitterConfig) -> Result<BootProbe, EmitterError> {
+    let mut probe = ensure_instance_database(cfg).await?;
     for instance in cfg.instances.values() {
-        created |= ensure_instance_database(&instance.apply(cfg)).await?;
+        let next = ensure_instance_database(&instance.apply(cfg)).await?;
+        probe.created |= next.created;
+        probe.decimal512 &= next.decimal512;
     }
-    Ok(created)
+    Ok(probe)
 }
 
-async fn ensure_instance_database(cfg: &EmitterConfig) -> Result<bool, EmitterError> {
-    connect_creating_database(cfg)
-        .await
-        .map(|(_, created)| created)
+/// Destination facts boot learns from every instance
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BootProbe {
+    pub created: bool,
+    /// Every server accepts `Decimal512`, ClickHouse 26.12+
+    pub decimal512: bool,
+}
+
+async fn ensure_instance_database(cfg: &EmitterConfig) -> Result<BootProbe, EmitterError> {
+    let (client, created) = connect_creating_database(cfg).await?;
+    let decimal512 = client
+        .server_info()
+        .is_some_and(|i| (i.version_major, i.version_minor) >= (26, 12));
+    Ok(BootProbe {
+        created,
+        decimal512,
+    })
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::mapping::derive::derive_columns_for_mapping;
     use crate::mapping::{ColumnMapping, TableMapping};
@@ -1837,7 +2051,12 @@ mod tests {
         shape: &CreateShape<'_>,
         rules: &ColumnRules,
     ) -> String {
-        render_create_table(desc, &descriptor_columns(desc, rules), target, shape)
+        render_create_table(
+            desc,
+            &bridged_columns(desc, rules, &HashMap::default()),
+            target,
+            shape,
+        )
     }
 
     fn render_from_mapping(
@@ -2112,6 +2331,89 @@ mod tests {
     }
 
     #[test]
+    fn bridged_columns_keep_type_existing_destination_holds() {
+        let mut wide = att(2, "amount", crate::schema::NUMERICOID, true, None);
+        wide.typmod = ((100 << 16) | 2) + 4;
+        let d = desc(
+            "wide",
+            vec![att(1, "id", INT4OID, true, None), wide.clone(), {
+                let mut other = wide;
+                other.attnum = 3;
+                other.name = "fresh".into();
+                other
+            }],
+            Some(vec![1]),
+        );
+        let types = |rules: &ColumnRules, existing: &[(&str, &str)]| {
+            let existing = existing
+                .iter()
+                .map(|&(n, t)| (n.to_owned(), t.to_owned()))
+                .collect();
+            bridged_columns(&d, rules, &existing)
+                .into_iter()
+                .map(|c| c.resolved.ch_type)
+                .collect::<Vec<_>>()
+        };
+        let narrow = ColumnRules::default();
+        let wide = ColumnRules::default().with_decimal512(true);
+        assert_eq!(types(&narrow, &[]), ["Int32", "String", "String"]);
+        assert_eq!(
+            types(&wide, &[]),
+            ["Int32", "Decimal(100, 2)", "Decimal(100, 2)"]
+        );
+        // Destination made before ClickHouse upgrade keeps its String
+        assert_eq!(
+            types(&wide, &[("id", "Int32"), ("amount", "String")]),
+            ["Int32", "String", "Decimal(100, 2)"]
+        );
+        assert_eq!(
+            types(
+                &narrow,
+                &[("amount", "Decimal(100, 2)"), ("fresh", "Int64")]
+            ),
+            ["Int32", "Decimal(100, 2)", "Int64"]
+        );
+    }
+
+    /// Added columns adopt what ClickHouse holds, unless the same diff drops
+    /// or renames that name away first
+    #[test]
+    fn added_columns_adopt_only_names_the_diff_keeps() {
+        let col = |attnum, name: &str| ColumnMapping {
+            src_attnum: attnum,
+            target_name: name.into(),
+            target_type: "Nullable(Int32)".into(),
+            type_pinned: false,
+        };
+        let before = [col(1, "gone"), col(2, "old")];
+        let after = TableMapping {
+            target: TableTarget::new("db", "t"),
+            columns: vec![col(2, "new"), col(3, "gone"), col(4, "old"), col(5, "kept")],
+            tees: Vec::new(),
+        };
+        let diff = SchemaDiff {
+            added_columns: [3, 4, 5]
+                .map(|n| att(n, "c", INT4OID, false, None))
+                .to_vec(),
+            dropped_columns: vec![1],
+            renamed_columns: vec![(2, "old".into(), "new".into())],
+            type_changes: vec![],
+        };
+        let existing = ["gone", "old", "new", "kept"]
+            .map(|n| (n.to_owned(), "String".to_owned()))
+            .into_iter()
+            .collect();
+        let adopted = added_adoptions(&before, &after, &diff, &existing);
+        assert_eq!(
+            adopted
+                .iter()
+                .map(|r| (r.src_attnum, r.target_type.as_str()))
+                .collect::<Vec<_>>(),
+            [(5, "String")]
+        );
+    }
+
+    #[test]
     fn pattern_entry_decides_scope_and_destination() {
         use crate::table_rules::{TableRule, TableRulesBuilder};
         let mut b = TableRulesBuilder::new();
@@ -2327,7 +2629,7 @@ mod tests {
             TSVECTOROID,
             &short_varlena(&[0x01, 0x20, 0x00]),
         )));
-        let resolved = type_bridge::map(&labels, false);
+        let resolved = type_bridge::map(&labels, false, false);
         assert_eq!(
             add_column_clause("labels", &resolved),
             "ADD COLUMN IF NOT EXISTS `labels` String"
@@ -2355,7 +2657,7 @@ mod tests {
         labels.type_byval = false;
         labels.type_len = -1;
         labels.type_storage = b'x';
-        let resolved = type_bridge::map(&labels, false);
+        let resolved = type_bridge::map(&labels, false, false);
         assert_eq!(
             add_column_clause("labels", &resolved),
             r#"ADD COLUMN IF NOT EXISTS `labels` String DEFAULT '{"a": 1}'"#
@@ -3039,6 +3341,49 @@ mod tests {
         );
     }
 
+    #[test]
+    fn plan_retypes_keeps_destination_owned_types() {
+        use crate::schema::{NUMERICOID, compute_schema_diff};
+        let numeric = |attnum, name, precision: i32, not_null| {
+            let mut a = att(attnum, name, NUMERICOID, not_null, None);
+            a.typmod = ((precision << 16) | 2) + 4;
+            a
+        };
+        let old = desc(
+            "t",
+            vec![
+                att(1, "id", INT4OID, true, None),
+                numeric(2, "nulls", 100, false),
+                numeric(3, "widens", 100, true),
+                att(4, "kept", INT4OID, true, None),
+            ],
+            Some(vec![1]),
+        );
+        let rules = ColumnRules::default().with_decimal512(true);
+        let mut columns = derive_columns_for_mapping(&old, &rules);
+        // Made as String before ClickHouse upgrade, Nullable kept after SET NOT NULL
+        columns[1].target_type = "Nullable(String)".into();
+        columns[2].target_type = "String".into();
+        columns[3].target_type = "Nullable(Int32)".into();
+        let new = desc(
+            "t",
+            vec![
+                att(1, "id", INT4OID, true, None),
+                numeric(2, "nulls", 100, true),
+                numeric(3, "widens", 120, true),
+                att(4, "kept", INT8OID, true, None),
+            ],
+            Some(vec![1]),
+        );
+        let diff = compute_schema_diff(&old, &new);
+        let retypes = plan_retypes(&old, &new, &diff, &columns, &rules);
+        assert_eq!(
+            retypes.iter().flat_map(retype_clauses).collect::<Vec<_>>(),
+            ["MODIFY COLUMN IF EXISTS `kept` Nullable(Int64)"],
+            "String columns skip fallible casts PostgreSQL rewrite won't refill"
+        );
+    }
+
     fn orders_mapping() -> (RelName, foldhash::HashMap<RelName, TableMapping>) {
         let rel = RelName::new("public", "orders");
         let map = [(
@@ -3107,14 +3452,14 @@ mod tests {
             rel_name: rel.clone(),
             partition: None,
         };
-        let predicted = predict_route_effect(&cfg, &frozen, &dropped, false);
+        let predicted = predict_route_effect(&cfg, &frozen, &dropped, false, &HashMap::default());
         assert!(
             matches!(predicted, Some((r, None)) if r == rel),
             "frozen version still maps the rel"
         );
         let live = handle.snapshot();
         assert!(
-            predict_route_effect(&cfg, &live, &dropped, false).is_none(),
+            predict_route_effect(&cfg, &live, &dropped, false, &HashMap::default()).is_none(),
             "live handle moved on"
         );
     }
@@ -3148,17 +3493,17 @@ mod tests {
             )),
         };
         let empty = MappingSnapshot::default();
-        let predicted = predict_route_effect(&cfg, &empty, &added, false);
+        let predicted = predict_route_effect(&cfg, &empty, &added, false, &HashMap::default());
         assert!(
             matches!(&predicted, Some((r, Some(m))) if &*r.name == "fresh" && m.target.table == "public_fresh"),
             "{predicted:?}"
         );
         assert!(
-            predict_route_effect(&cfg, &empty, &added, true).is_none(),
+            predict_route_effect(&cfg, &empty, &added, true, &HashMap::default()).is_none(),
             "operator opt-out wins"
         );
         cfg.replicate_all = false;
-        assert!(predict_route_effect(&cfg, &empty, &added, false).is_none());
+        assert!(predict_route_effect(&cfg, &empty, &added, false, &HashMap::default()).is_none());
     }
 
     #[tokio::test]
@@ -3407,17 +3752,17 @@ mod tests {
         let added = SchemaEvent::Added {
             desc: Arc::new(leaf.clone()),
         };
-        assert!(predict_route_effect(&cfg, &empty, &added, false).is_none());
+        assert!(predict_route_effect(&cfg, &empty, &added, false, &HashMap::default()).is_none());
         let root = SchemaEvent::Added {
             desc: Arc::new(m.clone()),
         };
-        assert!(predict_route_effect(&cfg, &empty, &root, false).is_some());
+        assert!(predict_route_effect(&cfg, &empty, &root, false, &HashMap::default()).is_some());
         let attach = SchemaEvent::Changed {
             old: standalone.clone(),
             new: Arc::new(leaf.clone()),
             diff: SchemaDiff::default(),
         };
-        assert!(predict_route_effect(&cfg, &empty, &attach, false).is_none());
+        assert!(predict_route_effect(&cfg, &empty, &attach, false, &HashMap::default()).is_none());
         let own = DdlConfig {
             rules: Arc::new(rules_with(
                 "m_eu",
@@ -3434,7 +3779,7 @@ mod tests {
             diff: SchemaDiff::default(),
         };
         assert!(
-            predict_route_effect(&own, &empty, &altered, false).is_none(),
+            predict_route_effect(&own, &empty, &altered, false, &HashMap::default()).is_none(),
             "unmapped partition with its own destination"
         );
         let detach = SchemaEvent::Changed {
@@ -3442,15 +3787,15 @@ mod tests {
             new: standalone,
             diff: SchemaDiff::default(),
         };
-        let predicted = predict_route_effect(&cfg, &empty, &detach, false);
+        let predicted = predict_route_effect(&cfg, &empty, &detach, false, &HashMap::default());
         assert!(
             matches!(&predicted, Some((r, Some(_))) if &*r.name == "m_eu"),
             "{predicted:?}"
         );
-        assert!(predict_route_effect(&cfg, &empty, &detach, true).is_none());
+        assert!(predict_route_effect(&cfg, &empty, &detach, true, &HashMap::default()).is_none());
     }
 
-    fn base_cfg() -> DdlConfig {
+    pub(crate) fn base_cfg() -> DdlConfig {
         DdlConfig {
             instances: Default::default(),
             drop_table_strategy: DropTableStrategy::Warn,
@@ -3472,7 +3817,10 @@ mod tests {
 
     /// Applicator whose connection refuses every dial, so a path that
     /// reaches ClickHouse fails the test
-    fn offline(cfg: DdlConfig, map: foldhash::HashMap<RelName, TableMapping>) -> DdlApplicator {
+    pub(crate) fn offline(
+        cfg: DdlConfig,
+        map: foldhash::HashMap<RelName, TableMapping>,
+    ) -> DdlApplicator {
         let emitter = EmitterConfig {
             conn: crate::emitter_config::InstanceConfig {
                 host: "127.0.0.1".into(),

@@ -85,7 +85,8 @@ pub async fn run(opts: InitOpts) -> Result<()> {
     println!("\ndestination {}:{}", ch_cfg.conn.host, ch_cfg.conn.port);
     let created_db = crate::ch_ddl::ensure_boot_database(&ch_cfg)
         .await
-        .context("connect ClickHouse")?;
+        .context("connect ClickHouse")?
+        .created;
     let ch_client = crate::ch::connect_client(&ch_cfg)
         .await
         .context("connect ClickHouse")?;

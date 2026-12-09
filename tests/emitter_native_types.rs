@@ -1,6 +1,6 @@
 //! F4 — native CH type encoding, driven through the insert tail
-//! (batcher → inserter) against a real ClickHouse: `numeric(p≤76,s)` →
-//! `Decimal(p,s)` (scaled integer), `time` → `Time64(6)` (microseconds
+//! (batcher → inserter) against a real ClickHouse: `numeric(p≤153,s)` →
+//! `Decimal(p,s)` (scaled integer, p > 76 where server has `Decimal512`), `time` → `Time64(6)` (microseconds
 //! since midnight), `timetz` → `String` (lossless text with zone).
 //! Confirms the wire encoding the bridge advertises matches what the
 //! server stores. The encoding path (`TableEncoder::append_row` →
@@ -82,6 +82,7 @@ fn rel_descriptor() -> RelDescriptor {
             attr(3, "nw", NUMERICOID, -1),
             attr(4, "t", TIMEOID, 8),
             attr(5, "tz", TIMETZOID, 12),
+            attr(6, "nx", NUMERICOID, -1),
         ],
     }
 }
@@ -97,19 +98,29 @@ async fn native_numeric_time_timetz_round_trip() {
     let ch = fx::ChServer::spawn(ch_tmp, slot.ch_tcp, slot.ch_http).expect("spawn ch");
     ch.query("CREATE DATABASE IF NOT EXISTS walshadow_test")
         .expect("create db");
-    ch.query(
+    let families = ch
+        .query("SELECT count() FROM system.data_type_families WHERE name = 'Decimal512'")
+        .expect("type families");
+    let nx_type = if families.trim() == "1" {
+        "Decimal(100, 2)"
+    } else {
+        "String"
+    };
+    ch.query(&format!(
         "CREATE OR REPLACE TABLE walshadow_test.things (\
             id Int32,\
             n Decimal(10, 2),\
             nw Decimal(50, 2),\
             t Time64(6),\
             tz String,\
+            nx {nx_type},\
             _lsn UInt64,\
             _xid UInt32,\
             _commit_ts DateTime64(6, 'UTC'), _is_deleted Bool\
          ) ENGINE = ReplacingMergeTree(_lsn, _is_deleted) ORDER BY id",
-    )
+    ))
     .expect("create dest table");
+    let nx = format!("-{}.25", "9".repeat(98));
 
     let cfg = EmitterConfig {
         conn: InstanceConfig {
@@ -157,6 +168,12 @@ async fn native_numeric_time_timetz_round_trip() {
                 target_type: "String".into(),
                 type_pinned: false,
             },
+            ColumnMapping {
+                src_attnum: 6,
+                target_name: "nx".into(),
+                target_type: nx_type.into(),
+                type_pinned: false,
+            },
         ],
         tees: Vec::new(),
     });
@@ -191,6 +208,7 @@ async fn native_numeric_time_timetz_round_trip() {
                     Some(build::micros(MICROS)),
                     // UTC+2 → PG stores tz_seconds west-positive = -7200.
                     Some(build::timetz(MICROS, -7200)),
+                    Some(build::numeric(&nx)),
                 ],
                 partial: false,
             }),
@@ -253,6 +271,11 @@ async fn native_numeric_time_timetz_round_trip() {
         row.trim(),
         "123456789012345678901234567890123456789012345678.12"
     );
+
+    let row = ch
+        .query("SELECT toString(nx) FROM walshadow_test.things FINAL WHERE id = 1")
+        .expect("ch select");
+    assert_eq!(row.trim(), nx, "{nx_type}");
 }
 
 /// walshadow's DDL enables `Time64` itself, so it works, `CREATE … AS` clones

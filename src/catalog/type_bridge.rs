@@ -14,7 +14,7 @@
 //! | `int2/4/8` | `Int16/32/64` | |
 //! | `oid` | `UInt32` | |
 //! | `float4/8` | `Float32/64` | |
-//! | `numeric(p,s)` | `Decimal(p,s)` (p ≤ 76), else `String` | |
+//! | `numeric(p,s)` | `Decimal(p,s)` (p ≤ 76, or 153 with `Decimal512`), else `String` | |
 //! | `varchar(n)`, `bpchar(n)`, `text`, `name` | `String` | CH has no length cap |
 //! | `bytea` | `String` | CH binary lands in String columns |
 //! | `date` | `Date32` | infinity requires explicit substitution |
@@ -61,7 +61,9 @@ use walrus::time::civil_from_days;
 /// PG `VARHDRSZ`, 4-byte varlena header, used by `typmod` packing
 const VARHDRSZ: i32 = 4;
 /// CH `Decimal256` precision ceiling
-const CH_DECIMAL_MAX_PRECISION: i32 = 76;
+const CH_DECIMAL256_MAX_PRECISION: i32 = 76;
+/// CH `Decimal512` precision ceiling, CH 26.12+
+const CH_DECIMAL512_MAX_PRECISION: i32 = 153;
 /// PG `MAX_TIMESTAMP_PRECISION` and `MAX_TIME_PRECISION`
 const PG_TEMPORAL_MAX_PRECISION: i32 = 6;
 
@@ -73,9 +75,10 @@ pub struct ResolvedColumn {
     pub default_sql: Option<String>,
 }
 
-/// `pk_member = true` forces non-nullable: CH refuses `Nullable` in `ORDER BY`
-pub fn map(att: &RelAttr, pk_member: bool) -> ResolvedColumn {
-    let inner = base_type_for(att);
+/// `pk_member = true` forces non-nullable: CH refuses `Nullable` in `ORDER BY`.
+/// `decimal512` raises `numeric` precision ceiling to 153
+pub fn map(att: &RelAttr, pk_member: bool, decimal512: bool) -> ResolvedColumn {
+    let inner = base_type_for(att, decimal512);
     let nullable = !pk_member
         && !att.not_null
         && !matches!(types::kind(&inner), Some(Kind::Array | Kind::Map));
@@ -92,7 +95,7 @@ pub fn map(att: &RelAttr, pk_member: bool) -> ResolvedColumn {
 }
 
 /// Inner CH type without `Nullable(_)`; [`map`] adds wrap
-pub fn base_type_for(att: &RelAttr) -> String {
+pub fn base_type_for(att: &RelAttr, decimal512: bool) -> String {
     match att.type_oid {
         BOOLOID => "Bool".into(),
         CHAROID => "Int8".into(),
@@ -103,7 +106,7 @@ pub fn base_type_for(att: &RelAttr) -> String {
         OID8OID | XID8OID | PG_LSNOID => "UInt64".into(),
         FLOAT4OID => "Float32".into(),
         FLOAT8OID => "Float64".into(),
-        NUMERICOID => numeric_ch_type(att.typmod),
+        NUMERICOID => numeric_ch_type(att.typmod, decimal512),
         TEXTOID | VARCHAROID | BPCHAROID | NAMEOID | BYTEAOID => "String".into(),
         DATEOID => "Date32".into(),
         // `ch::exec_drain` sends `enable_time_time64_type` that Time64 DDL needs
@@ -175,9 +178,10 @@ fn render_default(att: &RelAttr, ch_inner: &str) -> Option<String> {
 }
 
 /// Decode `pg_attribute.atttypmod` for `numeric(p, s)`. Falls back to
-/// `String` when precision > 76, scale outside `0 ≤ s ≤ p`, or typmod unset
-/// (`-1` unconstrained numeric may hold NaN/±Inf that `Decimal` can't hold)
-fn numeric_ch_type(typmod: i32) -> String {
+/// `String` when precision exceeds CH ceiling, scale outside `0 ≤ s ≤ p`, or
+/// typmod unset (`-1` unconstrained numeric may hold NaN/±Inf that `Decimal`
+/// can't hold)
+fn numeric_ch_type(typmod: i32, decimal512: bool) -> String {
     if typmod < VARHDRSZ {
         return "String".into();
     }
@@ -191,7 +195,12 @@ fn numeric_ch_type(typmod: i32) -> String {
     } else {
         scale_raw
     };
-    if !(1..=CH_DECIMAL_MAX_PRECISION).contains(&precision) || scale < 0 || scale > precision {
+    let max = if decimal512 {
+        CH_DECIMAL512_MAX_PRECISION
+    } else {
+        CH_DECIMAL256_MAX_PRECISION
+    };
+    if !(1..=max).contains(&precision) || scale < 0 || scale > precision {
         return "String".into();
     }
     format!("Decimal({precision}, {scale})")
@@ -254,9 +263,14 @@ pub(crate) fn column_literal(buf: &ColumnBuf, ch_inner: &str) -> Option<String> 
             bytes.try_into().ok()?,
         )))),
         Kind::Float64 => Some(format_float(f64::from_le_bytes(bytes.try_into().ok()?))),
-        Kind::Decimal32 | Kind::Decimal64 | Kind::Decimal128 | Kind::Decimal256 => Some(
-            decimal_le_to_text(bytes, u8::try_from(view.decimal_scale()?).ok()?),
-        ),
+        Kind::Decimal32
+        | Kind::Decimal64
+        | Kind::Decimal128
+        | Kind::Decimal256
+        | Kind::Decimal512 => Some(decimal_le_to_text(
+            bytes,
+            u8::try_from(view.decimal_scale()?).ok()?,
+        )),
         // `toDate32` counts days from 1970-01-01
         Kind::Date32 => Some(format!(
             "toDate32({})",
@@ -350,7 +364,7 @@ fn format_uuid(b: &[u8; 16]) -> AsciiArray<36> {
 
 /// CH SQL string literal. Doubles single quotes and backslashes; raw UTF-8
 /// stays literal inside `'…'`
-fn sql_string_literal(s: &str) -> String {
+pub(crate) fn sql_string_literal(s: &str) -> String {
     sql_bytes_literal(s.as_bytes())
 }
 
@@ -452,6 +466,14 @@ mod tests {
     use crate::decode::datum::{Datum, build};
     use crate::decode::heap_decoder::{SIZE_OF_HEAP_HEADER, form_block_data, raw_missing_array};
     use crate::schema::RelAttr;
+
+    fn map(att: &RelAttr, pk_member: bool) -> ResolvedColumn {
+        super::map(att, pk_member, false)
+    }
+
+    fn base_type_for(att: &RelAttr) -> String {
+        super::base_type_for(att, false)
+    }
 
     /// Literal of `v` stored as a `type_oid` fast default, for `ch_inner`
     fn literal(type_oid: u32, type_len: i16, v: &Datum, ch_inner: &str) -> Option<String> {
@@ -659,9 +681,15 @@ mod tests {
             base_type_for(&attr(NUMERICOID, tm, true, None)),
             "Decimal(76, 10)"
         );
-        // p=77 beyond Decimal256 → String
+        // p=77 beyond Decimal256 → String, Decimal512 up to p=153
         let tm = ((77i32 << 16) | 10) + VARHDRSZ;
         assert_eq!(base_type_for(&attr(NUMERICOID, tm, true, None)), "String");
+        let wide = |p: i32| {
+            super::base_type_for(&attr(NUMERICOID, (p << 16) + VARHDRSZ, true, None), true)
+        };
+        assert_eq!(wide(77), "Decimal(77, 0)");
+        assert_eq!(wide(153), "Decimal(153, 0)");
+        assert_eq!(wide(154), "String");
         // negative scale → String
         let tm = ((10i32 << 16) | 0xFFFF) + VARHDRSZ;
         assert_eq!(base_type_for(&attr(NUMERICOID, tm, true, None)), "String");
@@ -742,9 +770,13 @@ mod tests {
 
     #[test]
     fn default_for_bool_renders_true_false() {
-        let r = map(&attr(BOOLOID, -1, true, Some("t")), false);
+        let bool_attr = |missing| RelAttr {
+            type_len: 1,
+            ..attr(BOOLOID, -1, true, Some(missing))
+        };
+        let r = map(&bool_attr("t"), false);
         assert_eq!(r.default_sql.as_deref(), Some("true"));
-        let r = map(&attr(BOOLOID, -1, true, Some("f")), false);
+        let r = map(&bool_attr("f"), false);
         assert_eq!(r.default_sql.as_deref(), Some("false"));
     }
 
@@ -1086,7 +1118,7 @@ mod tests {
             width: bytes.len(),
             bytes: bytes.to_vec(),
         };
-        let cases: [(&[u8], &str, &str); 11] = [
+        let cases: [(&[u8], &str, &str); 12] = [
             (&[0xFE], "Int8", "-2"),
             (&(-3i16).to_le_bytes(), "Int16", "-3"),
             (&(-5i64).to_le_bytes(), "Int64", "-5"),
@@ -1098,6 +1130,7 @@ mod tests {
             (&(-0.25f64).to_le_bytes(), "Float64", "-0.25"),
             (&7i64.to_le_bytes(), "Time64(3)", "'00:00:00.007'"),
             (&(-5i32).to_le_bytes(), "Decimal(9, 0)", "-5"),
+            (&[0xFF; 64], "Decimal(100, 1)", "-0.1"),
         ];
         for (bytes, ch, want) in cases {
             assert_eq!(

@@ -233,10 +233,12 @@ impl ColumnEncoding {
         }
     }
 
-    pub(crate) fn choose(att: Option<&RelAttr>, ast: &TypeAst) -> Self {
+    /// Local when the source codec writes `ast`'s wire, else shadow
+    /// conversion. Carries the `Decimal` layout a local numeric scales into
+    pub(crate) fn choose(att: Option<&RelAttr>, ast: &TypeAst) -> (Self, Option<DecimalWire>) {
         let Some(att) = att else {
             // Predeclared post-ALTER column has only default cells
-            return if composite_target(ast) {
+            let encoding = if composite_target(ast) {
                 Self::Oracle {
                     source_type_oid: 0,
                     source_typmod: -1,
@@ -244,21 +246,75 @@ impl ColumnEncoding {
             } else {
                 Self::Local
             };
+            return (encoding, decimal_wire_of(ast));
         };
-        if local_array(att, ast) {
-            return Self::Local;
-        }
-        if composite_target(ast)
-            || !crate::decode::heap_decoder::local_matrix_covers(att.type_oid, att.type_len)
-        {
-            Self::Oracle {
-                source_type_oid: att.type_oid,
-                source_typmod: att.typmod,
-            }
-        } else {
-            Self::Local
+        let codec = Codec::choose(att);
+        let local = matches!(codec, Codec::Array(_))
+            || (!composite_target(ast)
+                && crate::decode::heap_decoder::local_matrix_covers(att.type_oid, att.type_len));
+        match local.then(|| local_wire(att, codec, ast)).flatten() {
+            Some(decimal) => (Self::Local, decimal),
+            None => (
+                Self::Oracle {
+                    source_type_oid: att.type_oid,
+                    source_typmod: att.typmod,
+                },
+                decimal_wire_of(ast),
+            ),
         }
     }
+}
+
+/// `Decimal` layout when `codec` writes `dest`'s wire for `att`, `None`
+/// when it writes another wire
+fn local_wire(att: &RelAttr, codec: Codec, dest: &TypeAst) -> Option<Option<DecimalWire>> {
+    use crate::schema::{FLOAT4OID, FLOAT8OID};
+    let inner = types::strip_nullable(dest.view());
+    let kind = inner.kind()?;
+    let text = inner.elem_size() == 0;
+    let fits = match codec {
+        Codec::Numeric => {
+            if let Some(wire) = decimal_wire_of(dest) {
+                return Some(Some(wire));
+            }
+            // Unsigned would wrap negatives
+            let width = match kind {
+                Kind::Int32 => DecimalWidth::D32,
+                Kind::Int64 => DecimalWidth::D64,
+                Kind::Int128 => DecimalWidth::D128,
+                Kind::Int256 => DecimalWidth::D256,
+                Kind::Int512 => DecimalWidth::D512,
+                _ => return text.then_some(None),
+            };
+            return Some(Some(DecimalWire { scale: 0, width }));
+        }
+        Codec::Le => match att.type_oid {
+            FLOAT4OID => kind == Kind::Float32,
+            FLOAT8OID => kind == Kind::Float64,
+            // Same-width integers reinterpret, eg Int32 as UInt32
+            _ => {
+                matches!(
+                    kind,
+                    Kind::Bool
+                        | Kind::Int8
+                        | Kind::Int16
+                        | Kind::Int32
+                        | Kind::Int64
+                        | Kind::UInt8
+                        | Kind::UInt16
+                        | Kind::UInt32
+                        | Kind::UInt64
+                ) && usize::try_from(att.type_len) == Ok(inner.elem_size())
+            }
+        },
+        Codec::Date => kind == Kind::Date32,
+        Codec::Time => kind == Kind::Time64,
+        Codec::Timestamp => kind == Kind::DateTime64,
+        Codec::Uuid => kind == Kind::Uuid,
+        Codec::Array(_) => local_array(att, dest),
+        _ => text,
+    };
+    fits.then_some(None)
 }
 
 /// Render type identically on both protocol sides
@@ -311,7 +367,7 @@ fn composite_target(ast: &TypeAst) -> bool {
     )
 }
 
-/// Physical wire width of a CH `Decimal`: one of four signed-integer
+/// Physical wire width of a CH `Decimal`: one of five signed-integer
 /// backings. Discriminants are the byte widths, so `as usize` recovers
 /// the size.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -320,6 +376,7 @@ pub(crate) enum DecimalWidth {
     D64 = 8,
     D128 = 16,
     D256 = 32,
+    D512 = 64,
 }
 
 impl DecimalWidth {
@@ -963,6 +1020,7 @@ pub(crate) fn decimal_wire_of(ast: &TypeAst) -> Option<DecimalWire> {
         Kind::Decimal64 => DecimalWidth::D64,
         Kind::Decimal128 => DecimalWidth::D128,
         Kind::Decimal256 => DecimalWidth::D256,
+        Kind::Decimal512 => DecimalWidth::D512,
         _ => return None,
     };
     Some(DecimalWire {
@@ -971,72 +1029,26 @@ pub(crate) fn decimal_wire_of(ast: &TypeAst) -> Option<DecimalWire> {
     })
 }
 
-/// Buffer shape a type encodes into, Nullable-transparent (the null map is
-/// orthogonal to the value wire).
-enum WireShape {
-    Fixed(usize),
-    Str,
-}
+/// Byte width of widest CH `Decimal`, `Decimal512`
+const DECIMAL_MAX_BYTES: usize = 64;
 
-fn wire_shape_of(ast: &TypeAst) -> Option<(WireShape, Kind)> {
-    let inner = types::strip_nullable(ast.view());
-    let shape = match inner.elem_size() {
-        0 => WireShape::Str,
-        w => WireShape::Fixed(w),
-    };
-    Some((shape, inner.kind()?))
-}
+/// Unsigned magnitude in `L` little-endian 64-bit limbs
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Mag<const L: usize>([u64; L]);
 
-/// Keep temporal kinds compatible; Decimal conversion also permits String
-/// or signed integers. Other scalar overrides require matching wire shape.
-pub(crate) fn override_wire(default: &TypeAst, over: &TypeAst) -> Option<Option<DecimalWire>> {
-    let source_kind = types::strip_nullable(default.view()).kind();
-    let target_kind = types::strip_nullable(over.view()).kind();
-    let temporal = |k| matches!(k, Some(Kind::Date32 | Kind::DateTime64 | Kind::Time64));
-    if temporal(source_kind) || temporal(target_kind) {
-        return (source_kind == target_kind).then_some(None);
-    }
-    if decimal_wire_of(default).is_some() {
-        if let Some(w) = decimal_wire_of(over) {
-            return Some(Some(w));
-        }
-        return match wire_shape_of(over)? {
-            (WireShape::Str, _) => Some(None),
-            (WireShape::Fixed(_), kind) => {
-                let width = match kind {
-                    Kind::Int32 => DecimalWidth::D32,
-                    Kind::Int64 => DecimalWidth::D64,
-                    Kind::Int128 => DecimalWidth::D128,
-                    Kind::Int256 => DecimalWidth::D256,
-                    _ => return None,
-                };
-                Some(Some(DecimalWire { scale: 0, width }))
-            }
-        };
-    }
-    match (wire_shape_of(default)?.0, wire_shape_of(over)?.0) {
-        (WireShape::Str, WireShape::Str) => Some(None),
-        (WireShape::Fixed(a), WireShape::Fixed(b)) if a == b => {
-            if decimal_wire_of(over).is_some() {
-                None
-            } else {
-                Some(None)
-            }
-        }
-        _ => None,
+impl<const L: usize> Default for Mag<L> {
+    fn default() -> Self {
+        Self([0; L])
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct U256([u64; 4]);
-
-impl U256 {
+impl<const L: usize> Mag<L> {
     fn is_zero(self) -> bool {
-        self.0 == [0; 4]
+        self.0 == [0; L]
     }
 
     fn one_shl(bit: usize) -> Self {
-        let mut limbs = [0; 4];
+        let mut limbs = [0; L];
         limbs[bit / 64] = 1u64 << (bit % 64);
         Self(limbs)
     }
@@ -1075,14 +1087,14 @@ impl U256 {
         rem as u32
     }
 
-    fn from_le_bytes(b: [u8; 32]) -> Self {
+    fn from_le_bytes(b: [u8; DECIMAL_MAX_BYTES]) -> Self {
         Self(std::array::from_fn(|i| {
             u64::from_le_bytes(b[i * 8..][..8].try_into().expect("8 bytes"))
         }))
     }
 
-    fn to_le_bytes(self) -> [u8; 32] {
-        let mut out = [0u8; 32];
+    fn to_le_bytes(self) -> [u8; DECIMAL_MAX_BYTES] {
+        let mut out = [0u8; DECIMAL_MAX_BYTES];
         for (i, limb) in self.0.iter().enumerate() {
             out[i * 8..][..8].copy_from_slice(&limb.to_le_bytes());
         }
@@ -1090,7 +1102,7 @@ impl U256 {
     }
 }
 
-impl Ord for U256 {
+impl<const L: usize> Ord for Mag<L> {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         for (a, b) in self.0.iter().rev().zip(other.0.iter().rev()) {
             match a.cmp(b) {
@@ -1102,7 +1114,7 @@ impl Ord for U256 {
     }
 }
 
-impl PartialOrd for U256 {
+impl<const L: usize> PartialOrd for Mag<L> {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
         Some(self.cmp(other))
     }
@@ -1112,7 +1124,7 @@ impl PartialOrd for U256 {
 /// integer scaled by `10^scale`
 pub(crate) fn decimal_le_to_text(le: &[u8], scale: u8) -> String {
     let neg = le.last().is_some_and(|b| b & 0x80 != 0);
-    let mut wide = [if neg { 0xFF } else { 0 }; 32];
+    let mut wide = [if neg { 0xFF } else { 0 }; DECIMAL_MAX_BYTES];
     wide[..le.len()].copy_from_slice(le);
     if neg {
         let mut carry = 1u16;
@@ -1122,7 +1134,7 @@ pub(crate) fn decimal_le_to_text(le: &[u8], scale: u8) -> String {
             carry = v >> 8;
         }
     }
-    let mut mag = U256::from_le_bytes(wide);
+    let mut mag = Mag::<8>::from_le_bytes(wide);
     let mut digits = Vec::new();
     loop {
         digits.push(b'0' + mag.div_small(10) as u8);
@@ -1159,7 +1171,7 @@ fn decimal_text_to_scaled_le(
     text: &str,
     scale: u8,
     width: DecimalWidth,
-) -> Result<[u8; 32], EmitterError> {
+) -> Result<[u8; DECIMAL_MAX_BYTES], EmitterError> {
     let width = width.bytes();
     let scale = i32::from(scale);
 
@@ -1167,7 +1179,7 @@ fn decimal_text_to_scaled_le(
     // numeric_out emits a single optional '-'; a residual sign in `body`
     // is malformed and the parse loop rejects it as a non-digit
     let body = text.strip_prefix(['-', '+']).unwrap_or(text);
-    let mut mag = U256::default();
+    let mut mag = Mag::<8>::default();
     let mut frac_digits = 0i32;
     let mut seen_dot = false;
     let mut saw_digit = false;
@@ -1216,7 +1228,7 @@ fn numeric_to_scaled_le(
     body: &[u8],
     scale: u8,
     width: DecimalWidth,
-) -> Result<[u8; 32], EmitterError> {
+) -> Result<[u8; DECIMAL_MAX_BYTES], EmitterError> {
     let scale = u32::from(scale);
     let (neg, weight, digits) = match parse_numeric(body) {
         Ok(Numeric::Finite {
@@ -1232,7 +1244,22 @@ fn numeric_to_scaled_le(
         }
         Err(_) => return Err(unsupported("malformed numeric")),
     };
-    let mut mag = U256::default();
+    // Narrow limbs keep hot path cheap for widths up to `Decimal256`
+    if width == DecimalWidth::D512 {
+        groups_to_le::<8>(neg, weight, digits, scale, width)
+    } else {
+        groups_to_le::<4>(neg, weight, digits, scale, width)
+    }
+}
+
+fn groups_to_le<const L: usize>(
+    neg: bool,
+    weight: i32,
+    digits: &[[u8; 2]],
+    scale: u32,
+    width: DecimalWidth,
+) -> Result<[u8; DECIMAL_MAX_BYTES], EmitterError> {
+    let mut mag = Mag::<L>::default();
     if !crate::decode::codecs::scaled_groups(weight, digits, scale, |m, a| {
         mag.checked_mul_small(m) && mag.checked_add_small(a)
     }) {
@@ -1242,12 +1269,16 @@ fn numeric_to_scaled_le(
 }
 
 /// Two's-complement little-endian `mag`, bounded by the Decimal wire width
-fn signed_le(mag: U256, neg: bool, width: usize) -> Result<[u8; 32], EmitterError> {
-    // Bound by physical wire width (signed Int{32,64,128,256} range),
+fn signed_le<const L: usize>(
+    mag: Mag<L>,
+    neg: bool,
+    width: usize,
+) -> Result<[u8; DECIMAL_MAX_BYTES], EmitterError> {
+    // Bound by physical wire width (signed Int{32,64,128,256,512} range),
     // not logical Decimal(p,s) precision 10^p. Backstop turning a
     // too-wide value (eg operator override onto a narrower Decimal) into
     // a clean error instead of a silently truncated store.
-    let limit = U256::one_shl(width * 8 - 1);
+    let limit = Mag::<L>::one_shl(width * 8 - 1);
     if (!neg && mag >= limit) || (neg && mag > limit) {
         return Err(decimal_oob());
     }
@@ -1640,11 +1671,14 @@ pub(crate) fn encode_default(att: &RelAttr, ch_inner: &str) -> Option<ColumnBuf>
     if composite_target(&ast) {
         return None;
     }
+    let (ColumnEncoding::Local, decimal) = ColumnEncoding::choose(Some(att), &ast) else {
+        return None;
+    };
     let mut buf = ColumnBuf::new_for_ast(&ast).ok()?;
     let plan = ColumnPlan {
         name: att.name.clone(),
         type_repr: ch_inner.into(),
-        decimal: decimal_wire_of(&ast),
+        decimal,
         datetime64_scale: types::strip_nullable(ast.view())
             .datetime64_scale()
             .unwrap_or(0),
@@ -1995,6 +2029,13 @@ pub(crate) mod tests {
 
         let wide76 = "9".repeat(76);
         assert!(decimal_text_to_scaled_le(&wide76, 0, DecimalWidth::D256).is_ok());
+        assert!(decimal_text_to_scaled_le(&wide76, 4, DecimalWidth::D256).is_err());
+
+        let le = decimal_text_to_scaled_le("-1", 0, DecimalWidth::D512).unwrap();
+        assert_eq!(le, [0xff; 64]);
+        let wide153 = "9".repeat(153);
+        let le = decimal_text_to_scaled_le(&wide153, 0, DecimalWidth::D512).unwrap();
+        assert_eq!(decimal_le_to_text(&le, 0), wide153);
     }
 
     #[test]
@@ -2062,9 +2103,27 @@ pub(crate) mod tests {
             wide_buf.wire(),
             Wire::Fixed {
                 width: 32,
-                bytes: &wide_le,
+                bytes: &wide_le[..32],
             }
         );
+
+        let ast512 = TypeAst::parse("Decimal(153, 2)", alloc).unwrap();
+        let decimal512 = decimal_wire_of(&ast512);
+        let mut buf512 = ColumnBuf::new_for_ast(&ast512).unwrap();
+        let text512 = format!("-{}.25", "9".repeat(151));
+        encode_value(
+            &mut buf512,
+            Codec::Numeric,
+            &build::numeric(&text512),
+            decimal512,
+            6,
+        )
+        .unwrap();
+        assert!(matches!(buf512.wire(), Wire::Fixed { width: 64, bytes }
+            if decimal_le_to_text(bytes, 2) == text512));
+        let huge = build::numeric(format!("1{}", "0".repeat(160)));
+        let mut buf512 = ColumnBuf::new_for_ast(&ast512).unwrap();
+        assert!(encode_value(&mut buf512, Codec::Numeric, &huge, decimal512, 6).is_err());
 
         let sast = TypeAst::parse("String", alloc).unwrap();
         let mut sbuf = ColumnBuf::new_for_ast(&sast).unwrap();
@@ -2131,13 +2190,13 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn decimal_text_rejects_u256_overflow() {
-        let mut max = U256([u64::MAX; 4]);
+    fn decimal_text_rejects_u512_overflow() {
+        let mut max = Mag([u64::MAX; 8]);
         assert!(!max.checked_add_small(1));
-        let wide78 = "9".repeat(78);
-        assert!(decimal_text_to_scaled_le(&wide78, 0, DecimalWidth::D256).is_err());
-        let wide76 = "9".repeat(76);
-        assert!(decimal_text_to_scaled_le(&wide76, 4, DecimalWidth::D256).is_err());
+        let wide155 = "9".repeat(155);
+        assert!(decimal_text_to_scaled_le(&wide155, 0, DecimalWidth::D512).is_err());
+        let wide153 = "9".repeat(153);
+        assert!(decimal_text_to_scaled_le(&wide153, 2, DecimalWidth::D512).is_err());
     }
 
     #[test]
@@ -2195,6 +2254,14 @@ pub(crate) mod tests {
             &mut string,
             Codec::Pending,
             &Datum::BadTag(vec![1]),
+            None,
+            0,
+        );
+        assert!(rejects(r, "unresolved source value"));
+        let r = encode_value(
+            &mut string,
+            Codec::Pending,
+            &Datum::Varlena(vec![1]),
             None,
             0,
         );
@@ -2825,7 +2892,7 @@ pub(crate) mod tests {
 
     #[test]
     fn non_finite_substitutes_resolve_against_destination() {
-        let zero_tail = format!("1.{}", "0".repeat(80));
+        let zero_tail = format!("1.{}", "0".repeat(160));
         let nf = non_finite("Decimal(10, 2)", "0", "1.230", "reject").unwrap();
         assert_eq!(nf.nan, finite("Decimal(10, 2)", "0"));
         assert_eq!(nf.pos_inf, finite("Decimal(10, 2)", "1.230"));
@@ -2868,48 +2935,98 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn override_wire_admissibility() {
+    fn local_encoding_needs_codec_wire_to_match_destination() {
+        use crate::schema::{
+            BOOLOID, DATEOID, FLOAT4OID, INT4OID, NUMERICOID, TEXTOID, TIMEOID, TIMESTAMPTZOID,
+            UUIDOID,
+        };
         let alloc = Allocator::global(&mimalloc::MiMalloc);
-        let p = |s: &str| TypeAst::parse(s, alloc).unwrap();
-        assert!(override_wire(&p("Date32"), &p("Int32")).is_none());
-        assert!(override_wire(&p("Int64"), &p("DateTime64(6)")).is_none());
-        assert!(override_wire(&p("DateTime64(6)"), &p("Nullable(DateTime64(3))")).is_some());
-        assert!(override_wire(&p("Time64(6)"), &p("Time64(3)")).is_some());
-        assert!(override_wire(&p("Time64(6)"), &p("Int64")).is_none());
-        let vector = p("Array(Float32)");
-        assert!(override_wire(&vector, &p("QBit(Float32, 3)")).is_some());
-        assert!(override_wire(&vector, &p("Array(BFloat16)")).is_some());
-        // Decimal-encoded source: Decimal / String / signed ints convert
-        let dec = p("Decimal(38, 0)");
-        assert!(override_wire(&dec, &p("Decimal(38, 2)")).is_some());
-        assert!(override_wire(&dec, &p("String")).is_some());
+        let choose = |type_oid: u32, type_len: i16, dest: &str| {
+            let att = RelAttr {
+                attnum: 1,
+                name: "c".into(),
+                type_oid,
+                typmod: -1,
+                not_null: false,
+                dropped: false,
+                type_name: String::new(),
+                type_byval: type_len > 0,
+                type_len,
+                type_align: b'i',
+                type_storage: b'p',
+                missing_default: None,
+                domain_elem: None,
+            };
+            ColumnEncoding::choose(Some(&att), &TypeAst::parse(dest, alloc).unwrap())
+        };
+        let local = |oid, len, dest| choose(oid, len, dest).0 == ColumnEncoding::Local;
+        for (oid, len, dest) in [
+            (BOOLOID, 1, "Bool"),
+            (INT4OID, 4, "Nullable(Int32)"),
+            (INT4OID, 4, "UInt32"),
+            (FLOAT4OID, 4, "Float32"),
+            (DATEOID, 4, "Date32"),
+            (TIMEOID, 8, "Time64(3)"),
+            (TIMESTAMPTZOID, 8, "DateTime64(3)"),
+            (UUIDOID, 16, "UUID"),
+            (TEXTOID, -1, "Nullable(String)"),
+            (NUMERICOID, -1, "String"),
+        ] {
+            assert!(local(oid, len, dest), "{oid} {dest}");
+        }
+        // Other wires take shadow conversion, String included
+        for (oid, len, dest) in [
+            (BOOLOID, 1, "String"),
+            (INT4OID, 4, "Nullable(String)"),
+            (INT4OID, 4, "Int64"),
+            (INT4OID, 4, "Float32"),
+            (INT4OID, 4, "Decimal32(2)"),
+            (FLOAT4OID, 4, "Int32"),
+            (DATEOID, 4, "String"),
+            (DATEOID, 4, "Int32"),
+            (TIMEOID, 8, "Int64"),
+            (TIMESTAMPTZOID, 8, "Int64"),
+            (UUIDOID, 16, "String"),
+            (TEXTOID, -1, "Int64"),
+            (TEXTOID, -1, "FixedString(4)"),
+            (NUMERICOID, -1, "Float32"),
+            (NUMERICOID, -1, "UInt128"),
+        ] {
+            assert_eq!(
+                choose(oid, len, dest).0,
+                ColumnEncoding::Oracle {
+                    source_type_oid: oid,
+                    source_typmod: -1,
+                },
+                "{oid} {dest}"
+            );
+        }
+        // Numeric scales into Decimal and signed integers
+        let dec = choose(NUMERICOID, -1, "Decimal(38, 2)").1;
         assert_eq!(
-            override_wire(&dec, &p("Int128")),
-            Some(Some(DecimalWire {
-                scale: 0,
+            dec,
+            Some(DecimalWire {
+                scale: 2,
                 width: DecimalWidth::D128
-            }))
+            })
         );
-        // Unsigned wraps negatives, floats reinterpret bits: rejected
-        assert!(override_wire(&dec, &p("UInt128")).is_none());
-        assert!(override_wire(&dec, &p("Float32")).is_none());
         for (ty, width) in [
             ("Int32", DecimalWidth::D32),
             ("Int64", DecimalWidth::D64),
+            ("Int128", DecimalWidth::D128),
             ("Int256", DecimalWidth::D256),
+            ("Int512", DecimalWidth::D512),
         ] {
             let wire = DecimalWire { scale: 0, width };
-            assert_eq!(override_wire(&dec, &p(ty)), Some(Some(wire)), "{ty}");
+            assert_eq!(
+                choose(NUMERICOID, -1, ty),
+                (ColumnEncoding::Local, Some(wire)),
+                "{ty}"
+            );
         }
-        // Fixed-width source: same-width reinterpretation only, no Decimal
-        // (a nonzero scale would silently rescale)
-        let i = p("Int32");
-        assert!(override_wire(&i, &p("UInt32")).is_some());
-        assert!(override_wire(&i, &p("Int64")).is_none());
-        assert!(override_wire(&i, &p("Decimal32(2)")).is_none());
-        // String-shaped source: string-shaped override only
-        let s = p("Nullable(String)");
-        assert!(override_wire(&s, &p("String")).is_some());
-        assert!(override_wire(&s, &p("Int64")).is_none());
+        assert_eq!(
+            choose(NUMERICOID, -1, "String"),
+            (ColumnEncoding::Local, None)
+        );
     }
 }

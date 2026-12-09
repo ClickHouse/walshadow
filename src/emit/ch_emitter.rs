@@ -25,7 +25,7 @@
 
 use std::sync::Arc;
 
-use clickhouse_c::{Allocator, Kind, TypeAst};
+use clickhouse_c::{Allocator, TypeAst};
 
 #[cfg(test)]
 use crate::ch::is_retryable;
@@ -41,7 +41,7 @@ use crate::decode::heap_decoder::{CommittedTuple, HeapOp};
 use crate::emit::column::Wire;
 use crate::emit::column::{
     Codec, ColumnBuf, ColumnEncoding, ColumnPlan, DATETIME64_PG_EPOCH_US, NonFinite, SourceColumn,
-    canonical_type, decimal_wire_of, encode_datum, oracle_cell, override_wire, push_fixed,
+    canonical_type, encode_datum, oracle_cell, push_fixed,
 };
 use crate::mapping::{SystemColumns, TableMapping, TableTarget};
 use crate::ops::bridge::MAX_REQUEST_BYTES;
@@ -142,11 +142,11 @@ impl TablePlan {
                 .find(|a| a.attnum == c.src_attnum && !a.dropped);
             let ast = TypeAst::parse(&c.target_type, alloc)
                 .map_err(|e| EmitterError::Type(format!("{}: {e}", c.target_type)))?;
-            let decimal = decimal_wire_of(&ast);
+            let (encoding, decimal) = ColumnEncoding::choose(att, &ast);
             let mut plan = ColumnPlan {
                 name: c.target_name.clone(),
                 type_repr: canonical_type(&ast, &c.target_type),
-                encoding: ColumnEncoding::choose(att, &ast),
+                encoding,
                 datetime64_scale: types::strip_nullable(ast.view())
                     .datetime64_scale()
                     .unwrap_or(0),
@@ -158,60 +158,8 @@ impl TablePlan {
             let settings = att
                 .map(|a| column_rules.settings(owner, &a.name))
                 .unwrap_or_default();
-            if let Some(ty) = &settings.target_type {
-                match TypeAst::parse(ty, alloc) {
-                    Ok(oast) => {
-                        if let Some(decimal) = override_wire(&plan.ast, &oast) {
-                            plan = ColumnPlan {
-                                name: plan.name,
-                                type_repr: canonical_type(&oast, ty),
-                                encoding: ColumnEncoding::choose(att, &oast),
-                                datetime64_scale: types::strip_nullable(oast.view())
-                                    .datetime64_scale()
-                                    .unwrap_or(0),
-                                ast: oast,
-                                decimal,
-                                non_finite: NonFinite::default(),
-                                source: None,
-                            };
-                        } else {
-                            tracing::warn!(
-                                target: "walshadow::emitter",
-                                qname = %rel.rel_name,
-                                column = %c.target_name,
-                                default = %c.target_type,
-                                value = %ty,
-                                "config_column.target_type not wire-compatible; keeping default",
-                            );
-                        }
-                    }
-                    Err(e) => tracing::warn!(
-                        target: "walshadow::emitter",
-                        qname = %rel.rel_name,
-                        column = %c.target_name,
-                        value = %ty,
-                        error = %e,
-                        "config_column.target_type unparseable; keeping default",
-                    ),
-                }
-            }
             let config_err =
                 |e: &str| EmitterError::Config(format!("{}.{}: {e}", rel.rel_name, c.target_name));
-            let source_temporal = att.and_then(|a| match a.type_oid {
-                crate::schema::DATEOID => Some(Kind::Date32),
-                crate::schema::TIMESTAMPOID | crate::schema::TIMESTAMPTZOID => {
-                    Some(Kind::DateTime64)
-                }
-                _ => None,
-            });
-            if plan.encoding == ColumnEncoding::Local
-                && source_temporal.is_some()
-                && types::strip_nullable(plan.ast.view()).kind() != source_temporal
-            {
-                return Err(config_err(
-                    "local temporal encoding needs Date32 or DateTime64 matching source type",
-                ));
-            }
             let local = plan.encoding == ColumnEncoding::Local;
             plan.non_finite =
                 NonFinite::compile(&settings, &plan.ast, local).map_err(|e| config_err(&e))?;
@@ -727,7 +675,7 @@ mod tests {
     use crate::column_rules::{ColumnRule, Substitute};
     use crate::decode::datum::{Datum, build};
     use crate::emit::column::tests::buf;
-    use crate::emit::column::{DecimalWidth, DecimalWire, literal_column, timestamp_ticks};
+    use crate::emit::column::{literal_column, timestamp_ticks};
     use crate::mapping::ColumnMapping;
     use crate::mimalloc;
     use crate::runtime_config::MatchKind;
@@ -1134,35 +1082,6 @@ mod tests {
     }
 
     #[test]
-    fn table_plan_rejects_local_temporal_on_other_kind() {
-        let mut rel = mk_rel();
-        rel.attributes[0].type_oid = crate::schema::DATEOID;
-        let result = TablePlan::build(
-            Allocator::global(&mimalloc::MiMalloc),
-            &rel,
-            &mk_mapping(),
-            &ColumnRules::default(),
-            &SystemColumns::default(),
-        );
-        assert!(matches!(result, Err(EmitterError::Config(e)) if e.contains("local temporal")));
-    }
-
-    #[test]
-    fn table_plan_keeps_default_on_unparseable_override() {
-        let rules = col_rules(&[("id", "Nope(((")]);
-        let alloc = Allocator::global(&mimalloc::MiMalloc);
-        let plan = TablePlan::build(
-            alloc,
-            &mk_rel(),
-            &mk_mapping(),
-            &rules,
-            &SystemColumns::default(),
-        )
-        .unwrap();
-        assert_eq!(plan.columns[0].type_repr, "Int32");
-    }
-
-    #[test]
     fn predeclared_composite_column_plans_oracle_without_source_type() {
         let mut m = mk_mapping();
         m.columns.push(ColumnMapping {
@@ -1257,50 +1176,37 @@ mod tests {
         );
     }
 
+    /// Mapping holds destination type, a rule's type only shapes CREATE
     #[test]
-    fn table_plan_applies_admissible_column_override() {
+    fn table_plan_encodes_mapped_type() {
         let alloc = Allocator::global(&mimalloc::MiMalloc);
         let rel = mk_rel();
-        let mut m = mk_mapping();
-        // numeric-shaped default: the plan drill `numeric(38,0)` → `Int128`
-        m.columns[0].target_type = "Decimal(38, 0)".into();
-        let rules = col_rules(&[("id", "Int128")]);
-        let plan = TablePlan::build(alloc, &rel, &m, &rules, &SystemColumns::default()).unwrap();
-        assert_eq!(plan.columns[0].type_repr, "Int128");
-        // scale-0 decimal wire keeps the numeric text→scaled encode path
-        assert_eq!(
-            plan.columns[0].decimal,
-            Some(DecimalWire {
-                scale: 0,
-                width: DecimalWidth::D128
-            })
-        );
-        assert_eq!(plan.columns[1].type_repr, "Nullable(String)");
-    }
-
-    #[test]
-    fn table_plan_override_keys_on_source_attname_not_target_name() {
-        let alloc = Allocator::global(&mimalloc::MiMalloc);
-        let rel = mk_rel();
-        let mut m = mk_mapping();
-        // Operator-renamed CH column: override still keys on source attname
-        m.columns[1].target_name = "label".into();
-        let rules = col_rules(&[("name", "String")]);
-        let plan = TablePlan::build(alloc, &rel, &m, &rules, &SystemColumns::default()).unwrap();
-        assert_eq!(plan.columns[1].name, "label");
-        assert_eq!(plan.columns[1].type_repr, "String");
-    }
-
-    #[test]
-    fn table_plan_keeps_default_on_wire_incompatible_override() {
-        let alloc = Allocator::global(&mimalloc::MiMalloc);
-        let rel = mk_rel();
-        let m = mk_mapping();
-        // encode_value writes int4 as 4 LE bytes; no textualization exists,
-        // so Int32 → String must fall back rather than poison the batcher
-        let rules = col_rules(&[("id", "String")]);
-        let plan = TablePlan::build(alloc, &rel, &m, &rules, &SystemColumns::default()).unwrap();
+        let rules = col_rules(&[("id", "Int64")]);
+        let plan = TablePlan::build(
+            alloc,
+            &rel,
+            &mk_mapping(),
+            &rules,
+            &SystemColumns::default(),
+        )
+        .unwrap();
         assert_eq!(plan.columns[0].type_repr, "Int32");
+        assert_eq!(plan.columns[0].encoding, ColumnEncoding::Local);
+        // No local textualization of int4, shadow PostgreSQL renders it
+        let mut m = mk_mapping();
+        m.columns[0].target_type = "Nullable(String)".into();
+        let plan = TablePlan::build(alloc, &rel, &m, &rules, &SystemColumns::default()).unwrap();
+        assert_eq!(
+            plan.columns[0].encoding,
+            ColumnEncoding::Oracle {
+                source_type_oid: crate::schema::INT4OID,
+                source_typmod: -1,
+            }
+        );
+        let mut enc = TableEncoder::new(plan).unwrap();
+        enc.append_row(&committed(7, None), &m, OP_INSERT).unwrap();
+        assert!(matches!(&enc.buffers[0], ColumnBuf::Oracle(id)
+            if id.cells() == [OracleCell::DiskRaw(7i32.to_le_bytes().to_vec())]));
     }
 
     #[test]
@@ -1835,24 +1741,27 @@ mod tests {
         use crate::emit::route::{PartitionOf, RouteSnapshot};
         use crate::mapping::RowPolicy;
         let alloc = Allocator::global(&mimalloc::MiMalloc);
-        let leaf = RelDescriptor {
+        let mut leaf = RelDescriptor {
             rel_name: RelName::new("public", "foo_1"),
             ..mk_rel()
         };
+        leaf.attributes[0].type_oid = crate::schema::DATEOID;
         let root = RelName::new("public", "foo");
         let mut rules = crate::column_rules::ColumnRulesBuilder::new();
         rules.add(
             &root,
             MatchKind::Exact,
-            "name",
+            "id",
             MatchKind::Exact,
             ColumnRule {
-                target_type: Some("LowCardinality(Nullable(String))".into()),
+                pos_inf: Some(Substitute::Null),
                 ..ColumnRule::default()
             },
         );
+        let mut mapping = mk_mapping();
+        mapping.columns[0].target_type = "Nullable(Date32)".into();
         let route = RouteSnapshot::freeze(
-            Arc::new(mk_mapping()),
+            Arc::new(mapping),
             Arc::new(rules.finish().0),
             RowPolicy::default(),
         )
@@ -1869,8 +1778,9 @@ mod tests {
             "{:?}",
             plan.inserts
         );
-        assert_eq!(
-            plan.columns[1].type_repr, "LowCardinality(Nullable(String))",
+        assert_ne!(
+            plan.columns[0].non_finite,
+            NonFinite::default(),
             "root's column rule applies"
         );
         let mut enc = TableEncoder::new(plan).expect("encoder");

@@ -177,9 +177,14 @@ async fn opt_in_known(
     if !applicator.owns_destination(desc)? {
         return Ok(());
     }
-    applicator.ensure_ch_table(desc).await?;
+    let columns = applicator.ensure_ch_table(desc).await?;
     resolver
-        .materialize_opt_in(desc, row.target_database.clone(), row.target_table.clone())
+        .materialize_opt_in(
+            desc,
+            columns,
+            row.target_database.clone(),
+            row.target_table.clone(),
+        )
         .await;
     if let Some(mode) = row.initial_load.as_deref() {
         match mode.parse() {

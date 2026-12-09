@@ -29,7 +29,7 @@ pub fn map_column(
     pk_member: bool,
     rules: &ColumnRules,
 ) -> ColumnMapping {
-    let resolved = type_bridge::map(attr, pk_member);
+    let resolved = type_bridge::map(attr, pk_member, rules.decimal512());
     let (target_name, resolved) =
         apply_column_rule(&attr.name, resolved, rules.settings(rel, &attr.name));
     ColumnMapping {
@@ -88,13 +88,6 @@ pub fn fold_diff_into_mapping(
     retypes: &[Retype],
     rules: &ColumnRules,
 ) {
-    for retype in retypes {
-        for column in &mut target.columns {
-            if column.src_attnum == retype.src_attnum {
-                column.target_type.clone_from(&retype.target_type);
-            }
-        }
-    }
     for (attnum, old_name, new_name) in &diff.renamed_columns {
         // Preserve configured target name after source rename
         let renamed_to = rules
@@ -118,6 +111,13 @@ pub fn fold_diff_into_mapping(
         target
             .columns
             .push(map_column(&new.rel_name, attr, key, rules));
+    }
+    for retype in retypes {
+        for column in &mut target.columns {
+            if column.src_attnum == retype.src_attnum {
+                column.target_type.clone_from(&retype.target_type);
+            }
+        }
     }
 }
 
