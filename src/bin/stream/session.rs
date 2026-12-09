@@ -1,7 +1,7 @@
 //! One streaming session — source connect through pump loop, shutdown, and
 //! everything the status tick publishes along the way.
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -37,6 +37,7 @@ use walshadow::queueing_record_sink::{
 use walshadow::record::{MetricsRecordSink, WAL_SEG_SIZE};
 use walshadow::retention::{DEFAULT_TRIM_INTERVAL, max_segment_end, remove_stale_temps};
 use walshadow::segment_sink::{DirSegmentSink, SegFsync};
+use walshadow::source::recovery_progress;
 use walshadow::source_db::{DbLink, DbLinkConfig, SourceDb, SourceDbs};
 use walshadow::source_feed::{SourceEvent, SourceFeed, StandbyStatus};
 use walshadow::task_scope::TaskScope;
@@ -1417,7 +1418,10 @@ async fn session_body(
             ..BoundaryGateConfig::default()
         },
     )
-    .with_local_shadow(db_conns[primary_index].bridge.clone(), metrics.clone());
+    .with_local_shadow(
+        shadow_owner.shadow().replay_socket().map(Into::into),
+        metrics.clone(),
+    );
     let boundary_hold_stats = boundary_gate.stats.clone();
     // One capture per database: a boundary's catalog reads answer over the
     // connection to the database that wrote them
@@ -1517,6 +1521,18 @@ async fn session_body(
     // Aggregate flush across ShadowStreamSink connections, fed into the
     // cursor for shadow's `START_REPLICATION PHYSICAL` resume on restart.
     let shadow_flush_lsn = Arc::new(Monotone::<ShadowFlush>::default());
+
+    let replay_stalled_secs = Arc::new(AtomicU64::new(0));
+    tasks.spawn(
+        "recovery progress",
+        recovery_progress::watch(
+            shadow_owner.shadow().clone(),
+            shadow_state.clone(),
+            replay_stalled_secs.clone(),
+            metrics.clone(),
+            recovery_progress::WATCH_PACE,
+        ),
+    );
 
     // Retention sweeper drops filtered segments more than `retention_bytes`
     // behind shadow's replay LSN
@@ -2467,6 +2483,7 @@ async fn session_body(
                 socket_events: shadow_agg.socket_events,
                 backfill_bytes_total: shadow_agg.backfill_bytes_total,
                 send_queue_bytes: shadow_agg.send_queue_bytes,
+                replay_stalled_seconds: f64::from_bits(replay_stalled_secs.load(Ordering::Relaxed)),
             },
             &boundary_hold_stats,
             metrics_dbs.iter().map(DbMetricSources::series).collect(),

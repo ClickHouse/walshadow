@@ -57,6 +57,7 @@ pub(crate) fn build_owned_shadow(
     cfg.conf_dir = args.shadow_conf_dir.clone();
     let mut bridge = walshadow::shadow::BridgeConf::in_dir(&cfg.socket_dir);
     bridge.socket_path = args.bridge_socket_path();
+    bridge.replay_socket = Some(walshadow::shadow::replay_beside(&bridge.socket_path));
     bridge.library_dir = args.bridge_lib_dir.clone();
     bridge.workers = workers;
     bridge.databases = databases.to_vec();
@@ -476,7 +477,8 @@ mod tests {
             if let Some(want) = expect {
                 assert_eq!(workers, want, "{toml:?}");
             }
-            let slots = workers + 1;
+            // Floor of one, bridge workers and the replay worker
+            let slots = workers + 2;
             let shadow = build_owned_shadow(
                 &args,
                 "postgres",

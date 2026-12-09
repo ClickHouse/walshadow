@@ -593,6 +593,8 @@ snapshot! {
     /// `f64::INFINITY` (renders `+Inf`) when rate is 0
     gauge shadow_apply_lag_seconds: f64 =
         "Estimated seconds shadow trails source, by source byte rate over last 30s.",
+    gauge shadow_replay_stalled_seconds: f64 =
+        "Seconds shadow replay has not advanced while more than a page of WAL waits for it, 0 otherwise. Counts within one shadow postmaster run.",
     gauge shadow_stream_active_connections: u64 =
         "Currently-attached walreceiver connections to walshadow's walsender.",
     counter shadow_stream_sockets_by_event: [u64; SocketEvent::COUNT]

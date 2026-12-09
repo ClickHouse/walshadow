@@ -84,15 +84,20 @@ typedef struct WsConn {
 
 PGDLLEXPORT void
 ws_worker_main(Datum main_arg);
+PGDLLEXPORT void
+ws_replay_main(Datum main_arg);
 
-static char* ws_socket_path   = NULL;
-static char* ws_databases     = NULL;
-static int ws_bridge_workers  = 1;
-static int ws_io_timeout_ms   = 30000;
-static int ws_lock_timeout_ms = 1000;
+static char* ws_socket_path        = NULL;
+static char* ws_replay_socket_path = NULL;
+static char* ws_databases          = NULL;
+static int ws_bridge_workers       = 1;
+static int ws_io_timeout_ms        = 30000;
+static int ws_lock_timeout_ms      = 1000;
 
 static MemoryContext ws_request_ctx = NULL;
 static char ws_bound_path[MAXPGPATH];
+/* Replay worker has no database, so serves only ops that need none */
+static bool ws_replay_only = false;
 
 /* -------------------------------------------------------------------------
  * socket plumbing
@@ -111,7 +116,7 @@ ws_unlink_socket(int code, Datum arg) {
  * that is not ours.
  */
 static void
-ws_reject_non_socket(const char* path) {
+ws_reject_non_socket(const char* guc, const char* path) {
     struct stat st;
 
     if (lstat(path, &st) < 0) {
@@ -121,7 +126,7 @@ ws_reject_non_socket(const char* path) {
         ereport(
             ERROR,
             (errcode(ERRCODE_CONFIG_FILE_ERROR),
-             errmsg("walshadow.socket_path \"%s\" exists and is not a socket", path))
+             errmsg("%s \"%s\" exists and is not a socket", guc, path))
         );
     }
 }
@@ -149,27 +154,25 @@ ws_path_has_listener(const char* path) {
     return alive;
 }
 
+/* `guc` names the setting `path` came from, for error messages */
 static pgsocket
-ws_listen(const char* path) {
+ws_listen(const char* guc, const char* path) {
     struct sockaddr_un addr = { .sun_family = AF_UNIX };
 
     if (strlen(path) >= sizeof(addr.sun_path)) {
         ereport(
             ERROR,
             (errcode(ERRCODE_CONFIG_FILE_ERROR),
-             errmsg(
-                 "walshadow.socket_path is longer than %zu bytes",
-                 sizeof(addr.sun_path) - 1
-             ))
+             errmsg("%s is longer than %zu bytes", guc, sizeof(addr.sun_path) - 1))
         );
     }
 
-    ws_reject_non_socket(path);
+    ws_reject_non_socket(guc, path);
     if (ws_path_has_listener(path)) {
         ereport(
             ERROR,
             (errcode(ERRCODE_OBJECT_IN_USE),
-             errmsg("walshadow.socket_path \"%s\" already has a listener", path))
+             errmsg("%s \"%s\" already has a listener", guc, path))
         );
     }
     (void)unlink(path);
@@ -425,6 +428,14 @@ ws_dispatch(StringInfo req, StringInfo resp) {
     {
         uint8 op = pq_getmsgbyte(req);
 
+        if (ws_replay_only && op != WS_OP_HELLO && op != WS_OP_REPLAY_LSN) {
+            ereport(
+                ERROR,
+                (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+                 errmsg("walshadow replay worker does not serve opcode %u", op))
+            );
+        }
+
         if (op == WS_OP_ENCODE_NATIVE || op == WS_OP_SCAN || op == WS_OP_FETCH_TOAST) {
             SetCurrentStatementStartTimestamp();
             StartTransactionCommand();
@@ -444,6 +455,7 @@ ws_dispatch(StringInfo req, StringInfo resp) {
         case WS_OP_REPLAY_LSN:
             pq_sendbyte(resp, WS_STATUS_OK);
             pq_sendint64(resp, (uint64)GetXLogReplayRecPtr(NULL));
+            pq_sendbyte(resp, GetRecoveryPauseState() != RECOVERY_NOT_PAUSED);
             break;
         case WS_OP_ENCODE_NATIVE:
             ws_handle_encode_native(req, resp);
@@ -654,6 +666,10 @@ ws_serve_loop(pgsocket listen_fd) {
     WaitEventSet* set = NULL;
     uint64 set_gen    = 0;
 
+    ws_request_ctx = AllocSetContextCreate(
+        TopMemoryContext, "walshadow request", ALLOCSET_DEFAULT_SIZES
+    );
+
     for (;;) {
         CHECK_FOR_INTERRUPTS();
         if (ConfigReloadPending) {
@@ -747,17 +763,13 @@ ws_worker_main(Datum main_arg) {
     SetConfigOption("extra_float_digits", "1", PGC_SUSET, PGC_S_OVERRIDE);
     SetConfigOption("bytea_output", "hex", PGC_SUSET, PGC_S_OVERRIDE);
 
-    ws_request_ctx = AllocSetContextCreate(
-        TopMemoryContext, "walshadow request", ALLOCSET_DEFAULT_SIZES
-    );
-
     char path[MAXPGPATH];
     if (idx == 0) {
         strlcpy(path, ws_socket_path, sizeof(path));
     } else {
         snprintf(path, sizeof(path), "%s.%d", ws_socket_path, idx);
     }
-    pgsocket listen_fd = ws_listen(path);
+    pgsocket listen_fd = ws_listen("walshadow.socket_path", path);
     ereport(
         LOG,
         (errmsg(
@@ -780,6 +792,34 @@ ws_worker_main(Datum main_arg) {
     proc_exit(1);
 }
 
+/*
+ * Replay position lives in shared memory, so this worker starts with
+ * postmaster and answers through archive recovery, before consistency lets
+ * bridge workers connect
+ */
+void
+ws_replay_main(Datum main_arg) {
+    pqsignal(SIGTERM, SignalHandlerForShutdownRequest);
+    pqsignal(SIGHUP, SignalHandlerForConfigReload);
+    BackgroundWorkerUnblockSignals();
+
+    ws_replay_only = true;
+    pgsocket listen_fd =
+        ws_listen("walshadow.replay_socket_path", ws_replay_socket_path);
+    ereport(
+        LOG,
+        (errmsg(
+            "walshadow replay worker listening on \"%s\" (proto %d)",
+            ws_replay_socket_path,
+            WS_PROTO_VERSION
+        ))
+    );
+
+    ws_serve_loop(listen_fd);
+    /* Exit 1 for restart, as in ws_worker_main */
+    proc_exit(1);
+}
+
 void
 _PG_init(void) {
     /*
@@ -795,6 +835,18 @@ _PG_init(void) {
         "Bridge Unix socket path",
         "Empty disables bridge workers",
         &ws_socket_path,
+        "",
+        PGC_POSTMASTER,
+        0,
+        NULL,
+        NULL,
+        NULL
+    );
+    DefineCustomStringVariable(
+        "walshadow.replay_socket_path",
+        "Replay position Unix socket path",
+        "Empty disables replay worker",
+        &ws_replay_socket_path,
         "",
         PGC_POSTMASTER,
         0,
@@ -858,6 +910,19 @@ _PG_init(void) {
     );
 
     MarkGUCPrefixReserved("walshadow");
+
+    if (ws_replay_socket_path[0] != '\0') {
+        BackgroundWorker worker = {
+            .bgw_flags        = BGWORKER_SHMEM_ACCESS,
+            .bgw_start_time   = BgWorkerStart_PostmasterStart,
+            .bgw_restart_time = 5,
+        };
+        strlcpy(worker.bgw_library_name, "walshadow", BGW_MAXLEN);
+        strlcpy(worker.bgw_function_name, "ws_replay_main", BGW_MAXLEN);
+        strlcpy(worker.bgw_name, "walshadow replay", BGW_MAXLEN);
+        strlcpy(worker.bgw_type, "walshadow replay", BGW_MAXLEN);
+        RegisterBackgroundWorker(&worker);
+    }
 
     if (ws_socket_path[0] == '\0') {
         return;

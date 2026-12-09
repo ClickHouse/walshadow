@@ -230,7 +230,7 @@ fn empty_socket_path_defines_gucs_without_a_worker() {
 
     assert_eq!(
         pg.sql("SELECT count(*)::text FROM pg_settings WHERE name LIKE 'walshadow.%'"),
-        "5"
+        "6"
     );
     assert_eq!(
         pg.sql(
@@ -239,6 +239,67 @@ fn empty_socket_path_defines_gucs_without_a_worker() {
         "0"
     );
     assert!(!pg.bridge_path().exists());
+}
+
+/// Replay worker needs only shared memory, so it answers a standby that keeps
+/// SQL closed and never starts the bridge
+#[test]
+fn replay_worker_answers_without_consistency() {
+    if !pgext::tools::pg_available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let mut pg = pgext::stage(tmp.path(), ports::PG_SHADOW_PORT, Duration::from_secs(30));
+    let replay = tmp.path().join("sock/replay.sock");
+    pg.append_conf(&format!(
+        "walshadow.replay_socket_path = '{}'\nhot_standby = off\n",
+        replay.display()
+    ));
+    pg.shadow().write_standby_signal().unwrap();
+    pg.start(&[]);
+    pg.wait_log(0, "walshadow replay worker listening");
+
+    let mut sock = pgext::connect(&replay);
+    let identity = hello(&mut sock);
+    assert_eq!(identity[13], 1, "in recovery: {identity:?}");
+    assert_eq!(&identity[14..], &[0; 4], "no database: {identity:?}");
+    let body = pgext::request(&mut sock, &[0x04]);
+    assert_eq!(body[0], 0, "{body:?}");
+    let lsn = u64::from_be_bytes(body[1..9].try_into().unwrap());
+    assert_ne!(lsn, 0, "replay reached the checkpoint");
+    assert_eq!(&body[9..], &[0], "not paused: {body:?}");
+    let err = pgext::error_of(&mut sock, &[0x02]);
+    assert!(err.contains("does not serve opcode 2"), "{err}");
+    hello(&mut sock);
+    assert!(!pg.bridge_path().exists());
+}
+
+/// Pause lives in shared memory beside replay, so one read reports both
+#[test]
+fn replay_worker_reports_pause() {
+    if !pgext::tools::pg_available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let mut pg = pgext::stage(tmp.path(), ports::PG_SHADOW_PORT, Duration::from_secs(30));
+    let replay = tmp.path().join("sock/replay.sock");
+    // Hot standby refuses settings below initdb's, which pg_control records
+    pg.append_conf(&format!(
+        "walshadow.replay_socket_path = '{}'\nmax_wal_senders = 10\n",
+        replay.display()
+    ));
+    pg.shadow().write_standby_signal().unwrap();
+    pg.start(&[]);
+    pg.wait_log(0, "walshadow replay worker listening");
+
+    let mut sock = pgext::connect(&replay);
+    hello(&mut sock);
+    let mut paused = || pgext::request(&mut sock, &[0x04])[9];
+    assert_eq!(paused(), 0);
+    pg.sql("SELECT pg_wal_replay_pause()");
+    assert_eq!(paused(), 1);
+    pg.sql("SELECT pg_wal_replay_resume()");
+    assert_eq!(paused(), 0);
 }
 
 /// Widening an accepted connection's socket buffers is advisory: a kernel that

@@ -24,7 +24,7 @@ use crate::atomic_stats::Histogram;
 use crate::toast::fetched::FetchedValue;
 
 /// Frame and op layouts. Must equal `WS_PROTO_VERSION` in `pgext/walshadow.h`
-pub const PROTO_VERSION: u32 = 9;
+pub const PROTO_VERSION: u32 = 10;
 /// Catalog column plans. Must equal `WS_PROJECTION_VERSION`
 pub const PROJECTION_VERSION: u32 = 3;
 
@@ -152,6 +152,13 @@ impl BridgeError {
     pub fn is_transport(&self) -> bool {
         matches!(self, Self::Io(_) | Self::Protocol(_))
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReplayState {
+    pub lsn: u64,
+    /// `pg_get_wal_replay_pause_state()` is not `not paused`
+    pub paused: bool,
 }
 
 /// Worker identity, captured by `HELLO` and re-verified on every reconnect
@@ -446,8 +453,17 @@ impl Bridge {
 
     /// `pg_last_wal_replay_lsn` by shared-memory read, one round trip
     pub async fn replay_lsn(&self) -> Result<u64, BridgeError> {
+        self.replay_state().await.map(|s| s.lsn)
+    }
+
+    /// Replay position and pause, read together from shared memory
+    pub async fn replay_state(&self) -> Result<ReplayState, BridgeError> {
         let body = self.call(Op::ReplayLsn, request_frame(0)).await?;
-        Cursor::at(&body, 1).u64()
+        let mut cur = Cursor::at(&body, 1);
+        Ok(ReplayState {
+            lsn: cur.u64()?,
+            paused: cur.u8()? != 0,
+        })
     }
 
     /// Read stored TOAST chunks from one shadow relation in one round trip.
@@ -1380,6 +1396,7 @@ pub(crate) mod tests {
     pub(crate) fn lsn_body(lsn: u64) -> Vec<u8> {
         let mut b = vec![0u8];
         b.extend_from_slice(&lsn.to_be_bytes());
+        b.push(0);
         b
     }
 
