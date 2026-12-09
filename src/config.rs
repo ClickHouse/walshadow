@@ -33,10 +33,10 @@ use crate::ch::{CompressionChoice, EmitterError};
 use crate::column_rules::{ColumnRule, ColumnRules, ColumnRulesBuilder, Substitute};
 use crate::emitter_config::{EmitterConfig, InstanceConfig, SourceConn, default_database};
 use crate::filter::shadow_relations::ShadowHeld;
-use crate::mapping::derive::{Retype, derive_columns_for_mapping, fold_diff_into_mapping};
+use crate::mapping::derive::{Retype, fold_diff_into_mapping};
 use crate::mapping::{
-    DropTableStrategy, MappingHandle, NameTemplate, NamespaceMapping, TableMapping, TableTarget,
-    named_instance,
+    ColumnMapping, DropTableStrategy, MappingHandle, NameTemplate, NamespaceMapping, TableMapping,
+    TableTarget, named_instance,
 };
 use crate::mimalloc;
 use crate::runtime_config::{ConfigEvent, ConfigOverlay, MatchKind, TableRow};
@@ -325,7 +325,8 @@ impl ConfigResolver {
             shadow_toast,
         } = boot;
         let opt_in = OptInState::default();
-        let (initial, _) = Self::resolve(base, &overlay, &cli, &opt_in, &ColumnRules::default());
+        let boot_columns = ColumnRules::default().with_decimal512(base.decimal512);
+        let (initial, _) = Self::resolve(base, &overlay, &cli, &opt_in, &boot_columns);
         let (tx, rx) = watch::channel(Arc::new(initial));
         let this = Arc::new(Self {
             dbname: base.source.dbname.clone(),
@@ -399,14 +400,15 @@ impl ConfigResolver {
         self.republish(&inner);
     }
 
-    /// Bring `desc` into scope (`replicate=true`, rel known): derive a mapping
-    /// from the descriptor, store it so it survives republish, drop any
-    /// pending / excluded state, republish. Idempotent —
-    /// a re-apply overwrites with an identical mapping. The caller must ensure
-    /// the CH table exists first (see `DdlApplicator::ensure_ch_table`).
+    /// Bring `desc` into scope (`replicate=true`, rel known): store a mapping
+    /// over `columns` so it survives republish, drop any pending / excluded
+    /// state, republish. Idempotent — a re-apply overwrites with an identical
+    /// mapping. The caller must ensure the CH table exists first and take
+    /// `columns` from it (see `DdlApplicator::ensure_ch_table`).
     pub async fn materialize_opt_in(
         &self,
         desc: &RelDescriptor,
+        columns: Vec<ColumnMapping>,
         db_override: Option<String>,
         table_override: Option<String>,
     ) {
@@ -431,8 +433,6 @@ impl ConfigResolver {
                 .or(settings.target_table)
                 .unwrap_or_else(|| Self::target_table_for(&inner, &rel)),
         };
-        let column_rules = self.tx.borrow().column_rules.clone();
-        let columns = derive_columns_for_mapping(desc, &column_rules);
         inner.opt_in.mappings.insert(
             rel.clone(),
             TableMapping {
@@ -609,7 +609,8 @@ impl ConfigResolver {
     }
 
     /// Merge one snapshot: TOML base, then the PG overlay, then explicit CLI
-    /// overrides on top. Returns the resolved config and the count of overlay
+    /// overrides on top. A reloaded base lacks boot probe, so it carries over from
+    /// `prev_columns`. Returns the resolved config and the count of overlay
     /// values rejected as malformed (kept at the pre-overlay value, logged at
     /// WARN — Regime A: a bad row never crashes or freezes the pump).
     fn resolve(
@@ -652,7 +653,7 @@ impl ConfigResolver {
                     continue;
                 }
             };
-            // Validate syntax now, validate wire compatibility with descriptor
+            // Validate syntax, shadow conversion covers any source type
             let target_type = row.target_type.as_deref().and_then(|ty| {
                 if TypeAst::parse(ty, Allocator::global(&mimalloc::MiMalloc)).is_ok() {
                     return Some(ty);
@@ -687,6 +688,7 @@ impl ConfigResolver {
             }
         }
         let (column_rules, column_rejections) = column_rules.finish();
+        let column_rules = column_rules.with_decimal512(prev_columns.decimal512());
         rejections += column_rejections;
         let mut rc = ResolvedConfig {
             instances: base.instances.clone(),
@@ -907,6 +909,7 @@ impl ConfigResolver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mapping::derive::derive_columns_for_mapping;
     use crate::runtime_config::{ColumnRow, GlobalRow, NamespaceRow, TableRow};
     use crate::task_scope;
     use foldhash::HashMapExt;
@@ -1575,6 +1578,11 @@ mod tests {
         );
     }
 
+    /// Columns `ensure_ch_table` creates for a fresh destination
+    fn bridged(resolver: &ConfigResolver, desc: &RelDescriptor) -> Vec<ColumnMapping> {
+        derive_columns_for_mapping(desc, &resolver.subscribe().borrow().column_rules)
+    }
+
     fn rel_desc(namespace: &str, name: &str) -> RelDescriptor {
         use crate::schema::{RelAttr, ReplIdent};
         use walrus::pg::walparser::RelFileNode;
@@ -1660,7 +1668,12 @@ mod tests {
             ResolverBoot::default(),
         );
         resolver
-            .materialize_opt_in(&rel_desc("public", "events"), None, None)
+            .materialize_opt_in(
+                &rel_desc("public", "events"),
+                bridged(&resolver, &rel_desc("public", "events")),
+                None,
+                None,
+            )
             .await;
         assert!(rx.changed().await.is_ok());
         let snap = rx.borrow_and_update();
@@ -1693,7 +1706,12 @@ mod tests {
             ResolverBoot::default(),
         );
         resolver
-            .materialize_opt_in(&rel_desc("public", "events"), None, None)
+            .materialize_opt_in(
+                &rel_desc("public", "events"),
+                bridged(&resolver, &rel_desc("public", "events")),
+                None,
+                None,
+            )
             .await;
         let snap = rx.borrow();
         let t = &snap.tables[&RelName::new("public", "events")];
@@ -1739,7 +1757,9 @@ mod tests {
         );
         assert!(resolver.is_excluded(&rel_desc("app", "t")).await);
 
-        resolver.materialize_opt_in(&p, None, None).await;
+        resolver
+            .materialize_opt_in(&p, bridged(&resolver, &p), None, None)
+            .await;
         {
             let snap = rx.borrow();
             let m = snap
@@ -1792,7 +1812,12 @@ mod tests {
         );
         for (ns, rel) in [("audit", "events"), ("shop", "items"), ("app", "logs")] {
             resolver
-                .materialize_opt_in(&rel_desc(ns, rel), None, None)
+                .materialize_opt_in(
+                    &rel_desc(ns, rel),
+                    bridged(&resolver, &rel_desc(ns, rel)),
+                    None,
+                    None,
+                )
                 .await;
             assert!(rx.changed().await.is_ok());
         }
@@ -1834,7 +1859,12 @@ mod tests {
         }
         for ns in ["ops", "bad"] {
             resolver
-                .materialize_opt_in(&rel_desc(ns, "t"), None, None)
+                .materialize_opt_in(
+                    &rel_desc(ns, "t"),
+                    bridged(&resolver, &rel_desc(ns, "t")),
+                    None,
+                    None,
+                )
                 .await;
         }
         let snap = rx.borrow();
@@ -1946,7 +1976,12 @@ mod tests {
             })
             .await;
         resolver
-            .materialize_opt_in(&rel_desc("public", "events"), None, None)
+            .materialize_opt_in(
+                &rel_desc("public", "events"),
+                bridged(&resolver, &rel_desc("public", "events")),
+                None,
+                None,
+            )
             .await;
         assert!(mapping.with(|m| m.contains_key(&rel)));
         // Source DROP under strategy=Drop: mapping forgotten, opt-in row

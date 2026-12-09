@@ -193,7 +193,9 @@ so runtime configuration has no column for it
 
 Use `config_column` to configure individual columns. Set `namespace` to schema
 name, `relname` to table name, and `attname` to column name. Use `match` for
-name patterns and `target_type` to choose a ClickHouse type. Set `nan`,
+name patterns and `target_type` to choose a ClickHouse type for tables and
+columns walshadow creates, see
+[Rename targets or columns](table-selection.md#rename-targets-or-columns). Set `nan`,
 `pos_inf`, and `neg_inf` to choose
 [NaN and infinity substitutes](table-selection.md#replace-nan-and-infinity).
 Leave a field NULL to use its TOML setting. An invalid substitute produces a

@@ -196,7 +196,11 @@ columns = [
 ```
 
 Name-based entries preserve automatic schema discovery. Each may override
-ClickHouse name, type, or both
+ClickHouse name, type, or both. A type applies when walshadow creates the
+table or adds the column: an existing ClickHouse column keeps its type, and
+walshadow writes into it. Any source type can map to `String`. Pairs without
+a conversion in walshadow use shadow PostgreSQL, which writes text form for
+`String` and casts otherwise, eg `bool` writes `true`
 
 Use name patterns for type families:
 

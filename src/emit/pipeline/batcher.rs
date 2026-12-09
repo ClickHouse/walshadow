@@ -1108,69 +1108,6 @@ mod tests {
         assert!(fatal.message().is_none(), "no fatal: {:?}", fatal.message());
     }
 
-    /// Route-carried `config_column` override reaches the encoder plan
-    /// unchanged with no config watch wired — the snapshot is the only
-    /// override source (spec §Tests / Route and config)
-    #[tokio::test]
-    async fn route_override_snapshot_reaches_plan() {
-        let (msg_tx, msg_rx) = mpsc::channel(8);
-        let (batches_tx, batches_rx) = async_channel::bounded(8);
-        let fatal = Fatal::new();
-        let handle = spawn(
-            msg_rx,
-            batches_tx,
-            BatcherConfig {
-                row_budget: 1,
-                inserters: 1,
-                byte_budget: 1 << 30,
-                flush_timeout: Duration::from_secs(3600),
-            },
-            crate::budget::MemoryBudget::new(1 << 30),
-            fatal.clone(),
-            Arc::new(EmitterStats::default()),
-            None,
-        );
-        // Int32 → UInt32 is wire-compatible (same fixed width), admissible
-        let mut rules = crate::column_rules::ColumnRulesBuilder::new();
-        rules.add(
-            &RelName::new("public", "t"),
-            crate::runtime_config::MatchKind::Exact,
-            "id",
-            crate::runtime_config::MatchKind::Exact,
-            crate::column_rules::ColumnRule {
-                target_type: Some("UInt32".into()),
-                ..Default::default()
-            },
-        );
-        let route = RouteSnapshot::freeze(
-            Arc::new(TableMapping {
-                target: TableTarget::new("default", "t"),
-                columns: vec![ColumnMapping {
-                    src_attnum: 1,
-                    target_name: "id".into(),
-                    target_type: "Int32".into(),
-                    type_pinned: false,
-                }],
-                tees: Vec::new(),
-            }),
-            Arc::new(rules.finish().0),
-            Default::default(),
-        );
-        msg_tx
-            .send(one(rel_named("t"), route, tuple(0, 1)))
-            .await
-            .expect("send row");
-        drop(msg_tx);
-        let batch = batches_rx.recv().await.expect("one batch");
-        assert_eq!(batch.meta.columns[0].name, "id");
-        assert_eq!(
-            batch.meta.columns[0].type_repr, "UInt32",
-            "override rode the route snapshot into the plan"
-        );
-        handle.await.expect("batcher task");
-        assert!(fatal.message().is_none());
-    }
-
     /// Partitions sharing root's destination batch together under root.
     /// Partitions staged in tables of their own must not share a key, or
     /// later siblings' rows insert into the first sibling's table
@@ -1952,9 +1889,6 @@ mod tests {
             Some(crate::decode::datum::build::date(i32::MAX - 1));
         let msg = fault(rel, route, overflow);
         assert!(msg.contains("Date32 epoch"), "{msg}");
-        let (rel, route) = date_table("Int32");
-        let msg = fault(rel, route, tuple(0, 1).1);
-        assert!(msg.contains("local temporal encoding"), "{msg}");
     }
 
     #[test]

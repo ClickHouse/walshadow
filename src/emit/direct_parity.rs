@@ -870,7 +870,7 @@ fn array_gates_pair_source_with_target() {
             .find(|(oid, _)| *oid == e.elem_oid)
             .expect("element needs a name");
         let att = attr(1, e.array_oid, -1, b'i', &format!("_{elem_name}"));
-        let target = crate::catalog::type_bridge::map(&att, false).ch_type;
+        let target = crate::catalog::type_bridge::map(&att, false, false).ch_type;
         assert!(local(e.array_oid, &target), "{elem_name}: {target}");
     }
     assert!(local(1007, "Array(Int32)"));
@@ -898,17 +898,6 @@ fn array_gates_pair_source_with_target() {
         encoding(raw_default, "Array(Int32)", &defaults),
         ColumnEncoding::Local
     );
-    let to_string = rules(&[(
-        "c1",
-        ColumnRule {
-            target_type: Some("String".into()),
-            ..ColumnRule::default()
-        },
-    )]);
-    assert!(matches!(
-        encoding(array_attr(1007), "Array(Int32)", &to_string),
-        ColumnEncoding::Oracle { .. }
-    ));
 }
 
 /// Fast defaults stored raw encode as stored arrays do

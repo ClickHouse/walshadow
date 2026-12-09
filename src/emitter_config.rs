@@ -175,6 +175,9 @@ pub struct EmitterConfig {
     /// carried through reconnect + DDL applicator so every CH socket
     /// pins the same roots.
     pub tls_config: Option<Arc<clickhouse_c::tls::rustls::ClientConfig>>,
+    /// Every destination accepts `Decimal512`. Not parsed from TOML, set from
+    /// [`crate::ch_ddl::BootProbe`]
+    pub decimal512: bool,
     pub row_budget: usize,
     pub byte_budget: usize,
     /// Hold INSERTs open across xacts. Deadline arms at the first row of a
@@ -1097,6 +1100,7 @@ impl EmitterConfig {
             },
             compression: ch.compression,
             tls_config: None,
+            decimal512: false,
             row_budget: ch.row_budget,
             byte_budget: ch.byte_budget,
             flush_timeout: ch.flush_timeout,

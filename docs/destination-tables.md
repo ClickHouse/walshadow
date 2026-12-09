@@ -330,7 +330,7 @@ Common mappings include:
 | `boolean` | `Bool` |
 | `smallint`, `integer`, `bigint` | `Int16`, `Int32`, `Int64` |
 | `real`, `double precision` | `Float32`, `Float64` |
-| `numeric(p,s)` | `Decimal(p,s)` up to precision 76, otherwise `String` |
+| `numeric(p,s)` | `Decimal(p,s)` up to precision 76, or 153 when every ClickHouse server has `Decimal512` (26.12+), otherwise `String` |
 | `text`, `varchar`, `char`, `name`, `bytea` | `String` |
 | `date` | `Date32` |
 | `time(p)` | `Time64(p)` |
@@ -342,6 +342,10 @@ Common mappings include:
 | `geography`, `geometry` (PostGIS) | `String`, WKT for 2-D points, PostgreSQL's own hex form otherwise |
 | `<elem>[]` arrays | `Array(Nullable(<elem>))`; unknown elem → `Array(Nullable(String))`. One layer, so a multidimensional value needs an explicit nested override |
 | `inet`, `cidr`, `interval`, unknown types | `String` |
+
+These apply when walshadow creates a table or adds a column. Existing
+ClickHouse columns keep their types, so an upgrade adding `Decimal512` leaves
+wide `numeric` columns created as `String` unchanged
 
 Nullable source columns become `Nullable(...)` unless used as ClickHouse sort
 keys or mapped to arrays or maps. Default array and map mappings turn NULL into

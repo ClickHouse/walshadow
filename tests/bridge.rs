@@ -864,7 +864,7 @@ async fn bridge_domains_resolve_across_catalog_paths_and_copy() {
             (oid, name, typmod)
         );
         assert_eq!(
-            walshadow::type_bridge::map(attr, attr.attnum == 1).ch_type,
+            walshadow::type_bridge::map(attr, attr.attnum == 1, false).ch_type,
             ch_type
         );
     }
@@ -890,13 +890,13 @@ async fn bridge_domains_resolve_across_catalog_paths_and_copy() {
         })
     );
     assert_eq!(
-        walshadow::type_bridge::map(counts, false).ch_type,
+        walshadow::type_bridge::map(counts, false, false).ch_type,
         "Array(Nullable(Int32))"
     );
     let int4 = |v: i32| Some(Datum::fixed(&v.to_le_bytes()));
     assert_eq!(resolve(&desc.attributes[7], DatumRef::Missing), int4(7));
     assert_eq!(
-        walshadow::type_bridge::map(&desc.attributes[7], false)
+        walshadow::type_bridge::map(&desc.attributes[7], false, false)
             .default_sql
             .as_deref(),
         Some("7")

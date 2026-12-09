@@ -1,7 +1,9 @@
 //! DDL applicator against a real ClickHouse: mapped re-create adds
 //! missing columns, a key retype surfaces as a config error naming the
 //! remedy, strategy=drop drops the destination and forgets the mapping,
-//! and a failing SELECT surfaces the server exception.
+//! and a failing SELECT surfaces the server exception. Wide `numeric`
+//! follows the server's `Decimal512` support. Existing destination
+//! columns keep their types over mapped and derived ones.
 
 #![cfg(target_os = "linux")]
 
@@ -15,12 +17,14 @@ use foldhash::HashMap;
 use tokio::sync::watch;
 use walrus::pg::walparser::RelFileNode;
 use walshadow::ch::{CompressionChoice, EmitterError, connect_client, query_strings};
-use walshadow::ch_ddl::{DdlApplicator, DdlBoot, DdlConfig, Stamp};
+use walshadow::ch_ddl::{DdlApplicator, DdlBoot, DdlConfig, Stamp, ensure_boot_database};
+use walshadow::column_rules::ColumnRules;
 use walshadow::config::{DestEmitter, ResolvedConfig};
 use walshadow::emitter_config::{EmitterConfig, InstanceConfig, RetryConfig};
-use walshadow::mapping::{ColumnMapping, DropTableStrategy, TableMapping, TableTarget};
+use walshadow::mapping::{ColumnMapping, DropTableStrategy, TableMapping, TableTarget, Tee};
 use walshadow::schema::{
-    INT4OID, INT8OID, RelAttr, RelDescriptor, RelName, ReplIdent, SchemaDiff, SchemaEvent, TEXTOID,
+    INT4OID, INT8OID, NUMERICOID, RelAttr, RelDescriptor, RelName, ReplIdent, SchemaDiff,
+    SchemaEvent, TEXTOID,
 };
 
 const DB: &str = "ddl_apply";
@@ -283,4 +287,209 @@ async fn ddl_applies_and_refuses_against_clickhouse() {
         .await
         .unwrap_err();
     assert!(matches!(e, EmitterError::ServerException { .. }), "{e}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wide_numeric_follows_decimal512_probe() {
+    const WIDE: &str = "ddl_wide";
+    if !fx::tools::clickhouse_available() {
+        return;
+    }
+    let slot = fx::Ports::alloc();
+    let ch = fx::ChServer::spawn(tempfile::tempdir().unwrap(), slot.ch_tcp, slot.ch_http)
+        .expect("spawn ch");
+    let emitter = EmitterConfig {
+        conn: InstanceConfig {
+            host: "127.0.0.1".into(),
+            port: slot.ch_tcp,
+            database: WIDE.into(),
+            ..Default::default()
+        },
+        compression: CompressionChoice::None,
+        ..Default::default()
+    };
+    let probe = ensure_boot_database(&emitter).await.expect("probe");
+    assert!(probe.created);
+    let families = ch
+        .query("SELECT count() FROM system.data_type_families WHERE name = 'Decimal512'")
+        .expect("type families");
+    assert_eq!(probe.decimal512, families.trim() == "1");
+    if probe.decimal512 {
+        // Destination made before ClickHouse upgrade
+        ch.query(&format!(
+            "CREATE TABLE {WIDE}.public_kept (id Int32, amount Nullable(String)) \
+             ENGINE = MergeTree ORDER BY id"
+        ))
+        .expect("pre-upgrade table");
+    }
+    let resolved = Arc::new(ResolvedConfig {
+        column_rules: Arc::new(ColumnRules::default().with_decimal512(probe.decimal512)),
+        ..ResolvedConfig::default()
+    });
+    let boot = DdlBoot {
+        target_database: WIDE.into(),
+        source_database: "app".into(),
+        soft_delete: false,
+        system: Arc::default(),
+        replicate_all: true,
+        auto_create_name_all: None,
+        runtime_config_schema: None,
+    };
+    let cfg = DdlConfig::from_resolved(&resolved, boot);
+    let mapping = walshadow::mapping::mapping_handle(HashMap::default());
+    let dest = DestEmitter::new(Arc::new(emitter), None);
+    let mut app = DdlApplicator::new(dest, cfg, mapping.clone(), watch::channel(resolved).1)
+        .await
+        .expect("applicator connects");
+    let mut amount = attr(2, "amount", NUMERICOID, false);
+    amount.typmod = ((100 << 16) | 2) + 4;
+    let fresh = if probe.decimal512 {
+        "Nullable(Decimal(100, 2))"
+    } else {
+        "Nullable(String)"
+    };
+    for (oid, name, want) in [(16410, "kept", "Nullable(String)"), (16411, "fresh", fresh)] {
+        let desc = rel(
+            oid,
+            name,
+            vec![attr(1, "id", INT4OID, true), amount.clone()],
+        );
+        let added = SchemaEvent::Added {
+            desc: Arc::new(desc.clone()),
+        };
+        let predicted = app
+            .predict_route_mapping(&added, &mapping.snapshot(), None)
+            .await
+            .expect("predict");
+        app.apply_at(&added, None, Stamp::default()).await.unwrap();
+        let snapshot = mapping.snapshot();
+        let applied = snapshot.get(&desc.rel_name).expect("derived mapping");
+        assert_eq!(
+            predicted,
+            Some((desc.rel_name, Some(applied.as_ref().clone())))
+        );
+        assert_eq!(applied.columns[1].target_type, want, "{name}");
+        let stored = ch
+            .query(&format!(
+                "SELECT type FROM system.columns \
+                 WHERE database = '{WIDE}' AND table = 'public_{name}' AND name = 'amount'"
+            ))
+            .expect("destination type");
+        assert_eq!(stored.trim(), want, "{name}");
+    }
+}
+
+/// Mapped and added columns take types an existing destination holds, in
+/// prediction and apply alike
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn existing_destination_types_win() {
+    const ADOPT: &str = "ddl_adopt";
+    if !fx::tools::clickhouse_available() {
+        return;
+    }
+    let slot = fx::Ports::alloc();
+    let ch = fx::ChServer::spawn(tempfile::tempdir().unwrap(), slot.ch_tcp, slot.ch_http)
+        .expect("spawn ch");
+    ch.query(&format!("CREATE DATABASE {ADOPT}"))
+        .expect("create db");
+    ch.query(&format!(
+        "CREATE TABLE {ADOPT}.pinned (id Int32, n Int64, extra Int64) \
+         ENGINE = MergeTree ORDER BY id"
+    ))
+    .expect("operator table");
+    let emitter = EmitterConfig {
+        conn: InstanceConfig {
+            host: "127.0.0.1".into(),
+            port: slot.ch_tcp,
+            database: ADOPT.into(),
+            ..Default::default()
+        },
+        compression: CompressionChoice::None,
+        ..Default::default()
+    };
+    let resolved = Arc::new(ResolvedConfig::default());
+    let boot = DdlBoot {
+        target_database: ADOPT.into(),
+        source_database: "app".into(),
+        soft_delete: false,
+        system: Arc::default(),
+        replicate_all: false,
+        auto_create_name_all: None,
+        runtime_config_schema: None,
+    };
+    let column = |src_attnum, name: &str, ty: &str| ColumnMapping {
+        src_attnum,
+        target_name: name.into(),
+        target_type: ty.into(),
+        type_pinned: true,
+    };
+    let rel_name = RelName::new("public", "pinned");
+    let mapping = walshadow::mapping::mapping_handle(HashMap::from_iter([(
+        rel_name.clone(),
+        TableMapping {
+            target: TableTarget::new(ADOPT, "pinned"),
+            columns: vec![column(1, "id", "Int32"), column(2, "n", "Int32")],
+            tees: vec![Tee {
+                table: "pinned_tee".into(),
+                ..Tee::default()
+            }],
+        },
+    )]));
+    let cfg = DdlConfig::from_resolved(&resolved, boot);
+    let dest = DestEmitter::new(Arc::new(emitter), None);
+    let mut app = DdlApplicator::new(dest, cfg, mapping.clone(), watch::channel(resolved).1)
+        .await
+        .expect("applicator connects");
+    let before = rel(
+        16420,
+        "pinned",
+        vec![attr(1, "id", INT4OID, true), attr(2, "n", INT4OID, false)],
+    );
+    let mut after = before.clone();
+    // Tee lacks `extra`, so ADD COLUMN must drop a default rendered for text
+    after.attributes.push(RelAttr {
+        missing_default: Some("abc".into()),
+        ..attr(3, "extra", TEXTOID, false)
+    });
+    let events = [
+        SchemaEvent::Added {
+            desc: Arc::new(before.clone()),
+        },
+        SchemaEvent::Changed {
+            old: Arc::new(before),
+            new: Arc::new(after.clone()),
+            diff: SchemaDiff {
+                added_columns: vec![after.attributes[2].clone()],
+                ..SchemaDiff::default()
+            },
+        },
+    ];
+    for event in &events {
+        let predicted = app
+            .predict_route_mapping(event, &mapping.snapshot(), None)
+            .await
+            .expect("predict");
+        app.apply_at(event, None, Stamp::default()).await.unwrap();
+        let applied = mapping.snapshot().get(&rel_name).expect("mapping").clone();
+        assert_eq!(
+            predicted,
+            Some((rel_name.clone(), Some(applied.as_ref().clone())))
+        );
+    }
+    let types: Vec<_> = mapping.snapshot()[&rel_name]
+        .columns
+        .iter()
+        .map(|c| c.target_type.clone())
+        .collect();
+    assert_eq!(types, ["Int32", "Int64", "Int64"]);
+    for table in ["pinned", "pinned_tee"] {
+        let stored = ch
+            .query(&format!(
+                "SELECT groupArray(type) FROM system.columns \
+                 WHERE database = '{ADOPT}' AND table = '{table}' \
+                 AND name IN ('id', 'n', 'extra')"
+            ))
+            .expect("destination types");
+        assert_eq!(stored.trim(), "['Int32','Int64','Int64']", "{table}");
+    }
 }

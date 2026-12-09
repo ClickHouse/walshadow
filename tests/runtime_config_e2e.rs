@@ -36,12 +36,13 @@
 //!    * Expect: ALTER diffs against durable source descriptor history,
 //!      adds destination column, and trailing INSERT carries its value
 //!
-//! 6. `column_target_type_override_reaches_projection`
+//! 6. `existing_destination_type_beats_configured_type`
 //!    * CH dest pre-created `Decimal(38, 2)`, TOML maps the stale
-//!      `Decimal(38, 0)`, operator inserts `config_column.target_type`.
-//!    * Expect: post-override rows encode at the override's scale — the
-//!      stored `123.45` (vs a scale-0 `123`) proves the override reached
-//!      the projection (`docs/configuration.md`).
+//!      `Decimal(38, 0)`, operator inserts a `config_column.target_type`
+//!      naming it too.
+//!    * Expect: rows encode at the destination's scale, the stored
+//!      `123.45` (vs a scale-0 `123`) proves the mapping took the type
+//!      ClickHouse holds (`docs/configuration.md`).
 //!
 //! 7. `auto_create_namespace_via_config_namespace`
 //!    * Operator inserts `config_namespace (auto_create=true)`, no
@@ -796,14 +797,13 @@ async fn auto_create_namespace_via_config_namespace() {
     assert_eq!(body, "ns-auto");
 }
 
-/// Drill 6: `config_column.target_type` reaches the emitted projection
-/// (`docs/configuration.md`). CH dest pre-created with
-/// `Decimal(38, 2)` while TOML deliberately maps the stale bridge default
-/// `Decimal(38, 0)`; the override row lands via WAL before the DML. The
-/// stored scale is the witness: an applied override encodes `123.45`, a
-/// dropped one encodes scale-0 `123`.
+/// Drill 6: an existing destination column keeps its type over TOML and
+/// `config_column.target_type` (`docs/configuration.md`). CH dest
+/// pre-created with `Decimal(38, 2)` while TOML and a rule landing via WAL
+/// before the DML map the stale bridge default `Decimal(38, 0)`. Stored
+/// value is the witness: scale 2 keeps `123.45`, scale 0 stores `123`
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn column_target_type_override_reaches_projection() {
+async fn existing_destination_type_beats_configured_type() {
     if !fx::tools::requirements_available() {
         return;
     }
@@ -830,8 +830,7 @@ async fn column_target_type_override_reaches_projection() {
     let ch = fx::ChServer::spawn(ch_tmp, slot.ch_tcp, slot.ch_http).expect("spawn ch");
     ch.query("CREATE DATABASE IF NOT EXISTS walshadow_test")
         .expect("create db");
-    // Operator-migrated dest type; the override is what makes the
-    // projection match it
+    // Operator-migrated dest type the mapping must adopt
     ch.query(
         "CREATE OR REPLACE TABLE walshadow_test.ledger (\
             id Int64,\
@@ -876,13 +875,11 @@ async fn column_target_type_override_reaches_projection() {
     })
     .await;
 
-    // Override commits before the DML, so the row's plan build (barrier
-    // fence flushed the cache at the config apply) sees scale 2.
     let driver = fx::spawn_workload(
         &source,
         vec![
             "INSERT INTO walshadow.config_column (namespace, relname, attname, target_type) \
-             VALUES ('app', 'ledger', 'amount', 'Decimal(38, 2)')"
+             VALUES ('app', 'ledger', 'amount', 'Decimal(38, 0)')"
                 .into(),
             "INSERT INTO app.ledger (id, amount) VALUES (1, 123.45)".into(),
             "SELECT pg_switch_wal()".into(),
@@ -906,10 +903,7 @@ async fn column_target_type_override_reaches_projection() {
              FROM walshadow_test.ledger WHERE _is_deleted = 0 AND id = 1",
         )
         .expect("ch row");
-    assert_eq!(
-        amount, "123.45",
-        "override must drive the encode scale (a dropped override stores 123)"
-    );
+    assert_eq!(amount, "123.45", "destination scale drives the encode");
 }
 
 /// Drill 8: transaction planned before the opt-in discards, one planned

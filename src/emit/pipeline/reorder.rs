@@ -219,6 +219,7 @@ impl ChScope {
             self.applicator
                 .predict_route_mapping(event, &before, frozen)
                 .await
+                .map_err(SinkError::ctx("ddl predict"))?
         } else {
             None
         };
@@ -1521,6 +1522,7 @@ impl PlanRouteView for ReorderRouteView<'_> {
         if let Some((rel, m)) = app
             .predict_route_mapping(ev, &mapping, config.as_deref())
             .await
+            .map_err(|e| e.to_string())?
         {
             self.maps.owned.remove(&rel);
             self.maps.overlay.insert(rel, m.map(Arc::new));
@@ -1783,6 +1785,26 @@ mod tests {
             memoized(&view, &altered),
             "non-catalog entries keep the memo"
         );
+    }
+
+    #[tokio::test]
+    async fn plan_view_fails_when_route_prediction_cannot_read_destination() {
+        use crate::emit::ch_ddl::tests::{base_cfg, offline};
+        let rel = RelName::new("public", "t");
+        let map = HashMap::from_iter([(rel.clone(), mapping_for(&rel))]);
+        let mut app = offline(base_cfg(), map.clone());
+        let mut view = ReorderRouteView::new(
+            Some(crate::mapping::mapping_handle(map).snapshot()),
+            None,
+            RowPolicy::default(),
+            Some(&mut app),
+            Arc::default(),
+            RouteMaps::default(),
+        );
+        let added = SchemaEvent::Added { desc: rel_of(&rel) };
+        view.apply(&DrainEntry::Catalog(added))
+            .await
+            .expect_err("offline destination fails the prediction");
     }
 
     fn outbox(budget: &crate::budget::MemoryBudget, fatal: &Fatal) -> (Outbox, TailParts) {

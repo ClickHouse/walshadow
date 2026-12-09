@@ -83,8 +83,8 @@ const CONFIG_LOG_INTERVAL: Duration = Duration::from_secs(3600);
 
 /// Wait out an unreachable ClickHouse at boot rather than exit, which leaves
 /// a supervisor restart-looping the daemon until the destination returns
-async fn ensure_boot_database_waiting(cfg: &EmitterConfig) -> Result<()> {
-    (|| walshadow::ch_ddl::ensure_boot_database(cfg))
+async fn ensure_boot_database_waiting(cfg: &EmitterConfig) -> Result<walshadow::ch_ddl::BootProbe> {
+    let probe = (|| walshadow::ch_ddl::ensure_boot_database(cfg))
         .retry(
             ExponentialBuilder::default()
                 .with_min_delay(Duration::from_millis(200))
@@ -102,7 +102,7 @@ async fn ensure_boot_database_waiting(cfg: &EmitterConfig) -> Result<()> {
             );
         })
         .await?;
-    Ok(())
+    Ok(probe)
 }
 
 /// Poll until a walreceiver streams from the walsender, or `timeout` passes
@@ -340,7 +340,7 @@ async fn session_body(
     );
 
     // `[ch]` presence decides emitter vs metrics-only.
-    let ch_config = if merged.contains_key("ch") {
+    let mut ch_config = if merged.contains_key("ch") {
         let cfg = finish_ch_config(
             EmitterConfig::from_table(&merged).context("parse ch config")?,
             args,
@@ -372,8 +372,10 @@ async fn session_body(
     // Before anything dials CH naming that database in its handshake — the
     // bootstrap insert tail is first, and its failure there reads as a
     // bootstrap fault rather than a missing destination
-    if let Some(cfg) = ch_config.as_ref() {
-        or_signal(shutdown, ensure_boot_database_waiting(cfg)).await?;
+    if let Some(cfg) = ch_config.as_mut() {
+        cfg.decimal512 = or_signal(shutdown, ensure_boot_database_waiting(cfg))
+            .await?
+            .decimal512;
     }
     // QueueingRecordSink knobs feed both the CH and metrics-only pipelines,
     // so resolve here while `ch_config` is still in scope (it is consumed
@@ -751,9 +753,10 @@ async fn session_body(
         .unwrap_or(0);
     let link_for = |index: usize| -> Result<_> {
         let name = &source_databases[index];
-        let emitter = if ch_config.is_some() {
-            let cfg = EmitterConfig::for_database(&merged, name)
+        let emitter = if let Some(boot) = ch_config.as_ref() {
+            let mut cfg = EmitterConfig::for_database(&merged, name)
                 .context(format!("parse ch config for database {name}"))?;
+            cfg.decimal512 = boot.decimal512;
             Some(finish_ch_config(cfg, args)?)
         } else {
             None

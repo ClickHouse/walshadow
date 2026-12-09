@@ -199,6 +199,58 @@ async fn domains_over_local_types_skip_oracle() {
     );
 }
 
+/// Destination types with no local conversion take shadow PostgreSQL's:
+/// text form for `String`, a cast otherwise
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unconverted_destination_types_use_shadow_casts() {
+    if !fx::tools::requirements_available() {
+        return;
+    }
+    let (source, ch, _tmp) = run_oracle(
+        fx::Ports::alloc(),
+        "walshadow-oracle-casts",
+        "CREATE TABLE public.cast_t (\
+            id int PRIMARY KEY, i4 int, b boolean, f8 double precision,\
+            d date, tstz timestamptz, u uuid, l pg_lsn, w int, n numeric);\n",
+        "CREATE OR REPLACE TABLE walshadow_test.cast_t (\
+            id Int32, i4 String, b String, f8 Nullable(String),\
+            d String, tstz String, u String, l String, w Int64, n Float64,\
+            _lsn UInt64, _xid UInt32, _commit_ts DateTime64(6, 'UTC'), _is_deleted Bool\
+         ) ENGINE = ReplacingMergeTree(_lsn, _is_deleted) ORDER BY id",
+        vec![fx::TableMappingSpec {
+            source_table: RelName::new("public", "cast_t"),
+            target_table: TableTarget::new("walshadow_test", "cast_t"),
+            columns: vec![
+                col(1, "id", "Int32"),
+                col(2, "i4", "String"),
+                col(3, "b", "String"),
+                col(4, "f8", "Nullable(String)"),
+                col(5, "d", "String"),
+                col(6, "tstz", "String"),
+                col(7, "u", "String"),
+                col(8, "l", "String"),
+                col(9, "w", "Int64"),
+                col(10, "n", "Float64"),
+            ],
+        }],
+        "INSERT INTO public.cast_t VALUES \
+            (1, -2000000000, true, 2.5, '2026-06-24', '2026-06-24 12:34:56+00',\
+             '00112233-4455-6677-8899-aabbccddeeff', '16/B374D848', 7, 0.25);\n\
+         SELECT pg_switch_wal();\n",
+    )
+    .await;
+    let _src = fx::StopOnDrop { sh: &source };
+    assert_eq!(
+        ch.query(
+            "SELECT i4, b, f8, d, tstz, u, l, w, n \
+             FROM walshadow_test.cast_t FINAL WHERE id = 1"
+        )
+        .unwrap(),
+        "-2000000000\ttrue\t2.5\t2026-06-24\t2026-06-24 12:34:56+00\t\
+         00112233-4455-6677-8899-aabbccddeeff\t16/B374D848\t7\t0.25",
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn arrays_resolve_via_oracle() {
     if !fx::tools::requirements_available() {

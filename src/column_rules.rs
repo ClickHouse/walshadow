@@ -123,9 +123,19 @@ pub struct ColumnRules {
     rules: Vec<(ColumnMatcher, ColumnRule)>,
     /// Last valid type for each runtime config row
     accepted: HashMap<RelName, HashMap<String, String>>,
+    /// Every destination server accepts `Decimal512`
+    decimal512: bool,
 }
 
 impl ColumnRules {
+    pub fn with_decimal512(self, decimal512: bool) -> Self {
+        Self { decimal512, ..self }
+    }
+
+    pub fn decimal512(&self) -> bool {
+        self.decimal512
+    }
+
     pub fn settings(&self, rel: &RelName, attname: &str) -> ColumnRule {
         let mut merged = ColumnRule::default();
         for (matcher, rule) in &self.rules {
@@ -200,6 +210,7 @@ impl ColumnRulesBuilder {
             ColumnRules {
                 rules: self.rules.into_iter().map(|(_, m, r)| (m, r)).collect(),
                 accepted: self.accepted,
+                decimal512: false,
             },
             self.rejections,
         )
