@@ -121,11 +121,18 @@ impl Catalog {
 
 #[derive(Debug, Error)]
 pub enum BridgeError {
+    /// Connection failed before the full request was sent
     #[error("bridge io: {0}")]
     Io(#[from] io::Error),
-    /// Malformed frame, truncated payload, or a worker whose identity changed
+    /// Could not read a full reply after sending the request
+    #[error("bridge lost request: {0}")]
+    Lost(io::Error),
+    /// Malformed frame or truncated payload
     #[error("bridge protocol: {0}")]
     Protocol(String),
+    /// Worker reported a different `HELLO` after reconnecting
+    #[error("worker identity changed across reconnect: {was:?} then {now:?}")]
+    IdentityChanged { was: Hello, now: Hello },
     /// Worker answered with status 1
     #[error("bridge worker: {0}")]
     Remote(String),
@@ -150,7 +157,7 @@ pub enum BridgeError {
 impl BridgeError {
     /// Return whether socket can no longer carry requests
     pub fn is_transport(&self) -> bool {
-        matches!(self, Self::Io(_) | Self::Protocol(_))
+        matches!(self, Self::Io(_) | Self::Lost(_) | Self::Protocol(_))
     }
 }
 
@@ -671,10 +678,10 @@ impl Bridge {
         // A worker that came back a different build must not be trusted to
         // answer requests the daemon framed against the old one
         if info != self.info {
-            return Err(BridgeError::Protocol(format!(
-                "worker identity changed across reconnect: {:?} then {info:?}",
-                self.info
-            )));
+            return Err(BridgeError::IdentityChanged {
+                was: self.info,
+                now: info,
+            });
         }
         Ok(stream)
     }
@@ -701,7 +708,11 @@ impl Bridge {
         let mut hello = request_frame(0);
         patch_frame(&mut hello, Op::Hello);
         let mut body = Vec::new();
-        let res = round_trip(&mut stream, &hello, &mut body).await;
+        let res = match round_trip(&mut stream, &hello, &mut body).await {
+            // Treat `HELLO` as part of connecting
+            Err(BridgeError::Lost(e)) => Err(BridgeError::Io(e)),
+            res => res,
+        };
         record(stats, Op::Hello, started, &res);
         let len = res?;
 
@@ -767,18 +778,30 @@ impl Bridge {
                 "bridge disconnected",
             ))),
         };
-        // A worker exit drops the socket and `bgw_restart_time` brings it back.
-        // Every op is read-only, so replaying one costs nothing
-        if is_transport_error(&res) {
+        // PostgreSQL restarts workers after `bgw_restart_time`. Resend
+        // read-only requests after reconnecting. Let Oracle limit retries
+        // for a lost `ENCODE_NATIVE`, which may have crashed the worker
+        let replay = match &res {
+            Err(BridgeError::Io(_)) => true,
+            Err(BridgeError::Lost(_)) => op != Op::EncodeNative,
+            _ => false,
+        };
+        if replay {
             self.stats.reconnects.fetch_add(1, Ordering::Relaxed);
-            match self.redial(slot).await {
+            let replay = match self.redial(slot).await {
                 Ok(mut stream) => {
-                    res = round_trip(&mut stream, &frame, &mut body).await;
+                    let res = round_trip(&mut stream, &frame, &mut body).await;
                     if !is_transport_error(&res) {
                         *guard = Some(stream);
                     }
+                    res
                 }
-                Err(e) => res = Err(e),
+                Err(e) => Err(e),
+            };
+            // Keep the lost-request error if reconnecting also fails
+            let lost = matches!(res, Err(BridgeError::Lost(_)));
+            if !(lost && matches!(replay, Err(BridgeError::Io(_)))) {
+                res = replay;
             }
         }
         drop(guard);
@@ -829,9 +852,9 @@ fn record<T>(stats: &BridgeStats, op: Op, started: Instant, res: &Result<T, Brid
     // A worker that answered with an error status is still up. A frame
     // this side refused never reached it, so it says nothing either way
     if !matches!(res, Err(BridgeError::RequestTooLarge { .. })) {
-        stats
-            .up
-            .store(u64::from(!is_transport_error(res)), Ordering::Relaxed);
+        let up =
+            !is_transport_error(res) && !matches!(res, Err(BridgeError::IdentityChanged { .. }));
+        stats.up.store(u64::from(up), Ordering::Relaxed);
     }
 }
 
@@ -891,10 +914,8 @@ fn patch_frame(frame: &mut [u8], op: Op) {
     frame[4] = op as u8;
 }
 
-/// One write: a peer that dribbles a partial frame is what the worker's
-/// io_timeout_ms exists to bound, and the daemon must not be that peer
-/// Answer lands in `body`, whose length is the high-water mark of every
-/// answer that buffer has carried; the returned count is this one's
+/// The worker's `io_timeout_ms` limits how long it waits for a partial frame
+/// Return this reply's length. Keep `body` sized for the largest reply so far
 async fn round_trip(
     stream: &mut UnixStream,
     frame: &[u8],
@@ -904,7 +925,10 @@ async fn round_trip(
     stream.flush().await?;
 
     let mut hdr = [0u8; 4];
-    stream.read_exact(&mut hdr).await?;
+    stream
+        .read_exact(&mut hdr)
+        .await
+        .map_err(BridgeError::Lost)?;
     let len = u32::from_be_bytes(hdr) as usize;
     if len == 0 || len > MAX_RESPONSE_BYTES {
         return Err(BridgeError::Protocol(format!(
@@ -915,7 +939,7 @@ async fn round_trip(
         body.resize(len, 0);
     }
     let body = &mut body[..len];
-    stream.read_exact(body).await?;
+    stream.read_exact(body).await.map_err(BridgeError::Lost)?;
 
     match body[0] {
         0 => Ok(len),
@@ -1360,7 +1384,7 @@ pub(crate) mod tests {
 
     /// Frames a canned response body, matching the worker's `u32 len | u8
     /// status | payload`
-    fn frame(body: Vec<u8>) -> Vec<u8> {
+    pub(crate) fn frame(body: Vec<u8>) -> Vec<u8> {
         let mut out = (body.len() as u32).to_be_bytes().to_vec();
         out.extend_from_slice(&body);
         out
@@ -1406,7 +1430,7 @@ pub(crate) mod tests {
 
     /// Reads one request frame, writes the next canned response. `None` closes
     /// the connection instead, standing in for a worker exit
-    async fn fake_worker(listener: UnixListener, script: Vec<Option<Vec<u8>>>) {
+    pub(crate) async fn fake_worker(listener: UnixListener, script: Vec<Option<Vec<u8>>>) {
         let mut script = script.into_iter();
         loop {
             let (mut sock, _) = listener.accept().await.unwrap();
@@ -1609,6 +1633,46 @@ pub(crate) mod tests {
         assert!(bridge.is_up());
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn lost_encode_is_not_resent() {
+        let (_tmp, path) = spawn_worker(vec![
+            Some(hello_body(PROTO_VERSION, PROJECTION_VERSION)),
+            None,
+            Some(hello_body(PROTO_VERSION, PROJECTION_VERSION)),
+            Some(vec![0]),
+        ]);
+        let bridge = Bridge::connect(&path).await.unwrap();
+        let err = bridge.encode_native(request_frame(0)).await.err();
+        assert!(matches!(err, Some(BridgeError::Lost(_))), "{err:?}");
+        assert_eq!(bridge.stats.reconnects.load(Ordering::Relaxed), 0);
+    }
+
+    /// Reconnect and resend when a worker has closed an idle connection
+    #[tokio::test(flavor = "current_thread")]
+    async fn idle_socket_closed_by_worker_replays() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("bridge.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let worker = async {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut hello_req = [0u8; 5];
+            sock.read_exact(&mut hello_req).await.unwrap();
+            let hello = hello_body(PROTO_VERSION, PROJECTION_VERSION);
+            sock.write_all(&frame(hello)).await.unwrap();
+        };
+        let (bridge, ()) = tokio::join!(Bridge::connect(&path), worker);
+        task_scope::detach(fake_worker(
+            listener,
+            vec![
+                Some(hello_body(PROTO_VERSION, PROJECTION_VERSION)),
+                Some(vec![0]),
+            ],
+        ));
+        let bridge = bridge.unwrap();
+        assert!(bridge.encode_native(request_frame(0)).await.is_ok());
+        assert_eq!(bridge.stats.reconnects.load(Ordering::Relaxed), 1);
+    }
+
     /// Worker answers the daemon cannot frame: each a protocol error
     #[tokio::test(flavor = "current_thread")]
     async fn malformed_answers_are_protocol_errors() {
@@ -1644,22 +1708,56 @@ pub(crate) mod tests {
         assert_eq!(bridge.stats.reconnects.load(Ordering::Relaxed), 0);
     }
 
-    /// Bad frames drop the socket; the one replay after reconnect fails too
     #[tokio::test(flavor = "current_thread")]
-    async fn bad_frame_then_bad_status_after_reconnect() {
-        let (_tmp, path) = spawn_worker(vec![
-            Some(hello_body(PROTO_VERSION, PROJECTION_VERSION)),
-            Some(Vec::new()),
-            Some(hello_body(PROTO_VERSION, PROJECTION_VERSION)),
-            Some(vec![7]),
-        ]);
+    async fn bad_frame_fails_without_replay() {
+        for (answer, want) in [
+            (Vec::new(), "response frame of 0 bytes"),
+            (vec![7], "response status 7"),
+        ] {
+            let (_tmp, path) = spawn_worker(vec![
+                Some(hello_body(PROTO_VERSION, PROJECTION_VERSION)),
+                Some(answer),
+            ]);
+            let bridge = Bridge::connect(&path).await.unwrap();
+            let err = bridge.replay_lsn().await.unwrap_err();
+            assert!(
+                matches!(&err, BridgeError::Protocol(m) if m == want),
+                "{err:?}"
+            );
+            assert_eq!(bridge.stats.reconnects.load(Ordering::Relaxed), 0);
+            assert!(!bridge.is_up());
+        }
+    }
+
+    /// Report a lost reply even if reconnecting also fails
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn lost_request_outlives_failed_redial() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("bridge.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let (gone_tx, gone) = tokio::sync::oneshot::channel();
+        let sock_path = path.clone();
+        task_scope::detach(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut hdr = [0u8; 4];
+            for answer in [Some(hello_body(PROTO_VERSION, PROJECTION_VERSION)), None] {
+                sock.read_exact(&mut hdr).await.unwrap();
+                let mut body = vec![0u8; u32::from_be_bytes(hdr) as usize];
+                sock.read_exact(&mut body).await.unwrap();
+                if let Some(resp) = answer {
+                    sock.write_all(&frame(resp)).await.unwrap();
+                }
+            }
+            drop(listener);
+            std::fs::remove_file(sock_path).unwrap();
+            let _ = gone_tx.send(());
+        });
         let bridge = Bridge::connect(&path).await.unwrap();
         let err = bridge.replay_lsn().await.unwrap_err();
-        assert!(
-            matches!(&err, BridgeError::Protocol(m) if m == "response status 7"),
-            "{err:?}"
-        );
-        assert_eq!(bridge.stats.reconnects.load(Ordering::Relaxed), 1);
+        assert!(matches!(err, BridgeError::Lost(_)), "{err:?}");
+        gone.await.unwrap();
+        let err = bridge.replay_lsn().await.unwrap_err();
+        assert!(matches!(err, BridgeError::Io(_)), "{err:?}");
     }
 
     /// Worker exits and its socket goes with it until postmaster restarts it
@@ -1716,6 +1814,7 @@ pub(crate) mod tests {
         let bridge = Bridge::connect(&path).await.unwrap();
         let err = bridge.replay_lsn().await.unwrap_err();
         assert!(err.to_string().contains("worker identity changed"), "{err}");
+        assert!(!bridge.is_up());
     }
 
     #[test]

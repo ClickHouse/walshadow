@@ -532,6 +532,12 @@ snapshot! {
     counter oracle_conversion_errors_total: u64 =
         "Requests the extension failed on one PG Datum it could not convert.",
     counter oracle_errors_total: u64 = "Oracle request, transport, or response-validation failures.",
+    counter oracle_retries_total: u64 =
+        "Retries scheduled after a connection to shadow fails.",
+    gauge oracle_wait_oldest_seconds: f64 =
+        "Seconds since the oldest pending type conversion began, including time spent waiting to retry.",
+    counter shadow_restart_failures_total: u64 =
+        "Failed attempts to restart shadow PostgreSQL.",
     counter uptime_seconds: u64 = "Seconds since the daemon began its status loop.",
     gauge bootstrap_attempt: u32 =
         "Which attempt the running initial load is; above 1 means an incomplete one was discarded and re-extracted.",
@@ -1527,6 +1533,24 @@ mod tests {
             "walshadow_worker_seconds_total{worker=\"backup_walk\",state=\"blocked_out\"} 3.25",
             "walshadow_inserter_ch_seconds_total 41.5",
             "walshadow_oracle_resolve_seconds_total 8.25",
+        ] {
+            assert!(body.contains(want), "missing {want}");
+        }
+    }
+
+    #[test]
+    fn render_exposes_shadow_outage_signals() {
+        let body = render(MetricsSnapshot {
+            oracle_retries_total: 4,
+            oracle_wait_oldest_seconds: 92.5,
+            shadow_restart_failures_total: 3,
+            ..MetricsSnapshot::default()
+        });
+        for want in [
+            "walshadow_oracle_retries_total 4",
+            "# TYPE walshadow_oracle_wait_oldest_seconds gauge",
+            "walshadow_oracle_wait_oldest_seconds 92.5",
+            "walshadow_shadow_restart_failures_total 3",
         ] {
             assert!(body.contains(want), "missing {want}");
         }

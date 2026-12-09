@@ -60,8 +60,16 @@ impl BootstrapPlan {
     }
 }
 
-/// Quiesce every lane tail, then prefer the fatal a tail recorded over `e`
-async fn unwind(tails: Vec<OwnedTail>, fatal: &Fatal, e: anyhow::Error) -> anyhow::Error {
+/// Drain all initial load pipelines and return the recorded error if present
+async fn unwind(
+    tails: Vec<OwnedTail>,
+    oracle: &Option<Arc<walshadow::oracle::Oracle>>,
+    fatal: &Fatal,
+    e: anyhow::Error,
+) -> anyhow::Error {
+    if let Some(oracle) = oracle {
+        oracle.stop().cancel();
+    }
     for tail in tails {
         tail.quiesce().await;
     }
@@ -775,7 +783,7 @@ pub(crate) async fn run_bootstrap(
         })();
         let (gate_stats, mut gate_spool, mut drain_outcome, outcome, mut window) = match prepared {
             Ok(prepared) => prepared,
-            Err(e) => return Err(unwind(tails, &fatal, e).await),
+            Err(e) => return Err(unwind(tails, &oracle, &fatal, e).await),
         };
 
         // Only an object-store attempt can re-read the identical backup, so
@@ -974,7 +982,7 @@ pub(crate) async fn run_bootstrap(
                         }
                         None => e.context("bootstrap: backup-window WAL leg"),
                     };
-                    return Err(unwind(tails, &fatal, e).await);
+                    return Err(unwind(tails, &oracle, &fatal, e).await);
                 }
             }
         }
@@ -1019,7 +1027,7 @@ pub(crate) async fn run_bootstrap(
                         deferred_rows += lane.rows_routed;
                     }
                 }
-                Err(e) => return Err(unwind(tails, &fatal, anyhow::anyhow!(e)).await),
+                Err(e) => return Err(unwind(tails, &oracle, &fatal, anyhow::anyhow!(e)).await),
             }
         }
         // Seqs are per-lane, so each tail is proven through its own count
@@ -1527,6 +1535,22 @@ mod tests {
             "source identity moved during bootstrap: (system, timeline) (7, 1) when the \
              backup opened, (7, 2) now"
         );
+    }
+
+    #[tokio::test]
+    async fn unwind_stops_oracle_retries() {
+        let token = tokio_util::sync::CancellationToken::new();
+        let oracle = walshadow::oracle::Oracle::per_database(Vec::new())
+            .with_stop(walshadow::oracle::OracleStop::new(token.clone()));
+        let e = unwind(
+            Vec::new(),
+            &Some(Arc::new(oracle)),
+            &Fatal::default(),
+            anyhow::anyhow!("leg failed"),
+        )
+        .await;
+        assert!(token.is_cancelled());
+        assert_eq!(e.to_string(), "leg failed");
     }
 
     #[test]

@@ -19,7 +19,7 @@ mod fx;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use walrus::compression;
@@ -31,6 +31,7 @@ use walrus::pg::wal;
 use walrus::storage::DynStorage;
 use walrus::storage::fs::FsStorage;
 use walshadow::bootstrap_marker::{BootstrapMarker, ExtractedCheckpoint, MARKER_FILENAME};
+use walshadow::manifest::MANIFEST_FILENAME;
 use walshadow::mapping::TableTarget;
 use walshadow::schema::RelName;
 use walshadow::shadow::Shadow;
@@ -481,6 +482,16 @@ async fn object_store_bootstrap_resumes_past_extraction() {
             log.contains("resuming an incomplete bootstrap past extraction"),
             "third attempt did not resume past extraction:\n{log}",
         );
+        // Walshadow saves the resume file after checking the ToastDB store
+        let manifest = drill.daemon.spill_dir.join(MANIFEST_FILENAME);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !manifest.exists() {
+            anyhow::ensure!(
+                Instant::now() < deadline,
+                "timed out waiting for the initial resume file"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
         Ok(())
     })();
     fx::finish_daemon(guard, &drill.daemon, result);

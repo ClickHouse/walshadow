@@ -606,6 +606,11 @@ impl DdlApplicator {
         // ClickHouse can reject key retypes; defer renames, additions, and drops
         ensure_unmoved(&self.mapping, &key, &mapped_at)?;
         let columns = &mapping.columns;
+        // Read defaults first so a failed lookup leaves ClickHouse untouched
+        let mut added = Vec::with_capacity(diff.added_columns.len());
+        for att in &diff.added_columns {
+            added.push(resolve_disk_default(self.oracle.as_deref(), new.rfn.db_node, att).await?);
+        }
         let retypes = plan_retypes(old, new, diff, columns, &cfg.column_rules);
         for clause in retypes.iter().flat_map(retype_clauses) {
             self.alter(&targets, &clause).await.map_err(|e| match e {
@@ -641,11 +646,9 @@ impl DdlApplicator {
             );
             self.alter(&targets, &clause).await?;
         }
-        let oracle = self.oracle.clone();
-        for att in &diff.added_columns {
+        for att in &added {
             let pk_member = replident_key_attnums(new).contains(&att.attnum);
-            let att = resolve_disk_default(oracle.as_deref(), new.rfn.db_node, att).await;
-            let resolved = type_bridge::map(&att, pk_member);
+            let resolved = type_bridge::map(att, pk_member);
             let (name, resolved) = apply_column_rule(
                 &att.name,
                 resolved,
@@ -1489,49 +1492,35 @@ fn render_add_columns(cols: &[DestColumn], target: &TableTarget) -> Option<Strin
     ))
 }
 
-/// Pinned worker sends raw defaults to avoid `pg_type` locks during replay
-/// Resolve through shadow PG so rows predating `ADD COLUMN` read PG's fast default
+/// The worker sends raw defaults to avoid `pg_type` locks during replay
+/// Convert the default for existing rows before adding the column. A replay
+/// of `ADD COLUMN IF NOT EXISTS` would leave an incorrect default in place
 async fn resolve_disk_default<'a>(
     oracle: Option<&Oracle>,
     db: Oid,
     att: &'a RelAttr,
-) -> Cow<'a, RelAttr> {
+) -> Result<Cow<'a, RelAttr>, EmitterError> {
     if heap_decoder::local_matrix_covers(att.type_oid, att.type_len) {
-        return Cow::Borrowed(att);
+        return Ok(Cow::Borrowed(att));
     }
     let (DatumRef::Fixed(raw) | DatumRef::Varlena(raw) | DatumRef::Cstring(raw)) =
         heap_decoder::missing_datum(att)
     else {
-        return Cow::Borrowed(att);
+        return Ok(Cow::Borrowed(att));
     };
     let Some(oracle) = oracle else {
-        return Cow::Borrowed(att);
+        return Ok(Cow::Borrowed(att));
     };
-    match oracle
-        .text_value(
-            db,
-            att.type_oid,
-            att.typmod,
-            OracleCell::DiskRaw(raw.to_vec()),
-        )
+    let text = oracle
+        .retrying(oracle.stop(), || {
+            let cell = OracleCell::DiskRaw(raw.to_vec());
+            oracle.text_value(db, att.type_oid, att.typmod, cell)
+        })
         .await
-    {
-        Ok(text) => {
-            let mut resolved = att.clone();
-            resolved.missing_default = Some(MissingDefault::Text(text));
-            Cow::Owned(resolved)
-        }
-        Err(e) => {
-            tracing::warn!(
-                target: "walshadow::ch_ddl",
-                column = %att.name,
-                type_oid = att.type_oid,
-                error = %e,
-                "fast default left off ADD COLUMN: shadow did not render it",
-            );
-            Cow::Borrowed(att)
-        }
-    }
+        .map_err(|e| EmitterError::Type(format!("default for column {}: {e}", att.name)))?;
+    let mut resolved = att.clone();
+    resolved.missing_default = Some(MissingDefault::Text(text));
+    Ok(Cow::Owned(resolved))
 }
 
 /// Shared CREATE tail: synthetic columns (mirror `TablePlan::build`),
@@ -2362,8 +2351,8 @@ mod tests {
         );
     }
 
-    /// Tier-3 fast default renders through shadow; no oracle or a failed
-    /// render leaves raw default in place
+    /// Keep the raw default when no oracle is configured. Otherwise, fail
+    /// if shadow cannot convert the default
     #[tokio::test(flavor = "current_thread")]
     async fn disk_default_resolves_through_oracle() {
         use crate::decode::heap_decoder::{raw_missing_array, short_varlena};
@@ -2396,17 +2385,22 @@ mod tests {
             missing_default: None,
             ..tsv.clone()
         };
-        let no_default = resolve_disk_default(Some(&oracle), 5, &bare).await;
+        let resolve = async |oracle, att| resolve_disk_default(oracle, 5, att).await;
+        let no_default = resolve(Some(&oracle), &bare).await.unwrap();
         assert!(matches!(no_default, Cow::Borrowed(_)));
-        let unresolved = resolve_disk_default(None, 5, &tsv).await;
+        let unresolved = resolve(None, &tsv).await.unwrap();
         assert!(matches!(unresolved, Cow::Borrowed(_)));
-        let rendered = resolve_disk_default(Some(&oracle), 5, &tsv).await;
+        let rendered = resolve(Some(&oracle), &tsv).await.unwrap();
         assert_eq!(
             rendered.missing_default,
             Some(MissingDefault::Text("'a'".into()))
         );
-        let refused = resolve_disk_default(Some(&oracle), 5, &tsv).await;
-        assert!(matches!(refused, Cow::Borrowed(_)));
+        let e = resolve(Some(&oracle), &tsv).await.unwrap_err();
+        assert!(e.to_string().contains("no typoutput"), "{e}");
+        // Shutdown starts after the worker exits
+        oracle.stop().cancel();
+        let e = resolve(Some(&oracle), &tsv).await.unwrap_err();
+        assert!(e.to_string().contains("bridge lost request"), "{e}");
     }
 
     #[test]

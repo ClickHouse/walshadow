@@ -59,8 +59,8 @@ use crate::housekeeping::{
 };
 use crate::metrics_publish::{
     DbMetricSources, DrainResident, PumpClock, ShadowMetricsView, SourceSwap, StageCounters,
-    TimelineView, merge_worker_seconds, pipeline_worker_seconds, populate_metrics,
-    shadow_apply_lag,
+    TimelineView, merge_worker_seconds, oracle_wait_oldest, pipeline_worker_seconds,
+    populate_metrics, shadow_apply_lag,
 };
 use crate::runtime_cfg::{or_signal, sighup_reload};
 use crate::shadow_proc::{
@@ -942,6 +942,7 @@ async fn session_body(
     // Share pump's xid samples with shadow TOAST reads to detect reused IDs
     let xid_ceiling = Arc::new(walshadow::toast::xid_ceiling::XidCeiling::default());
     stream.filter_mut().set_xid_ceiling(xid_ceiling.clone());
+    let oracle_stop = walshadow::oracle::OracleStop::new(shutdown.child_token());
     let oracle = Some(Arc::new(
         walshadow::oracle::Oracle::per_database(
             db_conns
@@ -950,8 +951,38 @@ async fn session_body(
                 .collect(),
         )
         .with_xid_ceiling(xid_ceiling)
-        .with_replay_wake(shadow_state.lock().await.applied()),
+        .with_replay_wake(shadow_state.lock().await.applied())
+        .with_stop(oracle_stop.clone())
+        .supervised(),
     ));
+    // Keep metrics current when a shadow outage blocks WAL processing
+    tasks.spawn("shadow outage gauges", {
+        let metrics = metrics.clone();
+        let live = oracle.as_ref().map(|o| o.stats.clone());
+        let boot = bootstrap_metrics.as_ref().map(|b| b.oracle.clone());
+        let restart_failures = shadow_owner.restart_failures().clone();
+        async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(5));
+            loop {
+                tick.tick().await;
+                let oracles = [live.as_deref(), boot.as_deref()];
+                let oldest = oracle_wait_oldest(oracles);
+                let retries = oracles
+                    .iter()
+                    .flatten()
+                    .map(|s| s.retries.load(Ordering::Relaxed))
+                    .sum();
+                let failures = restart_failures.load(Ordering::Relaxed);
+                metrics
+                    .update(|s| {
+                        s.oracle_wait_oldest_seconds = oldest;
+                        s.oracle_retries_total = retries;
+                        s.shadow_restart_failures_total = failures;
+                    })
+                    .await;
+            }
+        }
+    });
 
     // START_REPLICATION runs after sinks are built so archive fallback can
     // advance identical filter and decode paths.
@@ -2454,6 +2485,7 @@ async fn session_body(
                 socket_events: shadow_agg.socket_events,
                 backfill_bytes_total: shadow_agg.backfill_bytes_total,
                 send_queue_bytes: shadow_agg.send_queue_bytes,
+                restart_failures: shadow_owner.restart_failures().load(Ordering::Relaxed),
             },
             &boundary_hold_stats,
             metrics_dbs.iter().map(DbMetricSources::series).collect(),
@@ -2556,6 +2588,8 @@ async fn session_body(
         }
     };
     drop(path);
+    // Let batches finish with one deadline for pending shadow conversions
+    oracle_stop.cancel();
     tracing::info!(
         target: "walshadow",
         reason = shutdown_reason,

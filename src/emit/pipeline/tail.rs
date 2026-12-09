@@ -25,12 +25,14 @@ use crate::emit::pipeline::fatal::Fatal;
 use crate::emit::pipeline::inserter;
 use crate::emit::pipeline::resolver::{self, ResolvedBatch};
 use crate::emit::stats::EmitterStats;
+use crate::ops::oracle::OracleStop;
 use crate::pos::{EmitterAck, Monotone};
 use crate::task_scope;
 use foldhash::{HashMap, HashMapExt};
 
 /// Spawned tail stages; holding this keeps the tasks owned by the caller.
 pub struct TailParts {
+    stop_retries: OracleStop,
     collector: AbortOnDropHandle<()>,
     batcher: AbortOnDropHandle<()>,
     resolvers: Vec<AbortOnDropHandle<()>>,
@@ -38,6 +40,10 @@ pub struct TailParts {
 }
 
 impl TailParts {
+    fn stop_retries(&self) {
+        self.stop_retries.cancel();
+    }
+
     /// Drop the spawn-returned producer handles, then await the drain
     /// cascade. Hangs while any clone handed to a producer stays alive
     pub async fn close(self, msg_tx: mpsc::Sender<BatcherMsg>, ack: AckHandle) {
@@ -175,11 +181,9 @@ impl OwnedTail {
             .map_err(|m| format!("{}: {m}", self.context))
     }
 
-    /// Failed-leg teardown: dropping the last producer handles closes the
-    /// batcher, which final-flushes and cascades the inserters + collector
-    /// down. Bounded by the inserters' retry policy (a CH outage trips their
-    /// fatal, not a hang)
+    /// Stop shadow retries and flush remaining batches after a pipeline fails
     pub async fn quiesce(self) {
+        self.parts.stop_retries();
         self.parts.close(self.msg_tx, self.ack).await;
     }
 }
@@ -263,6 +267,7 @@ pub fn spawn_null(
         msg_tx,
         ack,
         TailParts {
+            stop_retries: OracleStop::default(),
             collector,
             batcher,
             resolvers: Vec::new(),
@@ -299,6 +304,7 @@ pub fn spawn_discard(
         msg_tx,
         ack,
         TailParts {
+            stop_retries: OracleStop::default(),
             collector,
             batcher,
             resolvers: Vec::new(),
@@ -321,6 +327,9 @@ pub async fn spawn_with_config(
     oracle: Option<Arc<crate::ops::oracle::Oracle>>,
 ) -> Result<(mpsc::Sender<BatcherMsg>, AckHandle, TailParts), EmitterError> {
     let n = inserter_pool_size.max(1);
+    let stop_retries = oracle
+        .as_ref()
+        .map_or_else(OracleStop::default, |o| o.stop().child());
 
     let (ack, collector) = ack::spawn_observed(emitter_ack, fatal.clone(), Some(stats.clone()));
 
@@ -358,12 +367,12 @@ pub async fn spawn_with_config(
         resolved_tx,
         resolver::ResolverOptions {
             oracle,
-            retry: emitter.retry.clone(),
             codec: emitter.compression,
             stats: stats.clone(),
             fatal: fatal.clone(),
             config_rx: config_rx.clone(),
             budget: budget.clone(),
+            stop_retries: stop_retries.clone(),
         },
     );
 
@@ -386,6 +395,7 @@ pub async fn spawn_with_config(
         msg_tx,
         ack,
         TailParts {
+            stop_retries,
             collector,
             batcher,
             resolvers,
