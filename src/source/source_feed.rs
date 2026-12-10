@@ -26,6 +26,7 @@ use walrus::pg::replication::tls::{SocketStream, SslMode, maybe_upgrade};
 
 use crate::pg::{Xid, Xid8};
 use crate::pos::{Floor, Pos, ResumeSafe, ShadowReplay, SourceReceived};
+use crate::record::WAL_SEG_SIZE;
 use crate::source::manifest::ShadowFloor;
 use crate::task_scope;
 use crate::toast::horizon_pin::HorizonPin;
@@ -648,8 +649,9 @@ impl SourceFeed {
     }
 
     /// Prove a pre-created physical slot can carry this consumer: it exists, it
-    /// is physical, and it reserves write-ahead log from at or below
-    /// `resume_lsn`.
+    /// is physical, and the segment holding its `restart_lsn` starts at or
+    /// below `resume_lsn`. PG retains whole segments from that one
+    /// (`KeepLogSeg`, PG `src/backend/access/transam/xlog.c`).
     ///
     /// `pg_create_physical_replication_slot(name, true)` reserves at the last
     /// checkpoint or restartpoint redo rather than at the current position
@@ -701,14 +703,15 @@ impl SourceFeed {
             );
             return Ok(None);
         };
-        if restart_lsn > resume_lsn.get() {
+        let retained_from = restart_lsn / WAL_SEG_SIZE * WAL_SEG_SIZE;
+        if retained_from > resume_lsn.get() {
             return Err(SlotError::TooNew {
                 slot: slot.to_string(),
                 restart_lsn,
                 resume_lsn: resume_lsn.get(),
             });
         }
-        if restart_lsn > floor.get() {
+        if retained_from > floor.get() {
             tracing::warn!(
                 target: "walshadow",
                 slot,
