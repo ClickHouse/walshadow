@@ -72,4 +72,13 @@ async fn slot_proof_names_each_slot_that_cannot_carry_the_resume() {
         restart.is_some_and(|lsn| lsn > 0),
         "pins above a zero floor"
     );
+    let restart = restart.unwrap();
+    let seg_start = restart / walshadow::record::WAL_SEG_SIZE * walshadow::record::WAL_SEG_SIZE;
+    assert_eq!(
+        prove("reserved", seg_start).await.unwrap(),
+        Some(restart),
+        "a resume at the start of the slot's segment is retained"
+    );
+    let below = prove("reserved", seg_start - 1).await.unwrap_err();
+    assert!(matches!(below, SlotError::TooNew { .. }), "{below}");
 }

@@ -2371,13 +2371,15 @@ async fn archive_crosses_forks_when_ancestor_segments_are_partial_and_slot_is_ah
             &fs::read(target.config().data_dir.join("pg_wal/00000003.history"))?)?;
         let second_fork = history.switchpoint_of(2).context("second fork missing")?;
         ensure!(second_fork / seg_size == fork / seg_size, "forks must share a segment");
-        target.psql_one("SELECT pg_switch_wal()")?;
-        target.psql_one("CHECKPOINT")?;
+        for _ in 0..2 {
+            target.psql_one("SELECT pg_switch_wal()")?;
+            target.psql_one("CHECKPOINT")?;
+        }
         target.psql_one("SELECT pg_create_physical_replication_slot('archive_resume', true)")?;
         let retained = parse_pg_lsn(&target.psql_one(
             "SELECT restart_lsn FROM pg_replication_slots WHERE slot_name = 'archive_resume'"
         )?)?;
-        ensure!(retained > fork, "slot must sit beyond historical fork");
+        ensure!(retained / seg_size > fork / seg_size + 1, "slot must sit a segment past the crossing");
         target.psql_one("SELECT pg_switch_wal()")?;
         let current = target.psql_one("SELECT pg_walfile_name(pg_current_wal_insert_lsn())")?;
         target.stop()?;

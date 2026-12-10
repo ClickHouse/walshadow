@@ -6,11 +6,15 @@
 //! shadow's flush/apply LSNs back; the min across connections gates the
 //! catalog.
 //!
-//! Backpressure: a send buffer past `slow_connection_threshold` is dropped and
-//! the walreceiver reconnects. Since the pump streams live (it doesn't replay
-//! history), a reconnect lands *behind* the head; [`ShadowStreamState`] retains
-//! the current segment's wire bytes and backfills `[reconnect_lsn, head]` on
-//! connect so the stream stays contiguous. Older complete segments come from
+//! Backpressure: a send buffer past `slow_connection_threshold` makes the pump
+//! wait for the listener to drain it. Shadow's startup process stays on
+//! `restore_command` while the archive has segments, so a dropped walreceiver
+//! falls behind a busy source for good; only a buffer still full after
+//! [`SLOW_CLIENT_STALL`] is dropped, and the walreceiver reconnects. Since the
+//! pump streams live (it doesn't replay history), a reconnect lands *behind*
+//! the head; [`ShadowStreamState`] retains the current segment's wire bytes and
+//! backfills `[reconnect_lsn, head]` on connect so the stream stays
+//! contiguous. Older complete segments come from
 //! the archive (`restore_command`), so a start below the retained bytes is
 //! refused rather than answered from the head; only the in-progress segment,
 //! which the archive lacks, must come over the wire.
@@ -36,8 +40,8 @@ use walrus::pg::replication::server::{
 use walrus::pg::replication::stream::{encode_keepalive_frame_into, encode_wal_data_frame_into};
 
 use crate::pos::{
-    AppliedWake, Gate, Monotone, Pos, QueuedWake, ShadowDispatched, ShadowFlush, ShadowReplay,
-    SourceReceived,
+    AppliedWake, DrainedWake, Gate, Monotone, Pos, QueuedWake, ShadowDispatched, ShadowFlush,
+    ShadowReplay, SourceReceived,
 };
 use crate::record::{RecordBytesSink, SinkError};
 use crate::task_scope;
@@ -49,6 +53,10 @@ use foldhash::{HashMap, HashMapExt};
 /// drops a server that accepts either without negotiating. PG 16-17 libpq has
 /// no such option and never reads the variable
 pub const WALRECEIVER_PROTOCOL_PIN: (&str, &str) = ("PGMAXPROTOCOLVERSION", "3.0");
+
+pub const SLOW_CLIENT_STALL: Duration = Duration::from_secs(20);
+
+const WAL_FRAME_OVERHEAD: usize = 32;
 
 #[derive(Debug, Clone, Copy)]
 enum Phase {
@@ -252,6 +260,7 @@ pub struct ShadowStreamState {
     /// Bumped when a client's apply LSN advances: wakes a publication hold
     /// on the standby status that releases it
     applied: Monotone<AppliedWake>,
+    drained: Monotone<DrainedWake>,
 }
 
 impl ShadowStreamState {
@@ -279,6 +288,7 @@ impl ShadowStreamState {
             wire_buf_start: current_lsn,
             queued: Monotone::default(),
             applied: Monotone::default(),
+            drained: Monotone::default(),
         }
     }
 
@@ -292,6 +302,21 @@ impl ShadowStreamState {
     /// [`aggregate`](Self::aggregate), which stays the release authority
     pub fn applied(&self) -> Gate<AppliedWake> {
         self.applied.watch()
+    }
+
+    pub fn drained(&self) -> Gate<DrainedWake> {
+        self.drained.watch()
+    }
+
+    fn backlogged(&self, incoming: usize) -> bool {
+        self.connections
+            .iter()
+            .filter(|(_, c)| c.phase.is_streaming())
+            .any(|(id, c)| {
+                let queued = self.send_queues.get(id).map_or(0, Vec::len);
+                queued.saturating_sub(c.backfill_queued) + incoming + WAL_FRAME_OVERHEAD
+                    > self.slow_threshold
+            })
     }
 
     fn wake_listener(&self) {
@@ -585,6 +610,7 @@ impl ShadowStreamState {
     pub fn drop_connection(&mut self, id: u64) -> bool {
         let overflowed = self.connections.remove(&id).is_some_and(|c| c.slow_counted);
         self.send_queues.remove(&id);
+        self.drained.bump();
         // Removing laggard can raise aggregate and release hold
         self.applied.bump();
         overflowed
@@ -618,6 +644,7 @@ impl ShadowStreamState {
     /// Listener pulls framed bytes out of here.
     pub fn drain_send_queue(&mut self, id: u64) -> Option<Vec<u8>> {
         self.taken(id);
+        self.drained.bump();
         self.send_queues.remove(&id)
     }
 
@@ -631,6 +658,7 @@ impl ShadowStreamState {
         if let Some(q) = self.send_queues.get_mut(&id) {
             std::mem::swap(q, buf);
             self.taken(id);
+            self.drained.bump();
         }
     }
 
@@ -724,7 +752,7 @@ impl ShadowStreamState {
             .map(|(id, _)| *id)
             .collect();
         for id in ids {
-            let _ = self.enqueue_copy_data_with(id, |out| {
+            self.frame_copy_data(id, None, |out| {
                 encode_keepalive_frame_into(out, server_wal_end, true);
             });
         }
@@ -734,11 +762,38 @@ impl ShadowStreamState {
 
 pub struct ShadowStreamSink {
     state: Arc<Mutex<ShadowStreamState>>,
+    stall: Duration,
 }
 
 impl ShadowStreamSink {
     pub fn new(state: Arc<Mutex<ShadowStreamState>>) -> Self {
-        Self { state }
+        Self {
+            state,
+            stall: SLOW_CLIENT_STALL,
+        }
+    }
+
+    pub fn with_stall(self, stall: Duration) -> Self {
+        Self { stall, ..self }
+    }
+
+    async fn dispatch_when_drained(&self, start_lsn: u64, bytes: &[u8]) {
+        let deadline = tokio::time::Instant::now() + self.stall;
+        loop {
+            let mut s = self.state.lock().await;
+            if !s.backlogged(bytes.len()) {
+                s.dispatch_wire(start_lsn, bytes);
+                return;
+            }
+            let drained = s.drained();
+            let seen = drained.current();
+            drop(s);
+            let woke = tokio::time::timeout_at(deadline, drained.advance(seen)).await;
+            if !woke.is_ok_and(|r| r.is_ok()) {
+                self.state.lock().await.dispatch_wire(start_lsn, bytes);
+                return;
+            }
+        }
     }
 }
 
@@ -749,7 +804,7 @@ impl RecordBytesSink for ShadowStreamSink {
         bytes: &'a [u8],
     ) -> Pin<Box<dyn Future<Output = Result<(), SinkError>> + Send + 'a>> {
         Box::pin(async move {
-            self.state.lock().await.dispatch_wire(start_lsn, bytes);
+            self.dispatch_when_drained(start_lsn, bytes).await;
             Ok(())
         })
     }
@@ -1006,7 +1061,7 @@ where
                     let mut s = state.lock().await;
                     if last_write.elapsed() >= KEEPALIVE_IDLE {
                         let server_wal_end = s.server_wal_end.get();
-                        let _ = s.enqueue_copy_data_with(id, |out| {
+                        s.frame_copy_data(id, None, |out| {
                             encode_keepalive_frame_into(out, server_wal_end, false);
                         });
                     }
@@ -1462,6 +1517,53 @@ mod tests {
             q = &q[len..];
         }
         out
+    }
+
+    #[tokio::test]
+    async fn sink_waits_for_a_full_queue_to_drain() {
+        let state = Arc::new(Mutex::new(ShadowStreamState::new(1, "1".into(), 0, 256)));
+        let id = state
+            .lock()
+            .await
+            .register_connection(0, 1, None)
+            .expect("current timeline");
+        let mut sink = ShadowStreamSink::new(state.clone());
+        sink.on_wire_chunk(0, &[1; 100]).await.unwrap();
+        let mut second = task_scope::spawn(async move {
+            sink.on_wire_chunk(100, &[2; 100]).await.unwrap();
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut second)
+                .await
+                .is_err(),
+            "pump waits on a full queue"
+        );
+        let mut taken = Vec::new();
+        state.lock().await.swap_send_queue(id, &mut taken);
+        assert_eq!(frames(&taken), vec![(0, 100)]);
+        second.await.unwrap();
+        let s = state.lock().await;
+        assert_eq!(frames(&s.send_queues[&id]), vec![(100, 100)]);
+        assert_eq!(s.aggregate().active_connections, 1, "client kept");
+    }
+
+    #[tokio::test]
+    async fn sink_drops_a_client_still_full_past_the_stall() {
+        let state = Arc::new(Mutex::new(ShadowStreamState::new(1, "1".into(), 0, 256)));
+        state
+            .lock()
+            .await
+            .register_connection(0, 1, None)
+            .expect("current timeline");
+        let mut sink = ShadowStreamSink::new(state.clone()).with_stall(Duration::from_millis(10));
+        sink.on_wire_chunk(0, &[1; 100]).await.unwrap();
+        sink.on_wire_chunk(100, &[2; 200]).await.unwrap();
+        let s = state.lock().await;
+        assert_eq!(s.aggregate().active_connections, 0);
+        assert_eq!(
+            s.aggregate().socket_events[SocketEvent::ClosedSlowClient.index()],
+            1
+        );
     }
 
     /// Backfill-sized queue capacity does not ride the swap buffers for the
