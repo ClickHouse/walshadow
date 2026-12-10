@@ -23,6 +23,13 @@ Primary fields:
 | `drain` | newest committed position decoded |
 | `emitter_ack` | newest contiguous position acknowledged by ClickHouse |
 | `shadow_replay` | newest position applied by managed shadow |
+| `state` | what the daemon is doing: `starting`, `waiting_destination`, `initial_load`, `streaming`, `archive`, `reconnecting`, `crossing`, `paused` |
+| `state_reason` | `destination_unreachable` or `destination_rejected` while `waiting_destination`, `source_unreachable` while `reconnecting`, empty otherwise |
+| `state_detail` | last error behind `state_reason`, one line, at most 200 characters |
+| `state_secs` | seconds since `state` last changed |
+| `shadow_stream_connected` | managed shadow holds a streaming connection; `false` is expected in `archive` |
+| `uptime_secs` | seconds since the current session finished starting |
+| `process_uptime_secs` | seconds since the process started |
 | `source_swap_pending` | requested source endpoint has not completed handoff |
 | `crossing_blocked_on` | timeline crossing is parked on named proof |
 
@@ -83,7 +90,7 @@ it, observed once per confirmed commit. Read it as quantiles:
 histogram_quantile(0.99, sum by (le) (rate(walshadow_replication_latency_seconds_bucket[5m])))
 ```
 
-Buckets run from 1 ms doubling to 131 s. The commit time comes from the
+Buckets run from 8 ms to 131 s, two per doubling. The commit time comes from the
 source's clock and the confirmation time from the walshadow host's, so clock
 skew between the two shifts every sample by the same amount. Commits delivered
 during an archive catch-up are counted at their true delay, which lands in the

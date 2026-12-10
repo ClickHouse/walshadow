@@ -728,6 +728,10 @@ async fn pause_resume_via_ctl_and_sighup_no_restart() {
         h.wait_ch(USER_EMAIL, "baseline@x", Duration::from_secs(15))
             .await?;
 
+        assert_eq!(h.status_field("state")?, "streaming");
+        assert_eq!(h.status_field("shadow_stream_connected")?, "true");
+        let process_before: u64 = h.status_field("process_uptime_secs")?.parse()?;
+
         // --- ctl pause/resume -------------------------------------------
         let uptime_before: u64 = h.status_field("uptime_secs")?.parse().unwrap_or(0);
         h.ctl_body(&["apply"], "[stream]\npaused = true")?;
@@ -755,6 +759,8 @@ async fn pause_resume_via_ctl_and_sighup_no_restart() {
             "uptime went backwards ({uptime_before} → {uptime_after}) — daemon restarted",
         );
         assert!(h.alive(), "daemon exited during pause/resume");
+        let process_after: u64 = h.status_field("process_uptime_secs")?.parse()?;
+        assert!(process_after >= process_before);
 
         // --- SIGHUP-triggered reload ------------------------------------
         // Fragment changes stay inactive until reload

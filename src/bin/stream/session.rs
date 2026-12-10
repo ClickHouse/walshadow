@@ -24,7 +24,7 @@ use walshadow::crash_test;
 use walshadow::emit::stats::EmitterStats;
 use walshadow::emitter_config::{EmitterConfig, SourceConn, ToastMode};
 use walshadow::manifest;
-use walshadow::metrics::{MetricsRegistry, RateEstimator};
+use walshadow::metrics::{MetricsRegistry, RateEstimator, SourceMode};
 use walshadow::pg::socket_conninfo;
 use walshadow::pipeline::{PipelineConfig, TailKind};
 use walshadow::pos::{
@@ -81,9 +81,18 @@ use crate::source_recovery::{
 
 const CONFIG_LOG_INTERVAL: Duration = Duration::from_secs(3600);
 
+async fn set_source_mode(metrics: &MetricsRegistry, mode: SourceMode) {
+    metrics
+        .update(|snap| snap.source_mode = mode.one_hot())
+        .await;
+}
+
 /// Wait out an unreachable ClickHouse at boot rather than exit, which leaves
 /// a supervisor restart-looping the daemon until the destination returns
-async fn ensure_boot_database_waiting(cfg: &EmitterConfig) -> Result<walshadow::ch_ddl::BootProbe> {
+async fn ensure_boot_database_waiting(
+    cfg: &EmitterConfig,
+    metrics: &MetricsRegistry,
+) -> Result<walshadow::ch_ddl::BootProbe> {
     let probe = (|| walshadow::ch_ddl::ensure_boot_database(cfg))
         .retry(
             ExponentialBuilder::default()
@@ -93,6 +102,7 @@ async fn ensure_boot_database_waiting(cfg: &EmitterConfig) -> Result<walshadow::
         )
         .when(walshadow::ch::is_retryable)
         .notify(|e, _| {
+            metrics.set_state_reason(walshadow::ch::destination_fault(e), &e.to_string());
             tracing::warn!(
                 target: "walshadow",
                 error = %e,
@@ -303,6 +313,7 @@ async fn session_body(
     // Clone the Arc-backed registry so the body's `&metrics` uses are unchanged.
     let metrics = metrics.clone();
     let stages = metrics.stages();
+    set_source_mode(&metrics, SourceMode::Starting).await;
     let mut tasks = SessionTasks::default();
     let sighup = futures::stream::poll_fn(move |cx| sighup.poll_recv(cx));
     tasks.spawn("sighup reload", sighup_reload(sighup, reloader.clone()));
@@ -321,9 +332,6 @@ async fn session_body(
         source_conn.slot = args.slot.clone();
     }
     let mut cfg = source_conn.to_pg_config();
-    metrics
-        .update(|snap| snap.source_mode = walshadow::metrics::SourceMode::Reconnecting.one_hot())
-        .await;
     let mut feed = or_signal(
         shutdown,
         connect_source_waiting(args, &mut source_conn, &mut cfg, SOURCE_SWAP_RETRY),
@@ -373,9 +381,11 @@ async fn session_body(
     // bootstrap insert tail is first, and its failure there reads as a
     // bootstrap fault rather than a missing destination
     if let Some(cfg) = ch_config.as_mut() {
-        cfg.decimal512 = or_signal(shutdown, ensure_boot_database_waiting(cfg))
+        set_source_mode(&metrics, SourceMode::WaitingDestination).await;
+        cfg.decimal512 = or_signal(shutdown, ensure_boot_database_waiting(cfg, &metrics))
             .await?
             .decimal512;
+        set_source_mode(&metrics, SourceMode::Starting).await;
     }
     // QueueingRecordSink knobs feed both the CH and metrics-only pipelines,
     // so resolve here while `ch_config` is still in scope (it is consumed
@@ -2817,10 +2827,14 @@ mod tests {
                 drop(listener.accept().await.unwrap());
             }
         };
+        let metrics = MetricsRegistry::new();
         tokio::select! {
-            _ = ensure_boot_database_waiting(&cfg) => panic!("boot proceeded without ClickHouse"),
+            _ = ensure_boot_database_waiting(&cfg, &metrics) => panic!("boot proceeded without ClickHouse"),
             () = accepts => {}
         }
+        let snap = metrics.snapshot().await;
+        assert_eq!(snap.state_reason, "destination_unreachable");
+        assert!(!snap.state_detail.is_empty());
     }
 
     #[tokio::test]

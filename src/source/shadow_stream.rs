@@ -658,6 +658,7 @@ impl ShadowStreamState {
         });
         if newly_closed {
             self.note_socket(SocketEvent::ClosedSlowClient);
+            tracing::warn!(target: "walshadow", id, slow_threshold = self.slow_threshold, "walsender dropped a slow client");
         }
         self.send_queues.remove(&id);
     }

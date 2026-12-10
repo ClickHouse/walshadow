@@ -684,6 +684,29 @@ mod tests {
     use walrus::pg::walparser::RelFileNode;
 
     #[test]
+    fn destination_fault_separates_rejection_from_outage() {
+        use crate::ch::destination_fault;
+        let server = |code| EmitterError::ServerException {
+            code,
+            message: "x".into(),
+        };
+        assert_eq!(destination_fault(&server(516)), "destination_rejected");
+        assert_eq!(destination_fault(&server(497)), "destination_rejected");
+        assert_eq!(destination_fault(&server(195)), "destination_rejected");
+        assert_eq!(destination_fault(&server(241)), "destination_unreachable");
+        assert_eq!(
+            destination_fault(&EmitterError::Io(std::io::Error::other(
+                "invalid peer certificate: UnknownIssuer"
+            ))),
+            "destination_rejected"
+        );
+        assert_eq!(
+            destination_fault(&EmitterError::Io(std::io::Error::other("reset"))),
+            "destination_unreachable"
+        );
+    }
+
+    #[test]
     fn is_retryable_only_for_transport_and_server_faults() {
         assert!(is_retryable(&EmitterError::Io(std::io::Error::other(
             "reset"
