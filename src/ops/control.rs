@@ -670,6 +670,21 @@ async fn stream_status(ctx: &SharedCtx) -> Result<String> {
     );
     out.insert("lag_seconds".into(), snap.shadow_apply_lag_seconds.into());
     out.insert("uptime_secs".into(), (snap.uptime_seconds as i64).into());
+    out.insert(
+        "state".into(),
+        crate::metrics::SourceMode::label_of(&snap.source_mode).into(),
+    );
+    out.insert("state_reason".into(), snap.state_reason.into());
+    out.insert("state_detail".into(), snap.state_detail.clone().into());
+    out.insert("state_secs".into(), (snap.state_secs as i64).into());
+    out.insert(
+        "shadow_stream_connected".into(),
+        (snap.shadow_stream_active_connections != 0).into(),
+    );
+    out.insert(
+        "process_uptime_secs".into(),
+        (snap.process_uptime_seconds as i64).into(),
+    );
     // `show` reports the configured endpoint; this reports whether the pump
     // reached it, which is what an endpoint move waits on, and which proof
     // stopped it when it did not
@@ -1041,6 +1056,12 @@ mod tests {
         assert!(resp.starts_with("OK"), "{resp}");
         let status = call(&sock, "status", "").await;
         let parsed: Table = status.strip_prefix("OK\n").unwrap().parse().unwrap();
+        assert_eq!(parsed["state"].as_str(), Some("starting"));
+        assert_eq!(parsed["state_reason"].as_str(), Some(""));
+        assert_eq!(parsed["state_detail"].as_str(), Some(""));
+        assert_eq!(parsed["shadow_stream_connected"].as_bool(), Some(false));
+        assert!(parsed["state_secs"].is_integer());
+        assert!(parsed["process_uptime_secs"].is_integer());
         let skipped = parsed["skipped_relations"].as_array().unwrap();
         let [skip] = &skipped[..] else { panic!() };
         assert_eq!(skip["rel_node"].as_str(), Some("16400"));

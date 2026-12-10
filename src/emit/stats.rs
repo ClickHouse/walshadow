@@ -6,7 +6,7 @@ use std::sync::Arc;
 /// and the top is past a typical deferred-resolution batch
 pub type ValuesPerFetch = crate::atomic_stats::Histogram<1, 9>;
 
-pub type ReplicationLatency = crate::atomic_stats::Histogram<1_000, 18>;
+pub type ReplicationLatency = crate::atomic_stats::Histogram<8_000, 29, 2>;
 
 crate::atomic_stats! {
     /// CH emitter counters. `fetch_add(_, Relaxed)`; status loop reads

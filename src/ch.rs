@@ -308,6 +308,23 @@ pub fn is_retryable(error: &EmitterError) -> bool {
     )
 }
 
+const ACCESS_ERROR_CODES: [i32; 7] = [192, 193, 194, 195, 291, 497, 516];
+
+pub fn destination_fault(error: &EmitterError) -> &'static str {
+    let rejected = if let EmitterError::ServerException { code, .. } = error {
+        ACCESS_ERROR_CODES.contains(code)
+    } else {
+        format!("{error:#}")
+            .to_ascii_lowercase()
+            .contains("certificate")
+    };
+    if rejected {
+        "destination_rejected"
+    } else {
+        "destination_unreachable"
+    }
+}
+
 /// CH parses backslash escapes inside backticks, so `\` needs escaping too
 pub fn quote_ident(name: &str) -> String {
     format!("`{}`", name.replace('\\', "\\\\").replace('`', "``"))

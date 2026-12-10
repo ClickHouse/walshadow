@@ -15,7 +15,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{fmt, io};
 
 use prometheus_client::collector::Collector;
@@ -114,6 +114,15 @@ crate::label_class! {
         Crossing => "crossing",
         Paused => "paused",
         InitialLoad => "initial_load",
+        Starting => "starting",
+        WaitingDestination => "waiting_destination",
+    }
+}
+
+impl SourceMode {
+    pub fn label_of(one_hot: &[u64; Self::COUNT]) -> &'static str {
+        let hot = one_hot.iter().position(|v| *v != 0);
+        hot.map_or(Self::Starting.label(), |i| Self::LABELS[i])
     }
 }
 
@@ -263,6 +272,10 @@ snapshot! {
         /// across databases. `ctl status` reads it; the scrape renders the
         /// per-database split instead
         config_backfills_pending: u64,
+        state_secs: u64,
+        state_reason: &'static str,
+        state_detail: String,
+        process_uptime_seconds: u64,
         unmapped_rows_by_table: Vec<(String, String, u64)>,
         rows_inserted_by_table: Vec<(String, String, u64)>,
         cells_inserted_by_type: Vec<(String, &'static str, u64)>,
@@ -428,7 +441,7 @@ snapshot! {
     histogram toast_values_per_fetch: HistogramSnapshot =
         "Values requested per chunk-store fetch round trip; the distribution behind the batching factor toast_values_fetched_total / toast_value_fetch_batches_total.",
     histogram replication_latency_seconds: HistogramSnapshot =
-        "Seconds from a transaction's commit on the source to ClickHouse confirming it, one observation per confirmed commit: 1ms doubling to 131s. The commit time is the source's clock and the confirmation time is this host's, so clock skew between them shifts every sample. Commits delivered during an archive catch-up are counted at their true, large delay. Initial loads and table backfills are not counted.",
+        "Seconds from a transaction's commit on the source to ClickHouse confirming it, one observation per confirmed commit: 8ms to 131s, two buckets per doubling. The commit time is the source's clock and the confirmation time is this host's, so clock skew between them shifts every sample. Commits delivered during an archive catch-up are counted at their true, large delay. Initial loads and table backfills are not counted.",
     counter toast_image_rows_mirrored_total: u64 =
         "Chunk rows mirrored from restored page images during a backup window; non-zero means the backup copied TOAST pages mid-write.",
     counter toast_values_filled_superseded_total: u64 =
@@ -533,6 +546,7 @@ snapshot! {
         "Requests the extension failed on one PG Datum it could not convert.",
     counter oracle_errors_total: u64 = "Oracle request, transport, or response-validation failures.",
     counter uptime_seconds: u64 = "Seconds since the daemon began its status loop.",
+    gauge process_start_time_seconds: u64 = "Unix time the walshadow process started.",
     gauge bootstrap_attempt: u32 =
         "Which attempt the running initial load is; above 1 means an incomplete one was discarded and re-extracted.",
     counter archive_wal_segments_total: u64 =
@@ -744,11 +758,78 @@ db_snapshot! {
         "initial_load backfills recorded in the ledger but not yet complete.",
 }
 
+pub const STATE_DETAIL_MAX_CHARS: usize = 200;
+
+#[derive(Debug)]
+struct StateTrack {
+    mode: [u64; SourceMode::COUNT],
+    since: Instant,
+    reason: &'static str,
+    detail: String,
+    started: Instant,
+    started_unix: u64,
+}
+
+impl Default for StateTrack {
+    fn default() -> Self {
+        let now = Instant::now();
+        Self {
+            mode: SourceMode::Starting.one_hot(),
+            since: now,
+            reason: "",
+            detail: String::new(),
+            started: now,
+            started_unix: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs()),
+        }
+    }
+}
+
+impl StateTrack {
+    fn observe(&mut self, mode: [u64; SourceMode::COUNT]) {
+        if mode != [0; SourceMode::COUNT] && self.mode != mode {
+            self.mode = mode;
+            self.since = Instant::now();
+            self.reason = "";
+            self.detail.clear();
+        }
+    }
+
+    fn reason(&self) -> &'static str {
+        if self.reason.is_empty() && self.mode == SourceMode::Reconnecting.one_hot() {
+            "source_unreachable"
+        } else {
+            self.reason
+        }
+    }
+}
+
+pub fn sanitize_state_detail(text: &str) -> String {
+    let words = text.split_whitespace().map(|word| {
+        let word = if let Some(scheme) = word.find("://")
+            && let Some(user_end) = word[scheme..].rfind('@')
+        {
+            format!("{}://***{}", &word[..scheme], &word[scheme + user_end..])
+        } else {
+            word.to_owned()
+        };
+        if let Some(at) = word.to_ascii_lowercase().find("password=") {
+            format!("{}password=***", &word[..at])
+        } else {
+            word
+        }
+    });
+    let line = words.collect::<Vec<_>>().join(" ");
+    line.chars().take(STATE_DETAIL_MAX_CHARS).collect()
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct MetricsRegistry {
     inner: Arc<RwLock<MetricsSnapshot>>,
     stages: Arc<Stages>,
     log_events: LogEvents,
+    state: Arc<std::sync::Mutex<StateTrack>>,
 }
 
 impl MetricsRegistry {
@@ -767,16 +848,41 @@ impl MetricsRegistry {
     }
 
     /// Single writer (status-line loop), so the write lock is uncontended.
-    pub async fn set(&self, snap: MetricsSnapshot) {
-        *self.inner.write().await = snap;
+    pub async fn set(&self, mut snap: MetricsSnapshot) {
+        let mut inner = self.inner.write().await;
+        if snap.source_mode == [0; SourceMode::COUNT] {
+            snap.source_mode = inner.source_mode;
+        }
+        self.track().observe(snap.source_mode);
+        *inner = snap;
     }
 
     pub async fn update(&self, edit: impl FnOnce(&mut MetricsSnapshot)) {
-        edit(&mut *self.inner.write().await);
+        let mut inner = self.inner.write().await;
+        edit(&mut inner);
+        self.track().observe(inner.source_mode);
+    }
+
+    pub fn set_state_reason(&self, reason: &'static str, detail: &str) {
+        let mut track = self.track();
+        track.reason = reason;
+        track.detail = sanitize_state_detail(detail);
     }
 
     pub async fn snapshot(&self) -> MetricsSnapshot {
-        self.inner.read().await.clone()
+        let mut snap = self.inner.read().await.clone();
+        let track = self.track();
+        snap.source_mode = track.mode;
+        snap.state_secs = track.since.elapsed().as_secs();
+        snap.state_reason = track.reason();
+        snap.state_detail = track.detail.clone();
+        snap.process_uptime_seconds = track.started.elapsed().as_secs();
+        snap.process_start_time_seconds = track.started_unix;
+        snap
+    }
+
+    fn track(&self) -> std::sync::MutexGuard<'_, StateTrack> {
+        self.state.lock().expect("state track poisoned")
     }
 }
 
@@ -1574,6 +1680,65 @@ mod tests {
         assert_eq!(helps, seen.len(), "one HELP per TYPE");
     }
 
+    #[tokio::test]
+    async fn registry_tracks_state_across_mode_changes() {
+        let registry = MetricsRegistry::new();
+        let snap = registry.snapshot().await;
+        assert_eq!(SourceMode::label_of(&snap.source_mode), "starting");
+        assert!(snap.process_start_time_seconds > 0);
+        assert_eq!(snap.state_reason, "");
+        assert_eq!(snap.source_mode, SourceMode::Starting.one_hot());
+        registry.set_state_reason("kept", "");
+        registry
+            .update(|snap| snap.source_mode = SourceMode::Starting.one_hot())
+            .await;
+        assert_eq!(registry.snapshot().await.state_reason, "kept");
+
+        registry
+            .update(|snap| snap.source_mode = SourceMode::WaitingDestination.one_hot())
+            .await;
+        registry.set_state_reason(
+            "destination_unreachable",
+            "io: refused\n clickhouse://app:secret@ch:9440 PASSWORD=hunter2",
+        );
+        registry.set(MetricsSnapshot::default()).await;
+        let snap = registry.snapshot().await;
+        assert_eq!(
+            SourceMode::label_of(&snap.source_mode),
+            "waiting_destination"
+        );
+        assert_eq!(snap.state_reason, "destination_unreachable");
+        assert_eq!(
+            snap.state_detail,
+            "io: refused clickhouse://***@ch:9440 password=***"
+        );
+
+        registry
+            .update(|snap| snap.source_mode = SourceMode::Reconnecting.one_hot())
+            .await;
+        let snap = registry.snapshot().await;
+        assert_eq!(snap.state_reason, "source_unreachable");
+        assert_eq!(snap.state_detail, "");
+
+        registry
+            .set(MetricsSnapshot {
+                source_mode: SourceMode::Streaming.one_hot(),
+                ..MetricsSnapshot::default()
+            })
+            .await;
+        let snap = registry.snapshot().await;
+        assert_eq!(SourceMode::label_of(&snap.source_mode), "streaming");
+        assert_eq!(snap.state_reason, "");
+        assert_eq!(
+            sanitize_state_detail(&"x".repeat(500)).len(),
+            STATE_DETAIL_MAX_CHARS
+        );
+        assert_eq!(
+            sanitize_state_detail("clickhouse://app:secret@ch:9440/db?password=hunter2"),
+            "clickhouse://***@ch:9440/db?password=***"
+        );
+    }
+
     #[test]
     fn render_emits_source_mode_families() {
         let snap = MetricsSnapshot {
@@ -1585,6 +1750,9 @@ mod tests {
         assert!(body.contains("walshadow_source_mode{mode=\"archive\"} 1"));
         assert!(body.contains("walshadow_source_mode{mode=\"streaming\"} 0"));
         assert!(body.contains("walshadow_source_mode{mode=\"initial_load\"} 0"));
+        assert!(body.contains("walshadow_source_mode{mode=\"starting\"} 0"));
+        assert!(body.contains("walshadow_source_mode{mode=\"waiting_destination\"} 0"));
+        assert!(body.contains("walshadow_process_start_time_seconds 0"));
         assert!(body.contains("# TYPE walshadow_errors counter"));
         assert!(
             body.contains("walshadow_errors_total{component=\"source\",kind=\"wal_removed\"} 2")
@@ -1682,6 +1850,23 @@ mod tests {
         // Cluster WAL and process-wide work is counted once, unlabelled
         assert!(body.contains("walshadow_xacts_committed_total 0"), "{body}");
         assert!(body.contains("walshadow_pump_queue_depth 0"), "{body}");
+    }
+
+    #[test]
+    fn histogram_sub_steps_split_each_doubling() {
+        let h = Histogram::<8, 5, 2>::default();
+        for v in [8, 9, 13, 30, 40] {
+            h.observe(v);
+        }
+        let snap = h.snapshot(1.0);
+        assert_eq!(
+            snap.buckets.iter().map(|b| b.0).collect::<Vec<_>>(),
+            [8.0, 12.0, 16.0, 24.0, 32.0, f64::INFINITY]
+        );
+        assert_eq!(
+            snap.buckets.iter().map(|b| b.1).collect::<Vec<_>>(),
+            [1, 1, 1, 0, 1, 1]
+        );
     }
 
     #[test]

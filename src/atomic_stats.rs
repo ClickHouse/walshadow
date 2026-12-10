@@ -27,17 +27,18 @@ macro_rules! atomic_stats {
 /// Fixed-bucket histogram observed lock-free off the hot path: one relaxed
 /// `fetch_add` per bucket and sum. `N` finite upper bounds starting at
 /// `FIRST` and doubling, in the owner's integer unit (nanoseconds, values),
-/// plus an implicit `+Inf` bucket. A scrape racing an observation can see the
+/// plus an implicit `+Inf` bucket. `SUB` splits every doubling into that many
+/// equal steps. A scrape racing an observation can see the
 /// count one ahead of the sum
 #[derive(Debug)]
-pub struct Histogram<const FIRST: u64, const N: usize> {
+pub struct Histogram<const FIRST: u64, const N: usize, const SUB: u64 = 1> {
     /// Per-bucket, not cumulative; the encoder accumulates
     counts: [AtomicU64; N],
     overflow: AtomicU64,
     sum: AtomicU64,
 }
 
-impl<const FIRST: u64, const N: usize> Default for Histogram<FIRST, N> {
+impl<const FIRST: u64, const N: usize, const SUB: u64> Default for Histogram<FIRST, N, SUB> {
     fn default() -> Self {
         Self {
             counts: std::array::from_fn(|_| AtomicU64::new(0)),
@@ -47,9 +48,10 @@ impl<const FIRST: u64, const N: usize> Default for Histogram<FIRST, N> {
     }
 }
 
-impl<const FIRST: u64, const N: usize> Histogram<FIRST, N> {
+impl<const FIRST: u64, const N: usize, const SUB: u64> Histogram<FIRST, N, SUB> {
     fn bound(i: usize) -> u64 {
-        FIRST << i
+        let i = i as u64;
+        (FIRST << (i / SUB)) * (SUB + i % SUB) / SUB
     }
 
     /// A sample lands in the first bucket with `v <= bound`
