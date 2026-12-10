@@ -10,7 +10,6 @@
 #include "libpq/pqformat.h"
 #include "utils/builtins.h"
 #include "utils/catcache.h"
-#include "utils/json.h"
 #include "utils/lsyscache.h"
 #include "utils/syscache.h"
 #include "varatt.h"
@@ -44,8 +43,6 @@ typedef struct WsNativeCol {
     bool recvfn_ready;
 
     FmgrInfo expander;
-
-    Oid native_oid;
 } WsNativeCol;
 
 typedef struct WsCellContext {
@@ -260,50 +257,12 @@ ws_expand(WsNativeCol* col, Datum val, Oid* valtype) {
     return FunctionCall1(&col->expander, val);
 }
 
-/* Default absent values to NULL or empty non-nullable shapes */
-static void
-ws_append_default(pgch_writer* w, size_t col, const WsNativeCol* c) {
-    const chc_type* root = c->type;
-    chc_kind kind        = chc_type_kind(root);
-
-    if (kind == CHC_LOW_CARDINALITY) {
-        root = chc_type_child(root, 0);
-        kind = chc_type_kind(root);
-    }
-    switch (kind) {
-    case CHC_NULLABLE:
-    case CHC_ARRAY:
-    case CHC_MAP:
-    case CHC_QBIT:
-        pgch_append_datum(w, col, (Datum)0, c->native_oid, true);
-        return;
-    case CHC_STRING:
-        pgch_append_datum(w, col, PointerGetDatum(cstring_to_text("")), TEXTOID, false);
-        return;
-    case CHC_JSON:
-    case CHC_OBJECT:
-        pgch_append_datum(
-            w, col, DirectFunctionCall1(json_in, CStringGetDatum("{}")), JSONOID, false
-        );
-        return;
-    default:
-        ereport(
-            ERROR,
-            (errcode(ERRCODE_NOT_NULL_VIOLATION),
-             errmsg(
-                 "no default value for ClickHouse type \"%s\"",
-                 chc_type_name(c->type, NULL)
-             ))
-        );
-    }
-}
-
 static void
 ws_append_cell(pgch_writer* w, size_t col, WsNativeCol* c, StringInfo req) {
     uint8 tag = pq_getmsgbyte(req);
 
     if (tag == WS_CELL_DEFAULT) {
-        ws_append_default(w, col, c);
+        pgch_append_default(w, col);
         return;
     }
     if (tag != WS_CELL_DISK_RAW && tag != WS_CELL_TEXT && tag != WS_CELL_LITERAL &&
@@ -408,7 +367,6 @@ ws_handle_encode_native(StringInfo req, StringInfo resp) {
             CHC_OK) {
             pgch_raise(&err, ERRCODE_INVALID_PARAMETER_VALUE, "target type: ", NULL);
         }
-        c->native_oid = pgch_native_oid_for(c->type, NULL);
         if (OidIsValid(c->source_oid)) {
             get_typlenbyval(c->source_oid, &c->typlen, &c->typbyval);
             ws_resolve_expander(c);

@@ -769,6 +769,7 @@ async fn oracle_defaults_fill_absent_cells() {
             OracleCell::Literal(b"dictionary".to_vec()),
         ),
         (0, "Array(Int32)", OracleCell::Default),
+        (0, "Int64", OracleCell::Default),
     ];
     let bufs: Vec<_> = cases
         .iter()
@@ -835,6 +836,7 @@ async fn oracle_defaults_fill_absent_cells() {
         .collect();
     assert_eq!(values, [b"".as_slice(), b"dictionary", b""]);
     assert_eq!(block.column(6).unwrap().array_offsets().unwrap(), [0, 0, 0]);
+    assert_eq!(block.column(7).unwrap().fixed().unwrap().1, [0; 24]);
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -1044,10 +1046,6 @@ async fn worker_refuses_malformed_requests() {
         (
             native_request(23, "c", "String", &[1, 255, 255, 255, 255], 1),
             "cell length 4294967295 past end of request",
-        ),
-        (
-            native_request(23, "c", "Int32", &[0], 1),
-            "no default value for ClickHouse type",
         ),
     ];
     let name_len = FRAME_PREFIX_BYTES + 16;

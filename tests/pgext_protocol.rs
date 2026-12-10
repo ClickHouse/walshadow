@@ -177,16 +177,6 @@ fn native_rejects_frames_it_cannot_read() {
     let msg = error_of(&mut sock, &req);
     assert!(msg.contains("cell length 999 past end"), "{msg}");
 
-    // A target type with no zero value cannot answer for an absent cell
-    let mut req = native_head(1, 1);
-    declare(&mut req, int4, -1, "c", "Int32");
-    cell_default(&mut req);
-    let msg = error_of(&mut sock, &req);
-    assert!(
-        msg.contains("no default value for ClickHouse type"),
-        "{msg}"
-    );
-
     hello(&mut sock);
     assert_eq!(pg.worker_pid(), Some(worker), "an error cost the worker");
 }
