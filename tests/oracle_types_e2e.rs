@@ -236,10 +236,18 @@ async fn unconverted_destination_types_use_shadow_casts() {
         "INSERT INTO public.cast_t VALUES \
             (1, -2000000000, true, 2.5, '2026-06-24', '2026-06-24 12:34:56+00',\
              '00112233-4455-6677-8899-aabbccddeeff', '16/B374D848', 7, 0.25);\n\
+         INSERT INTO public.cast_t (id, w) VALUES (2, 8);\n\
+         DELETE FROM public.cast_t WHERE id = 2;\n\
          SELECT pg_switch_wal();\n",
     )
     .await;
     let _src = fx::StopOnDrop { sh: &source };
+    // Key-only tombstone leaves non-key oracle columns to ClickHouse defaults
+    assert_eq!(
+        ch.query("SELECT w FROM walshadow_test.cast_t WHERE id = 2 AND _is_deleted")
+            .unwrap(),
+        "0",
+    );
     assert_eq!(
         ch.query(
             "SELECT i4, b, f8, d, tstz, u, l, w, n \
