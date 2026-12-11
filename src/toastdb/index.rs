@@ -319,6 +319,8 @@ pub(super) struct View {
     pub(super) active: Arc<RwLock<Mem>>,
     pub(super) frozen: Vec<Arc<RwLock<Mem>>>,
     pub(super) runs: Vec<Arc<Run>>,
+    /// Memtables frozen before this view, flushed oldest first
+    pub(super) freezes: u64,
 }
 
 impl View {
@@ -626,6 +628,7 @@ mod tests {
             active: Arc::new(RwLock::new(mem)),
             frozen: vec![Arc::default()],
             runs: vec![new, old],
+            freezes: 0,
         };
         let mut keys: Vec<_> = (0..2000)
             .flat_map(|blk| [key(blk, 10), key(blk, 11)])
