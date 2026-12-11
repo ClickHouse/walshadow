@@ -20,6 +20,8 @@ pub(super) type Plan = Vec<(u32, Body)>;
 type Table<const K: usize, const V: usize> = BTreeMap<[u8; K], (u8, [u8; V])>;
 /// WAL position, tag and data for one slot version
 type Rec = (u64, u8, [u8; SV]);
+/// Tag and data of one slot entry
+pub(super) type Slot = (u8, [u8; SV]);
 
 pub(super) use super::run::{BIRTH, DEAD, ERASED};
 
@@ -411,11 +413,12 @@ impl View {
         Ok(out)
     }
 
-    /// Entry under one slot key
-    pub(super) fn slot(&self, key: &[u8; SK]) -> io::Result<Option<(u8, [u8; SV])>> {
-        let mut found = None;
-        self.slots(key, key, |_, tag, v| found = Some((tag, v)))?;
-        Ok(found)
+    /// Exact slot lookups for keys in ascending order
+    pub(super) fn exact_slots(&self) -> ExactSlots<'_> {
+        ExactSlots {
+            view: self,
+            cursors: self.runs.iter().map(|_| None).collect(),
+        }
     }
 
     /// Newest live birth per chunk seq at `max_lsn` in generation `g` from
@@ -521,9 +524,50 @@ impl View {
     }
 }
 
+/// Run cursors that only move forward, so nearby keys share one block read
+pub(super) struct ExactSlots<'a> {
+    view: &'a View,
+    cursors: Vec<Option<Cursor<'a, SK, SV>>>,
+}
+
+impl ExactSlots<'_> {
+    /// Entry under `key`, which must not precede the previous key
+    pub(super) fn get(&mut self, key: &[u8; SK]) -> io::Result<Option<Slot>> {
+        let v = self.view;
+        let found = std::iter::once(&v.active).chain(&v.frozen).find_map(|m| {
+            m.read()
+                .expect("toastdb memtable poisoned")
+                .slot
+                .get(key)
+                .copied()
+        });
+        if found.is_some() {
+            return Ok(found);
+        }
+        let probe = v.runs.first().map(|r| r.slot.probe(key, key));
+        for (r, c) in v.runs.iter().zip(&mut self.cursors) {
+            if probe.as_ref().is_some_and(|p| r.slot.rejects(p)) {
+                continue;
+            }
+            let c = match c {
+                Some(c) => {
+                    c.seek(key)?;
+                    c
+                }
+                None => c.insert(Cursor::run(&r.file, &r.slot, key, &NEVER)?),
+            };
+            if let Some(rec) = c.head().filter(|rec| rec[..SK] == key[..]) {
+                return Ok(Some((rec[SK], rec[SK + 1..].try_into().unwrap())));
+            }
+        }
+        Ok(None)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::toastdb::run::{SLOT_PREFIX, distinct, write_run};
 
     /// An overwrite of a body in a forgotten file leaves counts alone, and a
     /// floor below every cut keeps them
@@ -545,5 +589,63 @@ mod tests {
         meta.apply(&mut mem, Op::TruncateAt(1, 2, 50));
         meta.apply(&mut mem, Op::Done(10));
         assert_eq!(meta.truncates[&(1, 2)].len(), 1);
+    }
+
+    /// Batched exact lookups match single-key range reads across memtables,
+    /// runs, tombstones, absent versions and repeated keys
+    #[test]
+    fn exact_slots_match_range_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = |blk, lsn| slot_key((1, 2, blk, 1), 0, lsn);
+        let val = |at| slot_val(7, 0, Body { at, len: 4, crc: 0 });
+        let run = |id: u64, entries: Vec<([u8; SK], u8)>| {
+            let path = dir.path().join(id.to_string());
+            let counts = [distinct(entries.iter().map(|e| &e.0), SLOT_PREFIX), 0];
+            let run = write_run(&path, id, true, counts, |w| {
+                for (k, tag) in &entries {
+                    w.slot(*k, *tag, &val(id))?;
+                }
+                Ok(())
+            });
+            Arc::new(run.unwrap())
+        };
+        let old = run(1, (0..2000).map(|blk| (key(blk, 10), BIRTH)).collect());
+        let new = run(
+            2,
+            (0..2000)
+                .step_by(7)
+                .map(|blk| (key(blk, 10), DEAD))
+                .chain((5000..5100).map(|blk| (key(blk, 20), BIRTH)))
+                .collect(),
+        );
+        let mut mem = Mem::default();
+        for blk in (0..2000).step_by(11) {
+            mem.slot.insert(key(blk, 10), (BIRTH, val(3)));
+        }
+        let view = View {
+            active: Arc::new(RwLock::new(mem)),
+            frozen: vec![Arc::default()],
+            runs: vec![new, old],
+        };
+        let mut keys: Vec<_> = (0..2000)
+            .flat_map(|blk| [key(blk, 10), key(blk, 11)])
+            .chain((5000..5100).map(|blk| key(blk, 20)))
+            .chain([key(3, 10), key(9000, 1)])
+            .collect();
+        keys.sort_unstable();
+        let single = |k: &[u8; SK]| {
+            let mut found = None;
+            view.slots(k, k, |_, tag, v| found = Some((tag, v)))
+                .unwrap();
+            found
+        };
+        let mut exact = view.exact_slots();
+        let mut dead = 0;
+        for k in &keys {
+            let found = exact.get(k).unwrap();
+            assert_eq!(found, single(k), "{k:?}");
+            dead += usize::from(found.is_some_and(|f| f.0 == DEAD));
+        }
+        assert_eq!(dead, 286 - 26);
     }
 }

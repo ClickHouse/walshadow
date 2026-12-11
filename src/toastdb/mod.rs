@@ -38,7 +38,7 @@ use crate::toast::fetched::FetchedValue;
 use crate::toast::{ChunkStore, ChunkStoreError, ToastRow};
 use crate::xact::spill::ToastDelete;
 use index::{
-    BIRTH, Body, Mem, Meta, Op, Tid, View, address, file_of, offset_of, slot_key, slot_parts,
+    BIRTH, Body, Mem, Meta, Op, Slot, Tid, View, address, file_of, offset_of, slot_key, slot_parts,
 };
 use log::{Entry, Manifest, Scanned};
 use merge::{MEMTABLE, Unlinked};
@@ -131,6 +131,13 @@ struct Move {
     seq: u32,
     lsn: u64,
     body: Body,
+}
+
+impl Move {
+    /// Whether the latest entry under this slot key still points to this chunk
+    fn named_by(&self, slot: Option<Slot>) -> bool {
+        slot.is_some_and(|(tag, v)| tag == BIRTH && slot_parts(&v).2 == self.body)
+    }
 }
 
 /// Sealed log segment a compaction empties: id, handle, size
@@ -1254,20 +1261,15 @@ impl Inner {
             }
         }
         births.sort_unstable_by_key(|m| m.key);
+        let mut exact = view.exact_slots();
         let mut live = Vec::new();
         for m in births {
-            if self.names_body(&view, &m)? {
+            if m.named_by(exact.get(&m.key)?) {
                 live.push(m);
             }
         }
         live.sort_unstable_by_key(|m| m.body.at);
         Ok(live)
-    }
-
-    /// Check whether the latest slot entry still points to this chunk
-    fn names_body(&self, view: &View, m: &Move) -> io::Result<bool> {
-        let found = view.slot(&m.key)?;
-        Ok(found.is_some_and(|(tag, v)| tag == BIRTH && slot_parts(&v).2 == m.body))
     }
 
     /// Read chunks before taking locks. For each batch, pause merges
@@ -1305,16 +1307,24 @@ impl Inner {
                     lsn: m.lsn,
                 });
             }
+            let mut by_key: Vec<_> = (0..batch.len()).collect();
+            by_key.sort_unstable_by_key(|&i| batch[i].key);
             let _merging = self.merging.lock().expect("toastdb merging poisoned");
             let mut w = self.writer_in(epoch)?;
             let view = self.view();
             let meta = self.meta.read().expect("toastdb meta poisoned");
-            let mut keep = Vec::with_capacity(rows.len());
-            for (m, row) in batch.iter().zip(&rows) {
-                if self.names_body(&view, m)? && meta.generation(m.tid.0, m.tid.1) == m.generation {
-                    keep.push(Entry::Chunk(row));
-                }
+            let mut exact = view.exact_slots();
+            let mut live = vec![false; batch.len()];
+            for i in by_key {
+                let m = &batch[i];
+                live[i] = m.named_by(exact.get(&m.key)?)
+                    && meta.generation(m.tid.0, m.tid.1) == m.generation;
             }
+            let keep: Vec<_> = rows
+                .iter()
+                .zip(live)
+                .filter_map(|(row, live)| live.then_some(Entry::Chunk(row)))
+                .collect();
             drop(meta);
             moved += keep.len();
             self.append_apply(&mut w, &keep)?;
@@ -2308,13 +2318,13 @@ mod tests {
         db.put(&[death(0, 0, 3)]).await.unwrap();
         db.write(&[Entry::Done(3)]).unwrap();
         db.settle();
-        assert!(db.view().slot(&key).unwrap().is_none());
+        assert!(db.view().exact_slots().get(&key).unwrap().is_none());
 
         let epoch = db.epoch.load(Relaxed);
         assert_eq!(db.relocate(&victims, &moves, epoch).unwrap(), 0);
         drop((victims, db));
         let db = ToastDb::open(dir.path()).unwrap();
-        assert!(db.view().slot(&key).unwrap().is_none());
+        assert!(db.view().exact_slots().get(&key).unwrap().is_none());
         assert_eq!(fetch(&db, 1, 200, 3).await, FetchedValue::Missing);
     }
 
@@ -2707,7 +2717,7 @@ mod tests {
         db.put(&[birth(0, 1, 7, 0, 10)]).await.unwrap();
         db.checkpoint().await.unwrap();
         let key = slot_key((1, 2, 0, 1), 0, 10);
-        let (_, slot) = db.view().slot(&key).unwrap().unwrap();
+        let (_, slot) = db.view().exact_slots().get(&key).unwrap().unwrap();
         let (_, _, body) = slot_parts(&slot);
         drop(db);
 
