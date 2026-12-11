@@ -602,26 +602,25 @@ async fn staged_schema_change_discards_load_and_keeps_retry_pending() {
     backfiller
         .note_opt_in(&fx.desc, InitialLoadMode::BaseBackup, 999)
         .await;
+    // Swap clear persists before staging drop and pending discard
     tokio::time::timeout(Duration::from_secs(30), async {
-        while read_ledger(dir.path())["backfill"][0]["swapped"].as_bool() != Some(false) {
+        while read_ledger(dir.path())["backfill"][0]["swapped"].as_bool() != Some(false)
+            || !PendingLedger::load(dir.path(), fx.system_id())
+                .await
+                .unwrap()
+                .is_empty()
+        {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await
-    .expect("schema mismatch clears swap phase");
+    .expect("schema mismatch clears swap phase and held pending rows");
     assert_eq!(
         read_ledger(dir.path())["backfill"][0]["done"].as_bool(),
         Some(false)
     );
     assert_eq!(backfiller.pending_by_mode(), [0, 1, 0]);
-    assert_eq!(fx.rows(), "9\tlive");
-    assert!(
-        PendingLedger::load(dir.path(), fx.system_id())
-            .await
-            .unwrap()
-            .is_empty(),
-        "discarded load never promotes its pending rows"
-    );
+    assert_eq!(fx.rows(), "9\tlive", "discarded load never promotes");
     assert_eq!(
         session.table_uuid("default", "t__wsstg").await.unwrap(),
         None
