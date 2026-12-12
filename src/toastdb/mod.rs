@@ -300,7 +300,7 @@ impl ToastDb {
         if self.state()? != LocalState::Ready {
             return Err(ChunkStoreError::Local(format!(
                 "{} is not ready: bootstrap with mode = \"local\", or migrate with \
-                 mode = \"shadow\" and new_mode = \"local\" until it reports caught up",
+                 new_mode = \"local\" until it reports caught up",
                 self.dir.display()
             )));
         }
@@ -1355,10 +1355,6 @@ fn ensure_room(file: &File, bytes: u64) -> io::Result<()> {
 
 #[async_trait]
 impl ChunkStore for ToastDb {
-    fn accepts_writes(&self) -> bool {
-        true
-    }
-
     async fn put(&self, rows: &[ToastRow]) -> Result<(), ChunkStoreError> {
         if rows.is_empty() {
             return Ok(());
@@ -1777,7 +1773,6 @@ mod tests {
         assert!(db.fetch(1, 2, 7, 100, 4).await.is_err());
         db.register(1, 2).await.unwrap();
         db.put(&[]).await.unwrap();
-        assert!(db.accepts_writes() && db.reads_own_writes());
         db.sync().await.unwrap();
         drop(db);
         let db = ToastDb::open(dir.path()).unwrap();

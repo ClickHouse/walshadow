@@ -43,7 +43,7 @@ use walshadow::visibility_pending::{PendingLedger, PendingRecorded};
 use crate::archive::fetch_wal_into_pg_wal;
 use crate::args::{Args, cli_base};
 use crate::metrics_publish::{DbMetricSources, StageCounters, stage_gauges};
-use crate::shadow_proc::{ShadowOwner, bridge_pool_size, build_owned_shadow};
+use crate::shadow_proc::bridge_pool_size;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BootstrapPlan {
@@ -159,7 +159,7 @@ pub(crate) async fn run_bootstrap(
     toastdb: Option<walshadow::toastdb::ToastDb>,
     insert_gate: Arc<walshadow::ch::InsertGate>,
     observers: BootstrapObservers<'_>,
-) -> Result<(BootstrapHandoff, BootstrapMetrics)> {
+) -> Result<(bootstrap_marker::Handoff, BootstrapMetrics)> {
     let BootstrapObservers {
         metrics,
         emitter_stats,
@@ -262,20 +262,7 @@ pub(crate) async fn run_bootstrap(
     let bootstrap_stats = emitter_stats;
     // Leaf-only pool for the bootstrap tail: caps each value (V3) and
     // bounds decoded rows in flight to insert ack; no admission stage
-    let shadow_toast = ch_config.as_ref().is_some_and(|c| c.toast.mode.is_shadow());
-    // Same list, in the same order, as the live session seats: the instance
-    // started below carries into the pump when bootstrap hands off
-    let shadow_databases: Vec<String> = match ch_config.as_ref() {
-        Some(cfg) if !cfg.databases.is_empty() => cfg.databases.clone(),
-        _ => vec![src_cfg.database.clone()],
-    };
-    // Shadow serves values once bootstrap starts it; its bridge binds then
-    // and run() adopts the instance
-    let mut running_shadow: Option<ShadowOwner> = None;
-    let shadow_toast_bridge = walshadow::toast::shadow_store::LateBridge::default();
-    // Shadow starts before backup WAL processing needs value lookups, so the
-    // store reads through a cell this frame binds later. A migration to the
-    // local store restarts once live streaming begins
+    // A migration to the local store restarts once live streaming begins
     let mut toastdb = toastdb;
     let migrating = ch_config
         .as_ref()
@@ -290,17 +277,11 @@ pub(crate) async fn run_bootstrap(
         walshadow::config::DestEmitter::new(Arc::new(cfg), None)
     });
     let resolver = match (&ch_config, &boot_dest) {
-        (Some(cfg), Some(dest)) => ToastResolver::for_mode(
-            dest.clone(),
-            bootstrap_stats.clone(),
-            // Backup replay has no pump to sample xid ceilings
-            Some(shadow_toast_bridge.clone().into()),
-            local_toast,
-        )
-        .map_err(anyhow::Error::msg)?
-        .with_budget(walshadow::budget::MemoryBudget::new(
-            cfg.resident_payload_max,
-        )),
+        (Some(cfg), Some(dest)) => {
+            ToastResolver::for_mode(dest.clone(), bootstrap_stats.clone(), local_toast).with_budget(
+                walshadow::budget::MemoryBudget::new(cfg.resident_payload_max),
+            )
+        }
         _ => ToastResolver::disabled(),
     };
     let store_toast = resolver.stores_chunks();
@@ -375,17 +356,6 @@ pub(crate) async fn run_bootstrap(
         None => (None, false, Default::default(), Vec::new()),
     };
 
-    let shadow_toast_rels: foldhash::HashSet<walrus::pg::walparser::RelFileNode> = if shadow_toast {
-        walshadow::toast::shadow_landing::toast_relations(
-            sql_client,
-            drain_catalog.descriptors().map(Arc::as_ref),
-            tap_filenodes.as_deref(),
-        )
-        .await?
-    } else {
-        foldhash::HashSet::default()
-    };
-
     // Set up oracle before opening BASE_BACKUP to avoid holding backup open
     // during initdb, startup and catalog copy. Walrus caps object-store requests at 60 s
     let bootstrap_oracle = if needs_oracle {
@@ -455,11 +425,8 @@ pub(crate) async fn run_bootstrap(
         .context("bootstrap: sample source write head for the window leg")?;
     let source_major = (feed.server_version_num() / 10000) as u32;
 
-    let mut cfg = BootstrapConfig::new(shadow_data_dir.clone()).with_catalog_filenodes(
-        catalog_filenodes
-            .into_iter()
-            .chain(shadow_toast_rels.iter().copied()),
-    );
+    let mut cfg =
+        BootstrapConfig::new(shadow_data_dir.clone()).with_catalog_filenodes(catalog_filenodes);
     if let Some(set) = tap_filenodes {
         cfg = cfg.with_tap_filenodes(set);
     }
@@ -871,96 +838,6 @@ pub(crate) async fn run_bootstrap(
             .context("bootstrap: hydrate shadow pg_wal from object store")?;
         }
 
-        // Preserve original WAL for backup processing before in-place rewrite
-        let window_wal = if shadow_toast {
-            let dir = args.spill_dir.join("bootstrap_window_wal");
-            let copied = walshadow::backfill::wal_landing::copy_window_segments(
-                &shadow_data_dir.join("pg_wal"),
-                &dir,
-                outcome.start.timeline,
-                outcome.start.start_lsn,
-                outcome.end.end_lsn,
-            )
-            .await
-            .context("bootstrap: copy window WAL for the replay leg")?;
-            tracing::info!(
-                target: "walshadow::bootstrap",
-                segments = copied,
-                dir = %dir.display(),
-                "copied window WAL so the leg reads it raw",
-            );
-            dir
-        } else {
-            shadow_data_dir.join("pg_wal")
-        };
-
-        // Rewrite landed WAL before shadow recovery; backup processing uses copy.
-        //
-        // Non-shadow toast modes rewrite after reading original `pg_wal` below
-        let landing_tracker = if !shadow_toast {
-            Some(landing_tracker)
-        } else {
-            let landed = walshadow::backfill::wal_landing::filter_landed_wal(
-                &shadow_data_dir.join("pg_wal"),
-                outcome.start.timeline,
-                outcome.end.end_lsn,
-                landing_tracker,
-                Some((shadow_toast_rels, outcome.start.start_lsn)),
-            )
-            .await
-            .context("bootstrap: filter landed WAL")?;
-            tracing::info!(
-                target: "walshadow::bootstrap",
-                segments = landed.segments,
-                segments_blanked = landed.segments_blanked,
-                kept = landed.kept,
-                dropped = landed.dropped,
-                dropped_bytes = landed.dropped_bytes,
-                "landed WAL filtered",
-            );
-
-            // Start shadow before value reads. Recovery adds values written
-            // during backup and repairs torn pages and checksums.
-            // PostgreSQL requires data-directory mode 0700 or 0750
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let dir = shadow_data_dir.display();
-                tokio::fs::set_permissions(&shadow_data_dir, fs::Permissions::from_mode(0o700))
-                    .await
-                    .context(format!("bootstrap: chmod 0700 {dir}"))?;
-            }
-            // Guard before start, so a failed bootstrap stops what it started
-            let started = running_shadow.insert(ShadowOwner::spawn(
-                build_owned_shadow(
-                    args,
-                    &src_cfg.database,
-                    &shadow_databases,
-                    shadow_data_dir.clone(),
-                    bridge_workers,
-                ),
-                args.keep_shadow_running,
-            ));
-            // Recover to `end_lsn` from local pg_wal
-            timings
-                .shadow_replay
-                .measure(started.start(Some(outcome.end.end_lsn), false))
-                .await
-                .context("bootstrap: start shadow to serve TOAST values")?;
-            let bridge = walshadow::bridge::connect_with_budget(
-                &args.bridge_socket_path(),
-                bridge_workers,
-                Duration::from_secs(args.shadow_connect_timeout),
-            )
-            .await
-            .context("bootstrap: dial shadow bridge for TOAST values")?;
-            shadow_toast_bridge
-                .set(Arc::new(bridge))
-                .ok()
-                .context("bootstrap: shadow TOAST bridge bound twice")?;
-            None
-        };
-
         // Replay backup WAL before resolving deferred value references
         if let Some(mut cfg) = window_cfg {
             cfg.timeline = outcome.start.timeline;
@@ -968,7 +845,7 @@ pub(crate) async fn run_bootstrap(
                 .bootstrap_window
                 .measure(async {
                     let segments = walshadow::backfill::bootstrap_window::segments_in_dir(
-                        &window_wal,
+                        &shadow_data_dir.join("pg_wal"),
                         outcome.start.timeline,
                         outcome.start.start_lsn,
                         outcome.end.end_lsn,
@@ -1002,7 +879,6 @@ pub(crate) async fn run_bootstrap(
         // of them, then replays each spool on the tail that drained it
         let coverage = window.as_mut().map(|w| {
             Arc::new(walshadow::emit::pipeline::bootstrap::WindowCoverage {
-                page_bound: resolver.stores_chunks(),
                 replaced: std::mem::take(&mut w.replaced),
             })
         });
@@ -1082,7 +958,7 @@ pub(crate) async fn run_bootstrap(
             .context("bootstrap pump join")?
             .context("bootstrap pump")?;
         walk_timing.into_iter().for_each(|timing| timing.finish());
-        (shipped, outcome, None, Some(landing_tracker))
+        (shipped, outcome, None, landing_tracker)
     };
 
     // Replace live-leg COPY connection and recheck source identity
@@ -1141,27 +1017,24 @@ pub(crate) async fn run_bootstrap(
     }
     tokio::fs::remove_dir_all(&window_scratch).await.ok();
 
-    // Non-shadow toast modes rewrite landed WAL after backup processing reads it
-    if let Some(tracker) = landing_tracker {
-        let landed = walshadow::backfill::wal_landing::filter_landed_wal(
-            &shadow_data_dir.join("pg_wal"),
-            outcome.start.timeline,
-            outcome.end.end_lsn,
-            tracker,
-            None,
-        )
-        .await
-        .context("bootstrap: filter landed WAL")?;
-        tracing::info!(
-            target: "walshadow::bootstrap",
-            segments = landed.segments,
-            segments_blanked = landed.segments_blanked,
-            kept = landed.kept,
-            dropped = landed.dropped,
-            dropped_bytes = landed.dropped_bytes,
-            "landed WAL filtered",
-        );
-    }
+    // Rewrite landed WAL after backup processing reads it
+    let landed = walshadow::backfill::wal_landing::filter_landed_wal(
+        &shadow_data_dir.join("pg_wal"),
+        outcome.start.timeline,
+        outcome.end.end_lsn,
+        landing_tracker,
+    )
+    .await
+    .context("bootstrap: filter landed WAL")?;
+    tracing::info!(
+        target: "walshadow::bootstrap",
+        segments = landed.segments,
+        segments_blanked = landed.segments_blanked,
+        kept = landed.kept,
+        dropped = landed.dropped,
+        dropped_bytes = landed.dropped_bytes,
+        "landed WAL filtered",
+    );
 
     // Resolve deferred tuples after window transaction overlay is complete
     let recorded = if let Some(pending) = pending_gate {
@@ -1262,7 +1135,7 @@ pub(crate) async fn run_bootstrap(
 
     timing.finish();
     Ok((
-        BootstrapHandoff::new(handoff, running_shadow),
+        handoff,
         BootstrapMetrics {
             progress,
             oracle: oracle_stats,
@@ -1287,33 +1160,6 @@ pub(crate) struct BootstrapMetrics {
     pub(crate) progress: BootstrapProgress,
     pub(crate) oracle: Arc<walshadow::oracle::OracleStats>,
     pub(crate) bridge: Arc<walshadow::bridge::BridgeStats>,
-}
-
-/// Bootstrap-to-pump handoff
-pub(crate) struct BootstrapHandoff {
-    /// Backup end and shadow state boundary
-    pub(crate) end_lsn: u64,
-    pub(crate) timeline: u32,
-    /// Earliest record among transactions open at window seal
-    pub(crate) open_floor: Option<u64>,
-    /// Shadow instance started during bootstrap
-    pub(crate) shadow: Option<ShadowOwner>,
-}
-
-impl BootstrapHandoff {
-    pub(crate) fn new(handoff: bootstrap_marker::Handoff, shadow: Option<ShadowOwner>) -> Self {
-        Self {
-            end_lsn: handoff.end_lsn,
-            timeline: handoff.timeline,
-            open_floor: handoff.open_floor,
-            shadow,
-        }
-    }
-
-    /// Source or archive must retain crossing transaction records
-    pub(crate) fn resume_lsn(&self) -> u64 {
-        self.open_floor.unwrap_or(self.end_lsn).min(self.end_lsn)
-    }
 }
 
 /// Routing map for the bootstrap drain: explicit `[table.*]` seeded up front,
@@ -1806,34 +1652,5 @@ mod tests {
             ]);
             assert_eq!(shadow_start(&args).is_ok(), ok, "{conf}");
         }
-    }
-
-    #[test]
-    fn bootstrap_handoff_preserves_required_history() {
-        let crossing = BootstrapHandoff {
-            end_lsn: 0x3000,
-            timeline: 1,
-            open_floor: Some(0x1000),
-            shadow: None,
-        };
-        assert_eq!(crossing.resume_lsn(), 0x1000);
-
-        let clean = BootstrapHandoff {
-            end_lsn: 0x3000,
-            timeline: 1,
-            open_floor: None,
-            shadow: None,
-        };
-        assert_eq!(clean.resume_lsn(), 0x3000);
-        assert_eq!(
-            BootstrapHandoff {
-                end_lsn: 0x3000,
-                timeline: 1,
-                open_floor: Some(0x4000),
-                shadow: None,
-            }
-            .resume_lsn(),
-            0x3000
-        );
     }
 }

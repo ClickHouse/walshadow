@@ -436,7 +436,7 @@ ws_dispatch(StringInfo req, StringInfo resp) {
             );
         }
 
-        if (op == WS_OP_ENCODE_NATIVE || op == WS_OP_SCAN || op == WS_OP_FETCH_TOAST) {
+        if (op == WS_OP_ENCODE_NATIVE || op == WS_OP_SCAN) {
             SetCurrentStatementStartTimestamp();
             StartTransactionCommand();
             PushActiveSnapshot(GetTransactionSnapshot());
@@ -462,9 +462,6 @@ ws_dispatch(StringInfo req, StringInfo resp) {
             break;
         case WS_OP_SCAN:
             ws_handle_scan(req, resp);
-            break;
-        case WS_OP_FETCH_TOAST:
-            ws_handle_fetch_toast(req, resp);
             break;
         default:
             ereport(

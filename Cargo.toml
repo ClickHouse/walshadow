@@ -123,10 +123,6 @@ name = "jsonb"
 harness = false
 
 [[bench]]
-name = "shadow_toast_horizon"
-harness = false
-
-[[bench]]
 name = "array_encode"
 harness = false
 

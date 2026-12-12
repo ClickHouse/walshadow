@@ -2027,9 +2027,8 @@ impl CopyBackfiller {
         Ok(client)
     }
 
-    /// Copy the TOAST heap into the chunk mirror once per load, in
-    /// `clickhouse` and `local` value modes only: shadow mode reads values
-    /// from shadow, disabled mode keeps none
+    /// Copy the TOAST heap into the chunk mirror once per load, unless
+    /// disabled mode keeps none
     async fn seed_toast(&self, desc: &RelDescriptor, s_lsn: Pos<Snapshot>) -> anyhow::Result<()> {
         let emitter = self.dest.current();
         if !emitter.toast.mode.mirrors_chunks() || desc.toast_oid == 0 {
@@ -2046,13 +2045,8 @@ impl CopyBackfiller {
         if seeded {
             return Ok(());
         }
-        let resolver = ToastResolver::for_mode(
-            self.dest.clone(),
-            self.stats.clone(),
-            None,
-            self.toastdb.clone(),
-        )
-        .map_err(anyhow::Error::msg)?;
+        let resolver =
+            ToastResolver::for_mode(self.dest.clone(), self.stats.clone(), self.toastdb.clone());
         let client = self.open_copy_client().await?;
         let chunks = copy_toast_into(&client, &resolver, desc, s_lsn.get()).await?;
         tracing::info!(

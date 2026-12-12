@@ -14,8 +14,6 @@
 //! version = 1
 //! # resume LSN = decode floor = GC cut; segment-aligned, archive-clamped
 //! floor = "0/6A000000"
-//! # full xid held on source for floor, only with horizon pin
-//! horizon_xmin = 12884902665
 //!
 //! [source]           # identity gate for every spill-dir artifact
 //! system_id = 7334001234567890123
@@ -62,8 +60,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::pos::{
-    Drain, Durable, FilterDurable, Floor, LsnKind, Pos, RawStart, ResumeSafe, ShadowFlush,
-    ShadowReplay, SourceReceived, Switchpoint,
+    Drain, Durable, FilterDurable, Floor, Pos, RawStart, ResumeSafe, ShadowFlush, ShadowReplay,
+    SourceReceived, Switchpoint,
 };
 use crate::record::WAL_SEG_SIZE;
 use crate::source::wal_stream::WalStream;
@@ -129,11 +127,6 @@ pub struct Manifest {
     /// Resume LSN = decode floor = GC cut. Segment-aligned,
     /// archive-clamped at write time via [`resolved_floor`].
     pub floor: Pos<Floor>,
-    /// Horizon pin's full xid for `floor`, see
-    /// [`HorizonPin`](crate::toast::horizon_pin::HorizonPin). Restart holds it
-    /// again so source keeps values rows above `floor` still reference
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub horizon_xmin: Option<u64>,
     pub source: SourceIdentity,
     /// Absent in manifests written before timeline crossing landed; those runs
     /// never left the floor's branch, so the floor timeline is also the stream's
@@ -197,7 +190,6 @@ pub fn resolve_start(
     floor: Option<Pos<Floor>>,
     pinned: bool,
     archive_end: Option<Pos<FilterDurable>>,
-    shadow: ShadowFloor,
 ) -> Pos<Floor> {
     // Pinned and greenfield picks floor the same way an acked position does
     let raw_start: Pos<ResumeSafe> = raw_start.retag();
@@ -206,20 +198,17 @@ pub fn resolve_start(
         _ if pinned => FloorInputs {
             resume_safe: raw_start,
             filter_durable: Pos::new(UNBOUNDED),
-            shadow: ShadowFloor::unbounded(),
             ..FloorInputs::default()
         },
-        // Persisted floor already folded ack, archive and shadow at write time
+        // Persisted floor already folded ack and archive at write time
         Some(f) => FloorInputs {
             resume_safe: Pos::new(UNBOUNDED),
             filter_durable: f.retag(),
-            shadow,
             ..FloorInputs::default()
         },
         None => FloorInputs {
             resume_safe: raw_start,
             filter_durable: archive_end.unwrap_or(Pos::new(UNBOUNDED)),
-            shadow,
             ..FloorInputs::default()
         },
     };
@@ -255,7 +244,6 @@ pub fn resolve_resume_lsn(
 pub struct FloorInputs {
     pub resume_safe: Pos<ResumeSafe>,
     pub filter_durable: Pos<FilterDurable>,
-    pub shadow: ShadowFloor,
     /// Floor already persisted, never walked back
     pub published: Pos<Floor>,
     /// Fork segment start a crossing commits behind its barrier
@@ -263,8 +251,8 @@ pub struct FloorInputs {
 }
 
 impl FloorInputs {
-    /// Segment-aligned floor at or below `resume_safe`, `filter_durable` and
-    /// `shadow`, raised to `published` so it never walks back. A committed
+    /// Segment-aligned floor at or below `resume_safe` and `filter_durable`,
+    /// raised to `published` so it never walks back. A committed
     /// `fork` rebases into the descendant's position space instead: the fork
     /// barrier proved every term reached it, and descendant WAL fills the fork
     /// segment only later
@@ -272,33 +260,7 @@ impl FloorInputs {
         if let Some(fork) = self.fork {
             return fork;
         }
-        self.shadow
-            .bound(resolved_floor(self.resume_safe, self.filter_durable))
-            .max(self.published)
-    }
-}
-
-#[derive(Debug, Default, Clone, Copy)]
-pub struct ShadowFloor(Option<u64>);
-
-impl ShadowFloor {
-    pub fn new(shadow_holds_data: bool, live: u64, persisted: u64) -> Self {
-        if !shadow_holds_data {
-            return Self(None);
-        }
-        let at = if live != 0 { live } else { persisted };
-        Self((at != 0).then_some(WalStream::align_down(at, WAL_SEG_SIZE)))
-    }
-
-    pub fn unbounded() -> Self {
-        Self(None)
-    }
-
-    pub fn bound<K: LsnKind>(&self, pos: Pos<K>) -> Pos<K> {
-        match self.0 {
-            Some(at) => Pos::new(pos.get().min(at)),
-            None => pos,
-        }
+        resolved_floor(self.resume_safe, self.filter_durable).max(self.published)
     }
 }
 
@@ -376,7 +338,6 @@ mod tests {
         Manifest {
             version: MANIFEST_VERSION,
             floor: (0x0123_4564_0000_0000 & !(SEG - 1)).into(),
-            horizon_xmin: None,
             source: ident(),
             wal: WalBranch { stream_timeline: 2 },
             lsn: LsnSet {
@@ -429,16 +390,6 @@ shadow_flush = \"1234563/0\"
         let text = toml::to_string(&sample()).unwrap();
         assert_eq!(text, EXPECTED);
         assert_eq!(toml::from_str::<Manifest>(EXPECTED).unwrap(), sample());
-        let pinned = Manifest {
-            horizon_xmin: Some((3 << 32) + 777),
-            ..sample()
-        };
-        let text = toml::to_string(&pinned).unwrap();
-        assert!(
-            text.starts_with("version = 2\nfloor = \"1234564/0\"\nhorizon_xmin = 12884902665\n"),
-            "{text}"
-        );
-        assert_eq!(toml::from_str::<Manifest>(&text).unwrap(), pinned);
     }
 
     #[test]
@@ -565,18 +516,14 @@ shadow_flush = \"1234563/0\"
         assert!(resolved_floor(Pos::new(2 * SEG + 1), Pos::ZERO).is_zero());
     }
 
-    const OPEN: ShadowFloor = ShadowFloor(None);
-
     #[test]
     fn start_pinned_aligns_only() {
-        let shadow = ShadowFloor(Some(SEG));
         assert_eq!(
             resolve_start(
                 Pos::new(3 * SEG + 9),
                 Some(SEG.into()),
                 true,
                 Some(SEG.into()),
-                shadow
             ),
             3 * SEG,
         );
@@ -585,26 +532,8 @@ shadow_flush = \"1234563/0\"
     #[test]
     fn start_floor_wins_when_nonzero() {
         assert_eq!(
-            resolve_start(
-                Pos::new(3 * SEG + 9),
-                Some((2 * SEG).into()),
-                false,
-                None,
-                OPEN
-            ),
+            resolve_start(Pos::new(3 * SEG + 9), Some((2 * SEG).into()), false, None,),
             2 * SEG
-        );
-        let shadow = ShadowFloor(Some(SEG));
-        assert_eq!(
-            resolve_start(
-                Pos::new(3 * SEG + 9),
-                Some((2 * SEG).into()),
-                false,
-                None,
-                shadow
-            ),
-            SEG,
-            "shadow bounds a persisted floor",
         );
     }
 
@@ -616,7 +545,6 @@ shadow_flush = \"1234563/0\"
                 Some(Pos::ZERO),
                 false,
                 Some((2 * SEG).into()),
-                OPEN
             ),
             2 * SEG,
         );
@@ -625,21 +553,15 @@ shadow_flush = \"1234563/0\"
     #[test]
     fn start_greenfield_aligns_and_clamps() {
         assert_eq!(
-            resolve_start(Pos::new(3 * SEG + 9), None, false, None, OPEN),
+            resolve_start(Pos::new(3 * SEG + 9), None, false, None),
             3 * SEG
         );
         assert_eq!(
-            resolve_start(
-                Pos::new(3 * SEG + 9),
-                None,
-                false,
-                Some((4 * SEG).into()),
-                OPEN
-            ),
+            resolve_start(Pos::new(3 * SEG + 9), None, false, Some((4 * SEG).into()),),
             3 * SEG
         );
         assert_eq!(
-            resolve_start(Pos::new(3 * SEG + 9), None, false, Some(SEG.into()), OPEN),
+            resolve_start(Pos::new(3 * SEG + 9), None, false, Some(SEG.into())),
             SEG
         );
     }
@@ -656,20 +578,6 @@ shadow_flush = \"1234563/0\"
     fn floor_stays_under_every_term() {
         assert_eq!(inputs(5 * SEG + 7, 9 * SEG).floor(), 5 * SEG);
         assert_eq!(inputs(5 * SEG + 7, 3 * SEG).floor(), 3 * SEG);
-        let shadowed = FloorInputs {
-            shadow: ShadowFloor::new(true, 2 * SEG + 1, 0),
-            ..inputs(5 * SEG + 7, 9 * SEG)
-        };
-        assert_eq!(shadowed.floor(), 2 * SEG);
-        let ignored = FloorInputs {
-            shadow: ShadowFloor::new(false, 2 * SEG + 1, 0),
-            ..inputs(5 * SEG + 7, 9 * SEG)
-        };
-        assert_eq!(
-            ignored.floor(),
-            5 * SEG,
-            "shadow bounds only when it holds data"
-        );
     }
 
     #[test]
@@ -694,22 +602,6 @@ shadow_flush = \"1234563/0\"
             ..inputs(SEG, SEG)
         };
         assert_eq!(f.floor(), 3 * SEG);
-    }
-
-    #[test]
-    fn shadow_floor_prefers_live_over_persisted() {
-        assert_eq!(
-            ShadowFloor::new(true, 0, 0).bound(Pos::<Floor>::new(SEG)),
-            SEG
-        );
-        assert_eq!(
-            ShadowFloor::new(true, 0, 2 * SEG + 3).bound(Pos::<Floor>::new(9 * SEG)),
-            2 * SEG
-        );
-        assert_eq!(
-            ShadowFloor::new(true, 4 * SEG + 3, 2 * SEG).bound(Pos::<Floor>::new(9 * SEG)),
-            4 * SEG
-        );
     }
 
     #[test]

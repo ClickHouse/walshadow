@@ -157,39 +157,12 @@ impl PipelineConfig {
 
         // Reorder coordinator detoasts at planning and puts per commit
         // Metrics-only (Null tail) has no CH connection, so no chunk store.
-        let mut resolver = if matches!(tail, TailKind::Null) {
+        let resolver = if matches!(tail, TailKind::Null) {
             crate::toast::ToastResolver::disabled().with_stats(stats.clone())
         } else {
-            // Shadow mode requires oracle bridge
-            crate::toast::ToastResolver::for_mode(
-                dest.clone(),
-                stats.clone(),
-                oracle
-                    .as_deref()
-                    .map(crate::toast::shadow_store::ShadowRead::from),
-                toastdb,
-            )
-            .map_err(EmitterError::Config)?
+            crate::toast::ToastResolver::for_mode(dest.clone(), stats.clone(), toastdb)
         }
         .with_budget(budget.clone());
-
-        if emitter.toast.mode.is_shadow() && !matches!(tail, TailKind::Null) {
-            let shadow_oracle = oracle.as_ref().expect("shadow oracle checked");
-            let ceiling = shadow_oracle.xid_ceiling();
-            let applied = shadow_oracle.replay_wake();
-            resolver = resolver.with_database_stores(dbs.all().iter().map(|db| {
-                let read = crate::toast::shadow_store::ShadowRead {
-                    bridge: crate::toast::shadow_store::bound(db.bridge.clone()),
-                    ceiling: ceiling.clone(),
-                    applied: applied.clone(),
-                };
-                (
-                    db.oid,
-                    Arc::new(crate::toast::shadow_store::ShadowToastStore::late(read))
-                        as Arc<dyn crate::toast::ChunkStore>,
-                )
-            }));
-        }
 
         // Live emitter knobs (budgets/flush/compression/retry) reach the batcher
         // + inserter pool via this receiver; `None` keeps them at boot values.

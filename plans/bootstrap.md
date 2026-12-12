@@ -17,7 +17,7 @@ leaves rows unpublished indefinitely. Keep value history available until pending
 rows settle, including across restart
 
 Investigate using `XLOG_RUNNING_XACTS` to bound outstanding xids. Extend
-[`parse_running_xacts`](../src/filter/main_data.rs) to read the xid array and
+[running-xacts parsing](../src/filter/main_data.rs) to read the xid array and
 respect `subxid_overflow`. Absence from a snapshot cannot distinguish commit
 from abort. Records arrive from bgwriter and checkpoints
 

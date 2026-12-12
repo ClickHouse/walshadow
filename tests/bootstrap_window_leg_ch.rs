@@ -476,8 +476,14 @@ struct RefusesPuts;
 
 #[async_trait::async_trait]
 impl ChunkStore for RefusesPuts {
-    fn accepts_writes(&self) -> bool {
-        true
+    async fn put(&self, _: &[walshadow::toast::ToastRow]) -> Result<(), ChunkStoreError> {
+        Err(ChunkStoreError::Local("refused".into()))
+    }
+    async fn truncate_mirror(&self, _: u32, _: u32) -> Result<(), ChunkStoreError> {
+        unreachable!()
+    }
+    async fn rewrite_barrier(&self, _: u32, _: u32, _: u64, _: u64) -> Result<(), ChunkStoreError> {
+        unreachable!()
     }
     async fn fetch_many(
         &self,

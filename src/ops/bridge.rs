@@ -21,10 +21,9 @@ use tokio::net::UnixStream;
 use tokio::sync::Mutex;
 
 use crate::atomic_stats::Histogram;
-use crate::toast::fetched::FetchedValue;
 
 /// Frame and op layouts. Must equal `WS_PROTO_VERSION` in `pgext/walshadow.h`
-pub const PROTO_VERSION: u32 = 10;
+pub const PROTO_VERSION: u32 = 11;
 /// Catalog column plans. Must equal `WS_PROJECTION_VERSION`
 pub const PROJECTION_VERSION: u32 = 3;
 
@@ -42,8 +41,6 @@ pub const MAX_SCAN_OIDS: usize = 65536;
 /// Matches `WS_MAX_WORKERS`, the per-database ceiling on
 /// `walshadow.bridge_workers`
 pub const MAX_BRIDGE_WORKERS: usize = 8;
-/// Must match `WS_MAX_FETCH_VALUES`
-pub const MAX_FETCH_VALUES: usize = 1024;
 /// Matches `WS_MAX_DATABASES`, the ceiling on `walshadow.databases`
 pub const MAX_BRIDGE_DATABASES: usize = 8;
 
@@ -54,16 +51,9 @@ pub enum Op {
     EncodeNative = 0x02,
     Scan = 0x03,
     ReplayLsn = 0x04,
-    FetchToast = 0x05,
 }
 
-pub const OP_LABELS: [&str; 5] = [
-    "hello",
-    "encode_native",
-    "scan",
-    "replay_lsn",
-    "fetch_toast",
-];
+pub const OP_LABELS: [&str; 4] = ["hello", "encode_native", "scan", "replay_lsn"];
 pub const OP_COUNT: usize = OP_LABELS.len();
 
 impl Op {
@@ -243,34 +233,6 @@ impl NativeResponse<'_> {
     pub fn bytes(&self) -> &[u8] {
         &self.frame[1..]
     }
-}
-
-/// Stored bytes `[offset, offset + len)` of a value of `size` bytes
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ToastRange {
-    pub value_id: u32,
-    pub size: usize,
-    pub offset: usize,
-    pub len: usize,
-}
-
-impl ToastRange {
-    pub fn whole(value_id: u32, size: usize) -> Self {
-        Self {
-            value_id,
-            size,
-            offset: 0,
-            len: size,
-        }
-    }
-}
-
-/// One value range as shadow holds it now
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FetchedChunks {
-    pub value: FetchedValue,
-    /// Newest normal chunk `xmin`, zero if no chunk has one
-    pub xmin: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -464,82 +426,6 @@ impl Bridge {
             lsn: cur.u64()?,
             paused: cur.u8()? != 0,
         })
-    }
-
-    /// Read stored TOAST chunks from one shadow relation in one round trip.
-    /// `values` contains unique `(value_id, expected stored size)` pairs;
-    /// results come back one per value, in request order
-    pub async fn fetch_toast(
-        &self,
-        toast_relid: u32,
-        values: &[(u32, usize)],
-        min_replay_lsn: u64,
-    ) -> Result<Vec<FetchedChunks>, BridgeError> {
-        let ranges: Vec<ToastRange> = values
-            .iter()
-            .map(|&(id, size)| ToastRange::whole(id, size))
-            .collect();
-        self.fetch_toast_ranges(toast_relid, &ranges, min_replay_lsn)
-            .await
-    }
-
-    /// Results come back one per range, in request order. Mismatch reports
-    /// value position where chunk run broke.
-    ///
-    /// `min_replay_lsn` is minimum replay position. Value chunks precede
-    /// referring record, so replay only needs to reach referrer. Returned bytes
-    /// remain compressed for daemon to decode.
-    ///
-    /// Include newest chunk `xmin` for comparison with shadow store's xid ceiling
-    pub async fn fetch_toast_ranges(
-        &self,
-        toast_relid: u32,
-        values: &[ToastRange],
-        min_replay_lsn: u64,
-    ) -> Result<Vec<FetchedChunks>, BridgeError> {
-        if values.is_empty() || values.len() > MAX_FETCH_VALUES {
-            return Err(BridgeError::Protocol(format!(
-                "toast fetch of {} values, want 1..{MAX_FETCH_VALUES}",
-                values.len()
-            )));
-        }
-        let mut frame = request_frame(16 + values.len() * 16);
-        frame.extend_from_slice(&min_replay_lsn.to_be_bytes());
-        frame.extend_from_slice(&toast_relid.to_be_bytes());
-        frame.extend_from_slice(&(values.len() as u32).to_be_bytes());
-        for r in values {
-            for field in [r.value_id as usize, r.size, r.offset, r.len] {
-                frame.extend_from_slice(&(field as u32).to_be_bytes());
-            }
-        }
-
-        let body = self.call(Op::FetchToast, frame).await?;
-        let mut c = Cursor::at(&body, 1);
-        let n = c.u32()? as usize;
-        if n != values.len() {
-            return Err(BridgeError::Protocol(format!(
-                "toast fetch answered {n} values for {} asked",
-                values.len()
-            )));
-        }
-        let mut out = Vec::with_capacity(n);
-        for _ in 0..n {
-            let tag = c.u8()?;
-            let xmin = c.u32()?;
-            let len = c.u32()? as usize;
-            let value = match tag {
-                0 => FetchedValue::Assembled(c.take(len)?.to_vec()),
-                1 => FetchedValue::Missing,
-                2 => FetchedValue::Mismatch { got: len },
-                other => {
-                    return Err(BridgeError::Protocol(format!(
-                        "toast fetch result tag {other}"
-                    )));
-                }
-            };
-            out.push(FetchedChunks { value, xmin });
-        }
-        Ok(out)
     }
 
     /// Return response remainder as one locally framed Native block.
@@ -1408,19 +1294,6 @@ pub(crate) mod tests {
         b
     }
 
-    /// `FETCH_TOAST` answer of whole values without chunk `xmin`
-    pub(crate) fn fetch_body(values: &[&[u8]]) -> Vec<u8> {
-        let mut b = vec![0u8];
-        b.extend_from_slice(&(values.len() as u32).to_be_bytes());
-        for v in values {
-            b.push(0);
-            b.extend_from_slice(&0u32.to_be_bytes());
-            b.extend_from_slice(&(v.len() as u32).to_be_bytes());
-            b.extend_from_slice(v);
-        }
-        b
-    }
-
     /// Reads one request frame, writes the next canned response. `None` closes
     /// the connection instead, standing in for a worker exit
     async fn fake_worker(listener: UnixListener, script: Vec<Option<Vec<u8>>>) {
@@ -1640,11 +1513,8 @@ pub(crate) mod tests {
                 &ncols.to_be_bytes(),
             ])
         };
-        let one_value = |tag: u8| ok(&[&1u32.to_be_bytes(), &[tag], &[0; 8]]);
         let (_tmp, path) = spawn_worker(vec![
             Some(hello_body(PROTO_VERSION, PROJECTION_VERSION)),
-            Some(ok(&[&2u32.to_be_bytes()])),
-            Some(one_value(9)),
             Some(scan_head(0, 3)),
             Some(scan_head(1000, 10)),
         ]);
@@ -1652,9 +1522,6 @@ pub(crate) mod tests {
         fn protocol<T>(r: Result<T, BridgeError>) -> String {
             r.err().unwrap().to_string()
         }
-        let fetch = || bridge.fetch_toast(1, &[(7, 1)], 0);
-        assert!(protocol(fetch().await).contains("answered 2 values for 1 asked"));
-        assert!(protocol(fetch().await).contains("result tag 9"));
         let scan = || bridge.scan(Catalog::Class, 0, &[]);
         assert!(protocol(scan().await).contains("projected 3 columns, client expects 10"));
         assert!(protocol(scan().await).contains("1000 rows do not fit"));

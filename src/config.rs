@@ -32,7 +32,6 @@ use clickhouse_c::{Allocator, TypeAst};
 use crate::ch::{CompressionChoice, EmitterError};
 use crate::column_rules::{ColumnRule, ColumnRules, ColumnRulesBuilder, Substitute};
 use crate::emitter_config::{EmitterConfig, InstanceConfig, SourceConn, default_database};
-use crate::filter::shadow_relations::ShadowHeld;
 use crate::mapping::derive::{Retype, fold_diff_into_mapping};
 use crate::mapping::{
     ColumnMapping, DropTableStrategy, MappingHandle, NameTemplate, NamespaceMapping, TableMapping,
@@ -294,7 +293,6 @@ pub struct ConfigResolver {
     /// exclusions applied.
     opt_in_total: AtomicU64,
     opt_out_total: AtomicU64,
-    shadow_toast: Option<ShadowHeld>,
 }
 
 /// State fixed before the pump consumes WAL
@@ -303,9 +301,6 @@ pub struct ResolverBoot {
     /// Source PG's config tables (`SELECT *` seed, §7). Later writes arrive
     /// off the WAL stream, so no seed may replace the overlay after boot
     pub overlay: ConfigOverlay,
-    /// TOAST heaps shadow can replay. `None` outside shadow mode, which reads
-    /// values from destination mirror
-    pub shadow_toast: Option<ShadowHeld>,
 }
 
 impl ConfigResolver {
@@ -320,10 +315,7 @@ impl ConfigResolver {
         mapping: MappingHandle,
         boot: ResolverBoot,
     ) -> (Arc<Self>, watch::Receiver<Arc<ResolvedConfig>>) {
-        let ResolverBoot {
-            overlay,
-            shadow_toast,
-        } = boot;
+        let ResolverBoot { overlay } = boot;
         let opt_in = OptInState::default();
         let boot_columns = ColumnRules::default().with_decimal512(base.decimal512);
         let (initial, _) = Self::resolve(base, &overlay, &cli, &opt_in, &boot_columns);
@@ -344,14 +336,8 @@ impl ConfigResolver {
             pending_decl: AtomicU64::new(0),
             opt_in_total: AtomicU64::new(0),
             opt_out_total: AtomicU64::new(0),
-            shadow_toast,
         });
         (this, rx)
-    }
-
-    /// `None` unless `[toast] mode = "shadow"`
-    pub fn shadow_toast(&self) -> Option<&ShadowHeld> {
-        self.shadow_toast.as_ref()
     }
 
     /// Another receiver on the same channel.
@@ -2364,10 +2350,7 @@ mod tests {
             None,
             toml::Table::new(),
             mapping,
-            ResolverBoot {
-                overlay,
-                ..Default::default()
-            },
+            ResolverBoot { overlay },
         );
         assert_eq!(
             rx.borrow_and_update().drop_table_strategy,

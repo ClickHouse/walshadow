@@ -31,6 +31,13 @@ pub struct Handoff {
     pub open_floor: Option<u64>,
 }
 
+impl Handoff {
+    /// Source or archive must retain crossing transaction records
+    pub fn resume_lsn(&self) -> u64 {
+        self.open_floor.unwrap_or(self.end_lsn).min(self.end_lsn)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ExtractedCheckpoint {
     pub backup_name: String,
@@ -724,5 +731,31 @@ mod tests {
         assert!(err.to_string().starts_with("create "), "{err}");
         let err = discard_partial(&file).await.unwrap_err();
         assert!(err.to_string().starts_with("read "), "{err}");
+    }
+
+    #[test]
+    fn handoff_preserves_required_history() {
+        let crossing = Handoff {
+            end_lsn: 0x3000,
+            timeline: 1,
+            open_floor: Some(0x1000),
+        };
+        assert_eq!(crossing.resume_lsn(), 0x1000);
+
+        let clean = Handoff {
+            end_lsn: 0x3000,
+            timeline: 1,
+            open_floor: None,
+        };
+        assert_eq!(clean.resume_lsn(), 0x3000);
+        assert_eq!(
+            Handoff {
+                end_lsn: 0x3000,
+                timeline: 1,
+                open_floor: Some(0x4000),
+            }
+            .resume_lsn(),
+            0x3000
+        );
     }
 }

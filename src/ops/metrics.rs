@@ -448,8 +448,6 @@ snapshot! {
         "Store-mode values filled after their history merge-collapsed.",
     counter toast_values_filled_mismatch_total: u64 =
         "Store-mode values filled off a dense-but-short store run (partial collapse or generation mixing).",
-    counter toast_values_filled_generation_total: u64 =
-        "Shadow values replaced with a fill after detecting value-ID reuse.",
     counter toast_values_filled_oversize_total: u64 =
         "Values over inline_value_max replaced with NULL or a column default.",
     counter toast_fetch_miss_total: u64 =
@@ -1817,7 +1815,7 @@ mod tests {
                 DbSeries {
                     database: "app".into(),
                     bridge_up: 1,
-                    bridge_requests_by_op: [3, 0, 0, 0, 0],
+                    bridge_requests_by_op: [3, 0, 0, 0],
                     desc_log_entries: 9,
                     config_backfills_pending_by_mode: [2, 0, 0],
                     ..DbSeries::default()
@@ -1825,7 +1823,7 @@ mod tests {
                 DbSeries {
                     database: "billing".into(),
                     bridge_up: 0,
-                    bridge_requests_by_op: [5, 0, 0, 0, 0],
+                    bridge_requests_by_op: [5, 0, 0, 0],
                     desc_log_entries: 11,
                     config_backfills_pending_by_mode: [0, 0, 7],
                     ..DbSeries::default()
@@ -1898,7 +1896,6 @@ mod tests {
             HistogramSnapshot::default(),
             HistogramSnapshot::default(),
             HistogramSnapshot::default(),
-            HistogramSnapshot::default(),
         ];
         bridge[1] = snap.clone();
         let body = render(MetricsSnapshot {
@@ -1942,7 +1939,7 @@ mod tests {
             by_database: vec![DbSeries {
                 database: "we\"ird\\name\n".into(),
                 bridge_up: 1,
-                bridge_requests_by_op: [3, 0, 0, 0, 0],
+                bridge_requests_by_op: [3, 0, 0, 0],
                 desc_log_entries: 4,
                 config_backfills_pending_by_mode: [2, 0, 0],
                 ..DbSeries::default()

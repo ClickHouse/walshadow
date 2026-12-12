@@ -1,10 +1,9 @@
-//! `[toast] mode = "shadow"` with `new_mode = "local"`: shadow serves values
-//! while the local store fills from WAL and a source copy of each TOAST
-//! heap, then the daemon restarts in `mode = "local"` and resolves unchanged
-//! pointers from the local store alone. `mode = "clickhouse"` runs alone
-//! first, then migrates the same way from a copy of its mirror.
+//! `[toast] mode = "clickhouse"` with `new_mode = "local"`, from bootstrap or
+//! after a run of the mirror alone: the mirror serves values while the local
+//! store fills from WAL and a copy of the mirror, then the daemon restarts in
+//! `mode = "local"` and resolves unchanged pointers from the local store alone.
 //!
-//! Values cover each way a chunk reaches the store: a copy of a heap
+//! Values cover each way a chunk reaches the store: a copy of a mirror
 //! predating the migration, a birth during it, and a replacement during it.
 //! A delete during the migration checks tombstones.
 
@@ -93,16 +92,16 @@ fn restart(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn shadow_migrates_to_local_store() {
-    migrates_to_local("mode = \"shadow\"", "local TOAST store seeded heap");
+async fn bootstrap_migrates_to_local_store() {
+    migrates_to_local(true);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn clickhouse_migrates_to_local_store() {
-    migrates_to_local("mode = \"clickhouse\"", "local TOAST store seeded mirror");
+    migrates_to_local(false);
 }
 
-fn migrates_to_local(old: &str, seeded: &str) {
+fn migrates_to_local(from_bootstrap: bool) {
     if !fx::tools::requirements_available() {
         return;
     }
@@ -135,10 +134,9 @@ fn migrates_to_local(old: &str, seeded: &str) {
     .expect("create ch table");
 
     let config = tmp.path().join("ch-config.toml");
+    let old = "mode = \"clickhouse\"";
     let migrate = format!("{old}\nnew_mode = \"local\"");
-    // A mirror needs no replay, so it can hold chunks before the migration
-    let plain_first = !old.contains("shadow");
-    let first = if plain_first { old } else { &migrate };
+    let first = if from_bootstrap { &migrate } else { old };
     write_config(&config, slot.ch_tcp, first).expect("write config");
     let daemon = fx::DaemonRun::prepare(tmp.path(), slot.metrics).expect("daemon layout");
     let child = daemon
@@ -153,7 +151,7 @@ fn migrates_to_local(old: &str, seeded: &str) {
             "4",
             Duration::from_secs(120),
         )?;
-        if plain_first {
+        if !from_bootstrap {
             restart(&mut guard, &daemon, &source, &config, &slot, &migrate)?;
         }
         // Birth, replacement and delete while the old mode still serves reads
@@ -185,7 +183,7 @@ fn migrates_to_local(old: &str, seeded: &str) {
             "local store file missing"
         );
         ensure!(
-            daemon.stderr().contains(seeded),
+            daemon.stderr().contains("local TOAST store seeded mirror"),
             "nothing copied into the local store"
         );
         restart(

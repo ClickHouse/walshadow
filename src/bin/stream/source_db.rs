@@ -42,8 +42,6 @@ pub(crate) struct SourceDbInputs<'a> {
     pub(crate) stats: &'a Arc<EmitterStats>,
     pub(crate) source_major: u32,
     pub(crate) raw_start: Pos<RawStart>,
-    /// Relations shadow can serve TOAST for, absent unless `[toast] mode = shadow`
-    pub(crate) shadow_toast_held: Option<&'a walshadow::filter::shadow_relations::ShadowHeld>,
     pub(crate) system_id: u64,
     pub(crate) pending_rows: &'a walshadow::visibility_pending::SharedPendingLedger,
     pub(crate) tasks: &'a mut SessionTasks,
@@ -102,26 +100,8 @@ pub(crate) async fn build_source_db(input: SourceDbInputs<'_>) -> anyhow::Result
         args.ch_config.clone(),
         cli_base(args),
         mapping.clone(),
-        ResolverBoot {
-            overlay,
-            shadow_toast: input.shadow_toast_held.cloned(),
-        },
+        ResolverBoot { overlay },
     );
-    if let Some(held) = input.shadow_toast_held {
-        // Check configured tables here because they bypass opt-in
-        // Preserve exclusions across SIGHUP reloads
-        let descs = conn
-            .catalog
-            .lock()
-            .await
-            .descriptors_by_name(cfg.tables.keys())
-            .await?;
-        for rel in
-            walshadow::toast::shadow_landing::unserved_rels(&conn.catalog, held, &descs).await?
-        {
-            resolver.exclude_table(&rel).await;
-        }
-    }
     input.tasks.spawn(
         "mapping refresher",
         refresh_mapping(config_rx.clone(), mapping.clone()),

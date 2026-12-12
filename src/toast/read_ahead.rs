@@ -12,13 +12,10 @@ use tokio_util::task::AbortOnDropHandle;
 use crate::budget::{MemoryBudget, MemoryPermit};
 use crate::decode::datum::{Datum, ToastPointer};
 use crate::decode::heap_decoder::VARLENA_EXTSIZE_MASK;
-
 use crate::task_scope;
-pub const AHEAD_READS: usize = crate::ops::bridge::MAX_BRIDGE_WORKERS;
+
+pub const AHEAD_READS: usize = 8;
 pub const AHEAD_QUEUE: usize = 4096;
-pub const AHEAD_BATCHED_READS: usize = 1024;
-pub const AHEAD_BATCHED_QUEUE: usize = 65536;
-pub const AHEAD_BATCH: usize = 256;
 // Amortized slot and task bookkeeping
 const ENTRY_OVERHEAD: usize = 512;
 /// PG `VARHDRSZ`, 4-byte varlena header
@@ -70,7 +67,6 @@ pub struct PendingReads {
     /// Reads not yet finished, queued or running
     queued: Arc<Semaphore>,
     running: Arc<Semaphore>,
-    lazy: bool,
     entries: HashMap<Key, Entry>,
 }
 
@@ -89,20 +85,11 @@ pub fn retained_bytes(held: usize, p: &ToastPointer) -> u64 {
 
 impl PendingReads {
     pub fn new(budget: MemoryBudget) -> Self {
-        Self::admitting(budget, AHEAD_READS, AHEAD_QUEUE, false)
-    }
-
-    pub fn batched(budget: MemoryBudget) -> Self {
-        Self::admitting(budget, AHEAD_BATCHED_READS, AHEAD_BATCHED_QUEUE, true)
-    }
-
-    fn admitting(budget: MemoryBudget, running: usize, queue: usize, lazy: bool) -> Self {
         Self {
-            lazy,
             budget,
             runtime: tokio::runtime::Handle::current(),
-            queued: Arc::new(Semaphore::new(queue + running)),
-            running: Arc::new(Semaphore::new(running)),
+            queued: Arc::new(Semaphore::new(AHEAD_QUEUE + AHEAD_READS)),
+            running: Arc::new(Semaphore::new(AHEAD_READS)),
             entries: HashMap::new(),
         }
     }
@@ -113,7 +100,7 @@ impl PendingReads {
         db: u32,
         p: &ToastPointer,
         lsn: u64,
-        read: impl FnOnce(MemoryPermit, Arc<AtomicBool>) -> F,
+        read: impl FnOnce(MemoryPermit) -> F,
     ) where
         F: Future<Output = Option<ReadValue>> + Send + 'static,
     {
@@ -130,18 +117,15 @@ impl PendingReads {
             return;
         };
         let started = Arc::new(AtomicBool::new(false));
-        let read = read(permit, started.clone());
+        let read = read(permit);
         let running = self.running.clone();
-        let lazy = self.lazy;
         let _runtime = self.runtime.enter();
         let task = task_scope::spawn({
             let started = started.clone();
             async move {
                 let _queued = queued;
                 let _running = running.acquire_owned().await.ok()?;
-                if !lazy {
-                    started.store(true, Ordering::Release);
-                }
+                started.store(true, Ordering::Release);
                 read.await
             }
         });
@@ -201,11 +185,9 @@ mod tests {
         }
     }
 
-    fn ready(
-        value: &str,
-    ) -> impl FnOnce(MemoryPermit, Arc<AtomicBool>) -> std::future::Ready<Option<ReadValue>> {
+    fn ready(value: &str) -> impl FnOnce(MemoryPermit) -> std::future::Ready<Option<ReadValue>> {
         let value = build::text(value);
-        |permit, _| std::future::ready(Some(ReadValue { value, permit }))
+        |permit| std::future::ready(Some(ReadValue { value, permit }))
     }
 
     async fn settle() {
@@ -236,7 +218,7 @@ mod tests {
         let mut pending = PendingReads::new(MemoryBudget::new(1024));
         let budget = pending.budget().clone();
         let p = pointer(1, 1);
-        let hold = |permit, _| async move {
+        let hold = |permit| async move {
             let _permit = permit;
             std::future::pending().await
         };

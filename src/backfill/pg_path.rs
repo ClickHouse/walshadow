@@ -1,10 +1,8 @@
-use std::io;
 use std::path::Path;
 
-use foldhash::HashSet;
 use walrus::pg::walparser::RelFileNode;
 
-use crate::schema::{DEFAULT_TABLESPACE_OID, FIRST_NORMAL_OBJECT_ID};
+use crate::schema::DEFAULT_TABLESPACE_OID;
 
 pub const SYSTEM_DIRS_DENYLIST: &[&str] = &[
     "pg_replslot",
@@ -91,79 +89,9 @@ pub fn parse_rel_path(path: &Path) -> Option<RelFile> {
     })
 }
 
-/// Find user relations with main forks under shadow's `base/<db_oid>/`
-///
-/// Skip initdb filenodes. Catalog routing handles rotated catalog files first
-///
-/// Not a daemon path: recovery can recreate a file without its pages, so
-/// replay eligibility is durable state
-/// ([`crate::filter::shadow_relations`]), never inferred from the directory.
-/// Here for callers that have no eligibility file to read, such as tests
-/// standing in for bootstrap
-pub async fn user_relation_filenodes(
-    data_dir: &Path,
-    db_oid: u32,
-) -> io::Result<HashSet<RelFileNode>> {
-    let rel_dir = Path::new("base").join(db_oid.to_string());
-    let mut out = HashSet::default();
-    let mut files = tokio::fs::read_dir(data_dir.join(&rel_dir)).await?;
-    while let Some(f) = files.next_entry().await? {
-        if let Some(rel) = parse_rel_path(&rel_dir.join(f.file_name()))
-            .filter(|r| r.fork == RelFork::Main && r.rfn.rel_node >= FIRST_NORMAL_OBJECT_ID)
-        {
-            out.insert(rel.rfn);
-        }
-    }
-    Ok(out)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[tokio::test]
-    async fn user_relation_filenodes_reads_one_database_main_forks() {
-        let tmp = tempfile::tempdir().unwrap();
-        for (db, names) in [
-            (
-                5,
-                &[
-                    "1259",
-                    "16400",
-                    "16400.1",
-                    "16400_fsm",
-                    "16400_vm",
-                    "16401_init",
-                    "24000",
-                ][..],
-            ),
-            (6, &["16500"][..]),
-        ] {
-            let dir = tmp.path().join("base").join(db.to_string());
-            tokio::fs::create_dir_all(&dir).await.unwrap();
-            for n in names {
-                tokio::fs::write(dir.join(n), b"page").await.unwrap();
-            }
-        }
-
-        let mut got: Vec<_> = user_relation_filenodes(tmp.path(), 5)
-            .await
-            .unwrap()
-            .into_iter()
-            .collect();
-        got.sort_unstable();
-        let rfn = |rel_node| RelFileNode {
-            spc_node: DEFAULT_TABLESPACE_OID,
-            db_node: 5,
-            rel_node,
-        };
-        assert_eq!(got, vec![rfn(16400), rfn(24000)]);
-
-        assert!(
-            user_relation_filenodes(tmp.path(), 7).await.is_err(),
-            "missing database directory must return an error",
-        );
-    }
 
     #[test]
     fn tablespace_paths_carry_their_tablespace() {

@@ -1,12 +1,11 @@
 //! Header-only pump path against the full parse over captured WAL: the
 //! walk reads what the parser reads, and a stream handing sinks header-only
-//! records emits the same bytes, stats, xid ceilings and verdicts, stripping
+//! records emits the same bytes, stats and verdicts, stripping
 //! exactly the records no sink wants
 
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::Arc;
 
 use walrus::pg::wal::segment::SegmentName;
 use walrus::pg::wal::segment_file::open_segment_file;
@@ -19,7 +18,6 @@ use crate::pos::Pos;
 use crate::record::{CollectingSegmentSink, Done, Record, RecordSink, SinkError};
 use crate::source::streaming_walker::StreamingWalker;
 use crate::source::wal_stream::WalStream;
-use crate::toast::xid_ceiling::XidCeiling;
 use crate::xact::xact_buffer::BufferingDecoderSink;
 
 #[path = "../../tests/common/tools.rs"]
@@ -58,14 +56,11 @@ struct Pumped {
     out: Vec<u8>,
     records: Vec<Record<'static>>,
     stats: FilterStats,
-    xids: Arc<XidCeiling>,
 }
 
 async fn pump(name: SegmentName, seg: &[u8], header_only: bool) -> Pumped {
     let start = name.start_lsn(seg.len() as u64);
     let mut builder = WalStream::builder(name.timeline, seg.len() as u64, Pos::new(start)).unwrap();
-    let xids = Arc::new(XidCeiling::default());
-    builder.filter_mut().set_xid_ceiling(xids.clone());
     if header_only {
         builder.filter_mut().enable_header_routing();
     }
@@ -80,7 +75,6 @@ async fn pump(name: SegmentName, seg: &[u8], header_only: bool) -> Pumped {
         out: segments.segments.pop().unwrap().1,
         records: sink.0,
         stats: *stream.filter().stats(),
-        xids,
     }
 }
 
@@ -148,7 +142,6 @@ async fn header_only_path_matches_full_parse() {
             assert_eq!(s.parsed.toplevel_xid, f.parsed.toplevel_xid);
             assert_eq!(s.boundary_info.is_some(), f.boundary_info.is_some());
             assert_eq!(s.aborted_tree.is_some(), f.aborted_tree.is_some());
-            assert_eq!(slow.xids.at(s.source_lsn), fast.xids.at(s.source_lsn));
             let payload = |r: &Record| r.parsed.blocks.len() + r.parsed.main_data.len();
             if payload(s) > 0 {
                 let stripped = payload(f) == 0;

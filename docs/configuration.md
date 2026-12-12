@@ -219,14 +219,13 @@ Tune chunk-store buffering independently of inserter count, restart daemon to ap
 
 | `[toast]` setting | Default | Effect |
 |---|---:|---|
-| `mode` | `clickhouse` | Choose `clickhouse`, `local`, `shadow`, or `disabled` storage for external values |
-| `new_mode` | unset | Under `shadow` or `clickhouse`, set `local` to fill the local store while the old mode serves reads |
+| `mode` | `clickhouse` | Choose `clickhouse`, `local`, or `disabled` storage for external values |
+| `new_mode` | unset | Under `clickhouse`, set `local` to fill the local store while the mirror serves reads |
 | `local_dir` | `<spill-dir>/toast` | Directory holding the `local` store |
 | `put_batch_rows` | 65,536 | Seal chunk INSERT after this many rows |
 | `put_batch_bytes` | 67,108,864 | Seal chunk INSERT after this many body bytes |
 | `connections` | `ch.inserter_pool_size` | Limit concurrent chunk-store connections |
 | `read_ahead` | `true` | Fetch and decode external values ahead of planning |
-| `source_horizon_pin` | `true` | In `shadow` mode, hold source vacuum horizon for values still pending |
 
 Both seals apply to bootstrap and WAL chunk writes. Each bootstrap drain holds
 its own batch, so more lanes can multiply buffered chunk bodies. A byte seal
@@ -246,11 +245,7 @@ The three buffering settings require positive integers.
 `[bootstrap] lanes` and `[ch] inserter_pool_size` controls are independent
 
 Read-ahead overlaps external-value reads and decoding with WAL processing.
-It allows one concurrent read per bridge worker and up to 4096 queued requests.
-In `shadow` mode, queued reads of one TOAST relation share a round trip, up to
-256 values or 64 MiB each, and up to 65,536 requests queue.
-A shared round trip carries only reads the shadow has already replayed past; a
-read ahead of replay goes alone.
+It allows eight concurrent reads and up to 4096 queued requests.
 A row planned while its read is still queued fetches the value itself.
 Set `[toast] read_ahead = false` to disable it.
 
@@ -300,48 +295,6 @@ Otherwise, it becomes NULL, or the column type's default when target is not
 Nullable, and increments `toast_values_filled_default`. Bootstrap skips TOAST
 relations, so existing external values load as NULL. Use this when ClickHouse
 does not need large values and their storage cost is not justified
-
-`mode = "shadow"` is deprecated. Use `mode = "local"` to keep large values on
-local disk. Existing deployments can [migrate to local](#migrate-from-shadow-to-local)
-without a fresh bootstrap
-
-**Costs and constraints:**
-
-- Shadow stores TOAST heaps and indexes while it runs. For a TOAST-heavy
-  database, these files may account for most database storage. User heaps
-  present at bootstrap stream without being copied to disk
-- Shadow also stores every relation created after bootstrap, including plain
-  heaps. This increases shadow disk use and replay work
-- Shadow can remove a value before ClickHouse writes its row during heavy lag,
-  table maintenance, truncate, drop, or restart. Affected destination value
-  becomes NULL, or column default when destination column is not Nullable
-- `source_horizon_pin` stops source VACUUM from removing values pending rows
-  still reference, by reporting an xmin as hot-standby feedback. It samples
-  source snapshot every second over one more SQL connection. It holds back
-  cleanup of every table in source cluster while ClickHouse lags. Set
-  `[source] slot` so pin holds while walshadow is disconnected, and watch
-  `SELECT age(xmin) FROM pg_replication_slots` against
-  `autovacuum_freeze_max_age`. Setting it `false` releases xmin slot holds
-- Buffering settings above have no effect because this mode writes no chunks
-- Changing mode requires a fresh bootstrap, except the migration to `local`
-  below
-
-#### Migrate from shadow to local
-
-1. Set `new_mode = "local"` beside `mode = "shadow"` and restart. Shadow keeps
-   serving reads. Every commit from the resumed floor on writes its chunks to
-   the local store, and walshadow copies each source TOAST heap shadow holds
-   into it, which needs the same source grants as a COPY load
-2. Wait for log line `local TOAST store caught up`. It follows once the
-   resolved floor passes the source position after the last copy
-3. Set `mode = "local"`, remove `new_mode` and restart. Boot refuses a store
-   that never caught up
-
-The switch is one-way: in `local` mode shadow stops replaying TOAST heaps.
-Restarting in plain `shadow` mode before step 3 discards the local store, so
-a later migration starts over. A fresh bootstrap restarts it too
-
-See [shadow value mode limitations](limitations.md#shadow-value-mode)
 
 ### Value size cap
 

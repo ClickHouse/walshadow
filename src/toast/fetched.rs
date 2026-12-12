@@ -11,10 +11,4 @@ pub enum FetchedValue {
     Mismatch { got: usize },
     /// Exactly `expected_size` bytes, seq-dense from 0
     Assembled(Vec<u8>),
-    /// Chunks postdate referring record, indicating value-ID reuse
-    /// Applies to complete and partial replacements, shadow store only
-    Generation,
 }
-
-/// Shadow fetch round-trip payload cap, a larger value spans requests
-pub(crate) const FETCH_REQUEST_BYTES: usize = 64 << 20;

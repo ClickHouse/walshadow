@@ -702,8 +702,7 @@ pub async fn build_pipeline_knobs(
 
 /// `build_pipeline` with the oracle wired in, so oracle-routed columns convert
 /// to Native through the shadow's `walshadow` module (architecture/values.md),
-/// and with final say over the emitter config — `[toast] mode = "shadow"`
-/// wants both, since it reads values through the oracle's bridge
+/// and with final say over the emitter config
 pub async fn build_pipeline_tuned(
     args: BuildPipelineArgs<'_>,
     tune: impl FnOnce(&mut EmitterConfig),
@@ -878,23 +877,6 @@ async fn build_pipeline_inner(
     }
 
     tune(&mut emitter_cfg);
-    // Stand in for bootstrap, which seeds eligibility from the source catalog
-    // and persists it for the next boot to load. No harness runs bootstrap, so
-    // take what shadow already holds, then persist on the same path
-    if emitter_cfg.toast.mode.is_shadow() {
-        let rels = walshadow::backfill::pg_path::user_relation_filenodes(
-            &shadow.config().data_dir,
-            shadow_db_oid,
-        )
-        .await
-        .expect("list shadow relations");
-        stream.filter_mut().keep_user_rels(rels, 0);
-        stream
-            .filter_mut()
-            .persist_shadow_rels(&shadow.config().data_dir)
-            .await
-            .expect("persist shadow replay eligibility");
-    }
     let pending_catalog = Arc::new(walshadow::pending::PendingCatalog::default());
 
     // SIGHUP-reloadable mapping shared by the DDL applicator + decode pool.
@@ -908,10 +890,7 @@ async fn build_pipeline_inner(
         None,
         toml::Table::new(),
         mapping.clone(),
-        walshadow::config::ResolverBoot {
-            shadow_toast: stream.filter().shadow_rels().map(|rels| rels.held()),
-            ..Default::default()
-        },
+        walshadow::config::ResolverBoot::default(),
     );
     let stream = stream.start();
     let ddl_cfg = DdlConfig::from_resolved(
