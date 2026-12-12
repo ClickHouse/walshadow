@@ -1903,6 +1903,30 @@ mod tests {
         assert!(wire.ends_with(b"AAAA"));
     }
 
+    /// Shadow's `wal_receiver_timeout` drops a silent stream, so idle sends a `'k'`
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn idle_connection_sends_a_keepalive() {
+        use tokio::io::AsyncReadExt;
+        let state = Arc::new(Mutex::new(fresh_state()));
+        let id = state
+            .lock()
+            .await
+            .register_connection(0x1000, 1, None)
+            .unwrap();
+        let (mut client, server) = tokio::io::duplex(64);
+        let _looped = task_scope::spawn(async move {
+            let mut conn = WalSenderConn::new(server);
+            run_connection_loop(&mut conn, state, id, Duration::from_secs(1)).await
+        });
+        let started = tokio::time::Instant::now();
+        // 'd' + len(4) + 'k' + wal_end(8) + send_time(8) + reply(1)
+        let mut frame = [0; 23];
+        client.read_exact(&mut frame).await.unwrap();
+        assert!(started.elapsed() >= Duration::from_secs(10));
+        assert_eq!((frame[0], frame[5], frame[22]), (b'd', b'k', 0));
+        assert_eq!(u64::from_be_bytes(frame[6..14].try_into().unwrap()), 0x1000);
+    }
+
     #[tokio::test]
     async fn unix_walsender_drops_a_slow_client() {
         use crate::source_feed::{SourceFeed, StandbyStatus};
