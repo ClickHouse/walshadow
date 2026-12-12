@@ -9,11 +9,13 @@ use async_trait::async_trait;
 use super::state;
 pub use super::state::LocalState;
 use super::{Inner, ToastDb, open_configured};
-use crate::emitter_config::ToastSettings;
+use crate::config::DestEmitter;
+use crate::emit::stats::EmitterStats;
+use crate::emitter_config::{ToastMode, ToastSettings};
 use crate::manifest::SourceIdentity;
 use crate::pos::{Floor, Pos};
 use crate::toast::fetched::FetchedValue;
-use crate::toast::{ChunkStore, ChunkStoreError, ToastRow};
+use crate::toast::{ChunkStore, ChunkStoreError, ClickHouseChunkStore, ToastResolver, ToastRow};
 
 impl Inner {
     pub fn dir(&self) -> &Path {
@@ -100,8 +102,8 @@ pub fn open_session(toast: &ToastSettings) -> Result<Option<ToastDb>, ChunkStore
     open_configured(toast)
 }
 
-/// Old store serves reads while every write fills the local store. A
-/// ClickHouse mirror takes the writes too, since no replay feeds it
+/// ClickHouse mirror serves reads while every write fills both it and the
+/// local store
 pub struct MigratingStore {
     pub read: Arc<dyn ChunkStore>,
     pub local: ToastDb,
@@ -113,23 +115,12 @@ impl MigratingStore {
         F: Fn(&'a dyn ChunkStore) -> Fut,
         Fut: Future<Output = Result<(), ChunkStoreError>>,
     {
-        if !self.read.accepts_writes() {
-            return op(&self.local).await;
-        }
         tokio::try_join!(op(self.read.as_ref()), op(&self.local)).map(|_| ())
     }
 }
 
 #[async_trait]
 impl ChunkStore for MigratingStore {
-    fn accepts_writes(&self) -> bool {
-        true
-    }
-
-    fn reads_own_writes(&self) -> bool {
-        self.read.reads_own_writes()
-    }
-
     async fn put(&self, rows: &[ToastRow]) -> Result<(), ChunkStoreError> {
         self.both(|s| s.put(rows)).await
     }
@@ -148,23 +139,6 @@ impl ChunkStore for MigratingStore {
         self.read
             .fetch_many(db_oid, toast_relid, values, max_lsn)
             .await
-    }
-
-    fn mixed_bounds(&self) -> bool {
-        self.read.mixed_bounds()
-    }
-
-    async fn replayed_through(&self) -> Option<u64> {
-        self.read.replayed_through().await
-    }
-
-    async fn fetch_bounded(
-        &self,
-        db_oid: u32,
-        toast_relid: u32,
-        values: &[(u32, usize, u64)],
-    ) -> Result<Vec<FetchedValue>, ChunkStoreError> {
-        self.read.fetch_bounded(db_oid, toast_relid, values).await
     }
 
     async fn truncate_mirror(&self, db_oid: u32, toast_relid: u32) -> Result<(), ChunkStoreError> {
@@ -196,6 +170,35 @@ impl ChunkStore for MigratingStore {
     }
 }
 
+impl ToastResolver {
+    /// Build resolver for configured mode. `local` is the store
+    /// [`open_configured`] opens for this config
+    pub fn for_mode(
+        dest: Arc<DestEmitter>,
+        stats: Arc<EmitterStats>,
+        local: Option<ToastDb>,
+    ) -> Self {
+        let emitter = dest.current();
+        let toast = &emitter.toast;
+        let store: Option<Arc<dyn ChunkStore>> = if toast.mode == ToastMode::Disabled {
+            None
+        } else if !toast.uses_local() {
+            Some(Arc::new(ClickHouseChunkStore::new(dest)))
+        } else {
+            let local = local.expect("local TOAST mode opens its store");
+            if toast.migrates_to_local() {
+                Some(Arc::new(MigratingStore {
+                    read: Arc::new(ClickHouseChunkStore::new(dest)),
+                    local,
+                }))
+            } else {
+                Some(Arc::new(local))
+            }
+        };
+        Self::with_limits(store, &emitter, stats)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -220,46 +223,6 @@ mod tests {
 
     async fn fetch(store: &dyn ChunkStore, id: u32, max_lsn: u64) -> FetchedValue {
         store.fetch(1, 2, id, max_lsn, 4).await.unwrap()
-    }
-
-    /// Serves reads without taking writes and judges each value at its own
-    /// bound, as shadow does
-    struct ReadOnly(MemChunkStore);
-
-    #[async_trait]
-    impl ChunkStore for ReadOnly {
-        async fn fetch_many(
-            &self,
-            db_oid: u32,
-            toast_relid: u32,
-            values: &[(u32, usize)],
-            max_lsn: u64,
-        ) -> Result<Vec<FetchedValue>, ChunkStoreError> {
-            self.0
-                .fetch_many(db_oid, toast_relid, values, max_lsn)
-                .await
-        }
-
-        fn mixed_bounds(&self) -> bool {
-            true
-        }
-
-        async fn replayed_through(&self) -> Option<u64> {
-            Some(u64::MAX)
-        }
-
-        async fn fetch_bounded(
-            &self,
-            db_oid: u32,
-            toast_relid: u32,
-            values: &[(u32, usize, u64)],
-        ) -> Result<Vec<FetchedValue>, ChunkStoreError> {
-            let mut out = Vec::with_capacity(values.len());
-            for &(id, size, lsn) in values {
-                out.push(self.0.fetch(db_oid, toast_relid, id, lsn, size).await?);
-            }
-            Ok(out)
-        }
     }
 
     #[tokio::test]
@@ -311,11 +274,8 @@ mod tests {
     async fn session_store_follows_configured_mode() {
         let dir = tempfile::tempdir().unwrap();
         let local = settings("[toast]\nmode = \"local\"\n", Some(dir.path()));
-        let migrate = settings(
-            "[toast]\nmode = \"shadow\"\nnew_mode = \"local\"\n",
-            Some(dir.path()),
-        );
-        let shadow = settings("[toast]\nmode = \"shadow\"\n", Some(dir.path()));
+        let migrate = settings("[toast]\nnew_mode = \"local\"\n", Some(dir.path()));
+        let mirror = settings("[toast]\nmode = \"clickhouse\"\n", Some(dir.path()));
         assert!(
             open_session(&settings("", Some(dir.path())))
                 .unwrap()
@@ -332,77 +292,19 @@ mod tests {
         let db = open_session(&migrate).unwrap().expect("migration store");
         assert_eq!(db.state().unwrap(), LocalState::Ready);
         drop(db);
-        assert!(open_session(&shadow).unwrap().is_none());
+        assert!(open_session(&mirror).unwrap().is_none());
         let db = ToastDb::open(dir.path()).unwrap();
         assert_eq!(
             db.state().unwrap(),
             LocalState::Empty,
-            "plain shadow empties it"
+            "plain mirror empties it"
         );
         drop(db);
         assert!(!ToastDb::discard(dir.path()).unwrap());
         assert!(
-            open_session(&settings("[toast]\nmode = \"shadow\"\n", None))
+            open_session(&settings("[toast]\nmode = \"clickhouse\"\n", None))
                 .unwrap()
                 .is_none()
-        );
-    }
-
-    #[tokio::test]
-    async fn migrating_store_reads_shadow_and_fills_local() {
-        let dir = tempfile::tempdir().unwrap();
-        let local = ToastDb::open(dir.path()).unwrap();
-        let read = Arc::new(ReadOnly(MemChunkStore::new()));
-        read.0.put(&[birth(0, 1, 10)]).await.unwrap();
-        let store = MigratingStore {
-            read: read.clone(),
-            local: local.clone(),
-        };
-        assert!(store.accepts_writes() && !store.reads_own_writes());
-        store.put(&[birth(1, 2, 20)]).await.unwrap();
-        store.sync().await.unwrap();
-        assert_eq!(
-            fetch(&store, 1, 20).await,
-            FetchedValue::Assembled(vec![1, 0, 10, 0])
-        );
-        assert_eq!(fetch(&store, 2, 20).await, FetchedValue::Missing);
-        assert_eq!(
-            fetch(&local, 2, 20).await,
-            FetchedValue::Assembled(vec![2, 0, 20, 0])
-        );
-        store.rewrite_barrier(1, 2, 25, 30).await.unwrap();
-        assert_eq!(fetch(&local, 2, 30).await, FetchedValue::Missing);
-        store.put(&[birth(2, 3, 40)]).await.unwrap();
-        store.truncate_mirror_at(1, 2, 45).await.unwrap();
-        assert_eq!(
-            fetch(&local, 3, 44).await,
-            FetchedValue::Assembled(vec![3, 0, 40, 0])
-        );
-        assert_eq!(fetch(&local, 3, 45).await, FetchedValue::Missing);
-        store.put(&[birth(3, 4, 50)]).await.unwrap();
-        store.truncate_mirror(1, 2).await.unwrap();
-        assert_eq!(fetch(&local, 4, 50).await, FetchedValue::Missing);
-
-        // Read-ahead batches only when the read store judges mixed bounds
-        assert!(store.mixed_bounds());
-        assert_eq!(store.replayed_through().await, Some(u64::MAX));
-        let death = ToastRow::tombstone(&crate::xact::spill::ToastDelete {
-            db_oid: 1,
-            toast_relid: 2,
-            blkno: 0,
-            offnum: 1,
-            source_lsn: 60,
-        });
-        read.0.put(&[death, birth(5, 9, 60)]).await.unwrap();
-        assert_eq!(
-            store
-                .fetch_bounded(1, 2, &[(1, 4, 59), (9, 4, 60)])
-                .await
-                .unwrap(),
-            [
-                FetchedValue::Assembled(vec![1, 0, 10, 0]),
-                FetchedValue::Assembled(vec![9, 0, 60, 0]),
-            ]
         );
     }
 
@@ -454,11 +356,10 @@ mod tests {
             read: read.clone(),
             local: local.clone(),
         };
-        assert!(store.reads_own_writes());
         store.put(&[birth(1, 2, 20)]).await.unwrap();
         store.sync().await.unwrap();
         let both = [&*read as &dyn ChunkStore, &local];
-        for s in both {
+        for s in both.into_iter().chain([&store as &dyn ChunkStore]) {
             assert_eq!(
                 fetch(s, 2, 20).await,
                 FetchedValue::Assembled(vec![2, 0, 20, 0])
@@ -488,5 +389,66 @@ mod tests {
         for s in both {
             assert_eq!(fetch(s, 4, 50).await, FetchedValue::Missing);
         }
+    }
+
+    fn fixed(cfg: EmitterConfig) -> Arc<DestEmitter> {
+        DestEmitter::new(Arc::new(cfg), None)
+    }
+
+    /// Disabled mode keeps no store, an unknown mode is refused
+    #[test]
+    fn for_mode_honours_the_setting() {
+        let stats = || Arc::new(EmitterStats::default());
+        let ch = EmitterConfig::from_toml_str("[toast]\nmode = \"clickhouse\"\n").unwrap();
+        let r = ToastResolver::for_mode(fixed(ch), stats(), None);
+        assert!(r.stores_chunks());
+        let default = EmitterConfig::from_toml_str("").unwrap();
+        assert_eq!(default.toast.mode, ToastMode::Clickhouse);
+
+        let disabled = EmitterConfig::from_toml_str(
+            "[memory]\ninline_value_max = 4096\n[toast]\nmode = \"disabled\"\n",
+        )
+        .unwrap();
+        assert_eq!(disabled.toast.mode, ToastMode::Disabled);
+        let r = ToastResolver::for_mode(fixed(disabled), stats(), None);
+        assert!(!r.stores_chunks());
+        assert_eq!(
+            r.inline_value_max(),
+            4096,
+            "values in current transaction keep size limit"
+        );
+        assert!(
+            EmitterConfig::from_toml_str("[toast]\nmode = \"shadow\"\n").is_err(),
+            "an unknown mode must not fall back to the mirror",
+        );
+    }
+
+    /// Local mode reads its own store, a migration reads the mirror and
+    /// fills it
+    #[test]
+    fn local_modes_open_the_local_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut held = None;
+        for toml in [
+            "[toast]\nmode = \"local\"\n",
+            "[toast]\nnew_mode = \"local\"\n",
+        ] {
+            let mut cfg = EmitterConfig::from_toml_str(toml).unwrap();
+            cfg.toast.local_dir = Some(dir.path().into());
+            // Drop the previous store first, a second open of one directory is refused
+            held.take();
+            held = open_configured(&cfg.toast).unwrap();
+            assert!(held.is_some());
+            let r = ToastResolver::for_mode(fixed(cfg), Arc::default(), held.clone());
+            assert!(r.stores_chunks());
+        }
+        drop(held);
+        let file = dir.path().join("plain-file");
+        std::fs::write(&file, b"").unwrap();
+        let err = open_configured(&settings("[toast]\nmode = \"local\"\n", Some(&file)))
+            .err()
+            .expect("a file is no directory")
+            .to_string();
+        assert!(err.contains("toast store"), "{err}");
     }
 }

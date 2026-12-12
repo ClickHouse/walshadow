@@ -395,7 +395,6 @@ pub(crate) async fn populate_pipeline_metrics(
             match route {
                 walshadow::record::Route::ToShadow => "to_shadow",
                 walshadow::record::Route::ToDecoder => "to_decoder",
-                walshadow::record::Route::ToBoth => "to_both",
             },
         );
         by_rm.insert(key, n);
@@ -623,7 +622,6 @@ pub(crate) fn stage_gauges_on(v: &StageCounters<'_>, base: MetricsSnapshot) -> M
         toast_image_rows_mirrored_total: emitter(|s| &s.toast_image_rows_mirrored),
         toast_values_filled_superseded_total: emitter(|s| &s.toast_values_filled_superseded),
         toast_values_filled_mismatch_total: emitter(|s| &s.toast_values_filled_mismatch),
-        toast_values_filled_generation_total: emitter(|s| &s.toast_values_filled_generation),
         toast_values_filled_oversize_total: emitter(|s| &s.toast_values_filled_oversize),
         toast_fetch_miss_total: emitter(|s| &s.toast_fetch_miss),
         bootstrap_replay_covered_rows_total: emitter(|s| &s.bootstrap_replay_covered_rows),

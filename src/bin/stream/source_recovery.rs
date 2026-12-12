@@ -140,17 +140,14 @@ pub(crate) fn resume_manifest(
     history: &TimelineHistory,
     identity: &manifest::SourceIdentity,
     published_floor: Pos<Floor>,
-    shadow_floor: manifest::ShadowFloor,
     stream_timeline: u32,
     lsn: manifest::LsnSet,
-    horizon_xmin: Option<u64>,
 ) -> manifest::Manifest {
     // A rewind (`--start-lsn`, `--ignore-cursor`) lowers the floor by seeding
     // `resume_floor` at the rewind point, never through these terms
     let floor = manifest::FloorInputs {
         resume_safe: lsn.emitter_ack,
         filter_durable: lsn.filter_durable,
-        shadow: shadow_floor,
         published: published_floor,
         fork: None,
     }
@@ -164,7 +161,6 @@ pub(crate) fn resume_manifest(
     manifest::Manifest {
         version: manifest::MANIFEST_VERSION,
         floor,
-        horizon_xmin,
         source: manifest::SourceIdentity {
             system_id: identity.system_id,
             timeline: floor_timeline,
@@ -194,7 +190,6 @@ pub(crate) async fn commit_fork_resume(
     identity: &manifest::SourceIdentity,
     resume: walshadow::transition::ForkResume,
     lsn: manifest::LsnSet,
-    horizon_xmin: Option<u64>,
     published_floor: Pos<Floor>,
     toastdb: Option<&ToastDb>,
 ) -> Result<Durable<Floor>> {
@@ -203,13 +198,11 @@ pub(crate) async fn commit_fork_resume(
         filter_durable: lsn.filter_durable,
         published: published_floor,
         fork: Some(resume.floor()),
-        ..manifest::FloorInputs::default()
     }
     .floor();
     let committed = manifest::Manifest {
         version: manifest::MANIFEST_VERSION,
         floor,
-        horizon_xmin,
         source: manifest::SourceIdentity {
             system_id: identity.system_id,
             timeline: resume.timeline(),

@@ -72,28 +72,23 @@ pub async fn apply_table_opt_in(
 ) -> Result<(), EmitterError> {
     match row.replicate {
         Some(true) => {
-            let resolved = async {
-                let Some(desc) = catalog.lock().await.descriptor_by_name(rel).await? else {
-                    return anyhow::Ok(None);
-                };
-                let served = shadow_serves_toast(resolver, catalog, &desc).await?;
-                anyhow::Ok(Some((desc, served)))
-            }
-            .await
-            .map_err(|error| EmitterError::Catalog(error.to_string()))?;
+            let resolved = catalog
+                .lock()
+                .await
+                .descriptor_by_name(rel)
+                .await
+                .map_err(|error| EmitterError::Catalog(error.to_string()))?;
             match resolved {
-                Some((desc, served)) => {
-                    if served {
-                        opt_in_known(
-                            resolver,
-                            applicator,
-                            Some(backfiller),
-                            &desc,
-                            row,
-                            opt_in_lsn,
-                        )
-                        .await?;
-                    }
+                Some(desc) => {
+                    opt_in_known(
+                        resolver,
+                        applicator,
+                        Some(backfiller),
+                        &desc,
+                        row,
+                        opt_in_lsn,
+                    )
+                    .await?;
                 }
                 None => {
                     tracing::warn!(
@@ -112,19 +107,6 @@ pub async fn apply_table_opt_in(
         None => {}
     }
     Ok(())
-}
-
-/// Check whether shadow holds this relation's external values
-/// Always true outside shadow mode, which uses destination mirror
-async fn shadow_serves_toast(
-    resolver: &ConfigResolver,
-    catalog: &Arc<Mutex<ShadowCatalog>>,
-    desc: &RelDescriptor,
-) -> anyhow::Result<bool> {
-    let Some(held) = resolver.shadow_toast() else {
-        return Ok(true);
-    };
-    crate::toast::shadow_landing::serves_toast(catalog, held, desc).await
 }
 
 /// When a `CREATE TABLE` lands, materialise a parked forward-declaration for

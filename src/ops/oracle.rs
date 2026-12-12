@@ -311,8 +311,6 @@ pub struct Oracle {
     /// A lone entry answers for any database — single-database pipelines and
     /// the greenfield throwaway have exactly one shadow to ask
     bridges: Vec<(Oid, Arc<Bridge>)>,
-    xid_ceiling: Arc<crate::toast::xid_ceiling::XidCeiling>,
-    replay_wake: Option<crate::pos::Gate<crate::pos::AppliedWake>>,
     pub stats: Arc<OracleStats>,
 }
 
@@ -328,29 +326,8 @@ impl Oracle {
     pub fn per_database(bridges: Vec<(Oid, Arc<Bridge>)>) -> Self {
         Self {
             bridges,
-            xid_ceiling: Arc::default(),
-            replay_wake: None,
             stats: Arc::new(OracleStats::default()),
         }
-    }
-
-    /// Share pump's xid ceilings with shadow TOAST store
-    pub fn with_xid_ceiling(mut self, ceiling: Arc<crate::toast::xid_ceiling::XidCeiling>) -> Self {
-        self.xid_ceiling = ceiling;
-        self
-    }
-
-    pub fn xid_ceiling(&self) -> Arc<crate::toast::xid_ceiling::XidCeiling> {
-        self.xid_ceiling.clone()
-    }
-
-    pub fn with_replay_wake(mut self, wake: crate::pos::Gate<crate::pos::AppliedWake>) -> Self {
-        self.replay_wake = Some(wake);
-        self
-    }
-
-    pub fn replay_wake(&self) -> Option<crate::pos::Gate<crate::pos::AppliedWake>> {
-        self.replay_wake.clone()
     }
 
     fn bridge(&self, db: Oid) -> Result<&Arc<Bridge>, OracleError> {
@@ -370,16 +347,6 @@ impl Oracle {
         self.bridges
             .first()
             .map_or(1, |(_, bridge)| bridge.pool_size())
-    }
-
-    /// Bridge the shadow TOAST store reads through. Its reads carry no
-    /// database, so the store is refused above one followed database and
-    /// this answers off the only entry
-    pub fn toast_bridge(&self) -> Arc<Bridge> {
-        self.bridges
-            .first()
-            .map(|(_, bridge)| bridge.clone())
-            .expect("oracle holds at least one bridge")
     }
 
     /// Round-trip cost of resolution: the request bytes and worker service

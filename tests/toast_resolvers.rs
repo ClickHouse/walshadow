@@ -1,4 +1,4 @@
-//! Both `[toast] mode` resolvers built via `from_config`, driven through the
+//! Both `[toast] mode` resolvers built via `for_mode`, driven through the
 //! same `ToastResolver` flow (`put` / `fetch_into`) the WAL + bootstrap paths
 //! use: `clickhouse` runs a store-backed scenario, `disabled` pins the
 //! no-store policy (put no-op, fetch_into false, fill-on-miss).
@@ -79,7 +79,6 @@ fn config(port: u16) -> EmitterConfig {
 /// genuine miss as `Missing`, count tombstones separately.
 async fn drive_store_backed(resolver: &ToastResolver, stats: &EmitterStats) {
     assert!(resolver.stores_chunks());
-    assert!(!resolver.fill_on_miss());
 
     resolver
         .put(&[
@@ -701,9 +700,10 @@ async fn ch_resolver_put_rows_then_fetch_into() {
 
     let cfg = config(ch.port);
     let stats = Arc::new(EmitterStats::default());
-    let resolver = ToastResolver::from_config(
+    let resolver = ToastResolver::for_mode(
         walshadow::config::DestEmitter::new(std::sync::Arc::new(cfg), None),
         stats.clone(),
+        None,
     );
     assert!(resolver.stores_chunks());
     drive_store_backed(&resolver, &stats).await;
@@ -714,7 +714,6 @@ async fn disabled_resolver_no_store_fills_on_miss() {
     let stats = Arc::new(EmitterStats::default());
     let resolver = ToastResolver::disabled().with_stats(stats.clone());
     assert!(!resolver.stores_chunks());
-    assert!(resolver.fill_on_miss());
 
     // put is a no-op: nothing persisted, nothing counted.
     resolver

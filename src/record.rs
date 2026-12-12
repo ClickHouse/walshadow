@@ -98,8 +98,6 @@ pub enum Route {
     #[default]
     ToShadow,
     ToDecoder,
-    /// Send original record to shadow replay and decoder
-    ToBoth,
 }
 
 /// When to capture catalog state. Both kinds pause publication until shadow
@@ -391,14 +389,14 @@ impl RecordSink for CountingRecordSink {
 /// is one array add
 #[derive(Debug)]
 pub struct MetricsRecordSink {
-    counts: [[u64; 3]; 256],
+    counts: [[u64; 2]; 256],
     pub total: u64,
 }
 
 impl Default for MetricsRecordSink {
     fn default() -> Self {
         Self {
-            counts: [[0; 3]; 256],
+            counts: [[0; 2]; 256],
             total: 0,
         }
     }
@@ -412,7 +410,6 @@ impl MetricsRecordSink {
             let route = match route {
                 Route::ToShadow => "to_shadow",
                 Route::ToDecoder => "to_decoder",
-                Route::ToBoth => "to_both",
             };
             write!(summary, " {}/{}={count}", rmgr_label(rm), route).unwrap();
         }
@@ -428,7 +425,7 @@ impl MetricsRecordSink {
 
     /// Nonzero counts in (rmgr, route) order
     pub fn by_rm_route(&self) -> impl Iterator<Item = (u8, Route, u64)> + '_ {
-        const ROUTES: [Route; 3] = [Route::ToShadow, Route::ToDecoder, Route::ToBoth];
+        const ROUTES: [Route; 2] = [Route::ToShadow, Route::ToDecoder];
         (0..=u8::MAX).flat_map(move |rm| {
             ROUTES
                 .into_iter()

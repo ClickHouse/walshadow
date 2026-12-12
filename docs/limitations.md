@@ -162,36 +162,6 @@ slot.
 After replay, `FINAL` returns correct values; reads without it can still return
 old values until merges finish
 
-### Shadow value mode
-
-`[toast] mode = "shadow"` is deprecated. Existing deployments can
-[migrate to local mode](configuration.md#migrate-from-shadow-to-local)
-without a fresh bootstrap. Shadow mode serves greenfield bootstrap and live CDC
-with these limitations:
-
-- **Partial reclamation fence.** `[toast] source_horizon_pin` holds source
-  xmin so prune and vacuum keep values pending rows reference. It does not
-  cover `TRUNCATE`, `DROP TABLE`, rewrites, bootstrap window, slot
-  invalidation, or time disconnected without `[source] slot`. Shadow applies those
-  as soon as WAL arrives, while rows wait for ClickHouse. If shadow removes a
-  value before ClickHouse writes its row, the value becomes NULL and increments
-  `toast_values_filled_superseded`. Pin also delays cleanup and freezing
-  across source cluster for as long as ClickHouse lags
-- **Shadow stores required data, not only catalog state.** Losing shadow does
-  not lose a ClickHouse chunk mirror, but it does lose values stored by this
-  mode. Recovery requires a fresh bootstrap
-- **One-way migration.** After switching to `local`, returning to `shadow`
-  requires a fresh bootstrap
-
-Shadow reads current generation directly, avoiding mirror's mixed-generation
-ambiguity described above. A reused value ID can still return a newer value.
-PostgreSQL reissues an ID only after all its chunks are gone, so replacement
-chunks postdate referring record. Reads compare chunk `xmin` with highest
-transaction ID assigned when that record was written. Newer chunks increment
-`toast_values_filled_generation` instead of returning replacement bytes,
-whether complete or partial. Sampling at 1 MiB WAL intervals and frozen `xmin`
-values can hide reuse, so passing this check does not prove a value is original
-
 ### Local value mode
 
 `[toast] mode = "local"` follows mirror semantics, including generation
@@ -202,9 +172,6 @@ ambiguity during backup described above. Differences:
 - **Versions drop at the resolved floor.** Reads below the persisted floor can
   miss an older version, where a ClickHouse mirror could still hold it until
   a merge
-- **Migration from shadow is one-way.** Local mode stops replaying TOAST heaps
-  into shadow, so returning to `shadow` requires a fresh bootstrap. The
-  migration copies TOAST heaps from source, not shadow
 - **Migration from ClickHouse is one-way.** Local mode stops writing the
   mirror, so returning to `clickhouse` requires a fresh bootstrap. The
   migration copies mirror rows as merges left them

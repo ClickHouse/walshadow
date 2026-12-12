@@ -100,8 +100,7 @@ async fn unloadable_initial_load_modes_stream_from_opt_in() {
 }
 
 /// Rows refused at opt-in create no destination: a backup load in a database
-/// the cluster backup does not cover, a TOAST heap shadow never holds
-/// (unlogged, so no WAL create admits it), and a row without `replicate`
+/// the cluster backup does not cover, and a row without `replicate`
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unservable_opt_ins_stay_out_of_scope() {
     if !fx::tools::requirements_available() {
@@ -114,7 +113,6 @@ async fn unservable_opt_ins_stay_out_of_scope() {
          CREATE SCHEMA app;\n\
          CREATE TABLE app.pre (id bigint PRIMARY KEY, body text);\n\
          CREATE TABLE app.held (id bigint PRIMARY KEY);\n\
-         CREATE UNLOGGED TABLE app.cache (id bigint PRIMARY KEY, body text);\n\
          CREATE TABLE app.plain (id bigint PRIMARY KEY);\n"
     );
     let (
@@ -163,10 +161,7 @@ async fn unservable_opt_ins_stay_out_of_scope() {
                 ..Default::default()
             }),
         },
-        |cfg| {
-            cfg.toast.mode = walshadow::emitter_config::ToastMode::Shadow;
-            cfg.replicate_all = false;
-        },
+        |cfg| cfg.replicate_all = false,
         Some(oracle),
     )
     .await;
@@ -175,8 +170,8 @@ async fn unservable_opt_ins_stay_out_of_scope() {
         &source,
         vec![
             "INSERT INTO walshadow.config_table (namespace, relname, replicate, initial_load) \
-             VALUES ('app', 'held', true, 'base_backup'), ('app', 'cache', true, NULL), \
-             ('app', 'plain', NULL, NULL), ('app', 'pre', true, NULL)"
+             VALUES ('app', 'held', true, 'base_backup'), ('app', 'plain', NULL, NULL), \
+             ('app', 'pre', true, NULL)"
                 .into(),
             "INSERT INTO app.pre VALUES (1, 'after')".into(),
             "SELECT pg_switch_wal()".into(),

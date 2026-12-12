@@ -346,16 +346,9 @@ async fn walk_and_ship(
         }
     }
 
-    // Use live pipeline's store, `from_config` always selects ClickHouse mirror
-    let mut resolver = ToastResolver::for_mode(
-        ctx.dest.clone(),
-        ctx.stats.clone(),
-        ctx.oracle
-            .as_deref()
-            .map(crate::toast::shadow_store::ShadowRead::from),
-        ctx.toastdb.clone(),
-    )
-    .map_err(anyhow::Error::msg)?;
+    // Share live pipeline's local store
+    let mut resolver =
+        ToastResolver::for_mode(ctx.dest.clone(), ctx.stats.clone(), ctx.toastdb.clone());
     if let Some(b) = &ctx.budget {
         resolver = resolver.with_budget(b.clone());
     }

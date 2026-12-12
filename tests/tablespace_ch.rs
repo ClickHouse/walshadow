@@ -217,8 +217,8 @@ fn in_database(source: &walshadow::shadow::Shadow, dbname: &str) -> walshadow::s
 
 /// Followed database moves its default tablespace while streaming. Its
 /// relations keep `reltablespace = 0`, so only their physical tablespace
-/// changes, with no pg_class write naming them. Shadow TOAST reads values
-/// written after each move
+/// changes, with no pg_class write naming them. Unchanged external values
+/// written after each move still resolve
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn followed_database_moves_tablespace() {
     if !fx::tools::requirements_available() {
@@ -252,11 +252,7 @@ async fn followed_database_moves_tablespace() {
     let ch_config = tmp.path().join("ch-config.toml");
     write_ch_config(&ch_config, slot.ch_tcp, &["t"]).unwrap();
     let body = std::fs::read_to_string(&ch_config).unwrap();
-    std::fs::write(
-        &ch_config,
-        format!("[source]\ndbname = \"app\"\n\n{body}\n[toast]\nmode = \"shadow\"\n"),
-    )
-    .unwrap();
+    std::fs::write(&ch_config, format!("[source]\ndbname = \"app\"\n\n{body}")).unwrap();
 
     let daemon = fx::DaemonRun::prepare(tmp.path(), slot.metrics).unwrap();
     let guard = fx::ChildGuard::new(
@@ -433,67 +429,6 @@ async fn object_store_database_in_tablespace() {
             "tablespace_map must retire before shadow starts"
         );
         check_shadow_tablespaces(&daemon, &source)
-    })();
-    fx::finish_daemon(guard, &daemon, result);
-}
-
-/// `[toast] mode = "shadow"` reads unchanged external values back out of
-/// shadow's own TOAST heap, which lives in the table's tablespace and
-/// moves with it
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn shadow_toast_in_tablespace() {
-    if !fx::tools::requirements_available() {
-        return;
-    }
-    let slot = fx::Ports::alloc();
-    let tmp = tempfile::tempdir().unwrap();
-    let source = fx::start_source(&tmp);
-    let _src_stop = fx::StopOnDrop { sh: &source };
-    let (ts1, ts2) = (
-        tablespace_dir(tmp.path(), "ts1"),
-        tablespace_dir(tmp.path(), "ts2"),
-    );
-    source
-        .apply_schema_dump(&format!(
-            "CREATE TABLESPACE ts1 LOCATION '{ts1}';\n\
-             CREATE TABLESPACE ts2 LOCATION '{ts2}';\n\
-             CREATE SCHEMA s;\n\
-             CREATE TABLE s.t (id int4 PRIMARY KEY, name text NOT NULL) TABLESPACE ts1;\n\
-             ALTER TABLE s.t ALTER COLUMN name SET STORAGE EXTERNAL;\n\
-             ALTER TABLE s.t REPLICA IDENTITY FULL;\n\
-             INSERT INTO s.t SELECT g, repeat(md5(g::text), 400) \
-               FROM generate_series(1, {N_ROWS}) g;\n\
-             CHECKPOINT;\n\
-             SELECT pg_switch_wal();\n"
-        ))
-        .unwrap();
-
-    let ch = fx::ChServer::spawn(tempfile::tempdir().unwrap(), slot.ch_tcp, slot.ch_http)
-        .expect("spawn ch");
-    fx::create_ch_dest_table(&ch, "default", "t").unwrap();
-    let ch_config = tmp.path().join("ch-config.toml");
-    write_ch_config(&ch_config, slot.ch_tcp, &["t"]).unwrap();
-    let body = std::fs::read_to_string(&ch_config).unwrap();
-    std::fs::write(&ch_config, format!("{body}\n[toast]\nmode = \"shadow\"\n")).unwrap();
-
-    let daemon = fx::DaemonRun::prepare(tmp.path(), slot.metrics).unwrap();
-    let guard = fx::ChildGuard::new(
-        daemon
-            .spawn(&source, &ch_config, slot.walsender, &[])
-            .expect("spawn walshadow-stream"),
-    );
-    // Key-only updates carry every external value unchanged
-    let shift = |by: i32| format!("UPDATE s.t SET id = id + {by};\n");
-    let result = (|| -> Result<()> {
-        converge(&ch, &source, &["t"]).context("bootstrap rows")?;
-        daemon.wait_for_log("starting pump", PARITY)?;
-        source.apply_schema_dump(&shift(1000))?;
-        converge(&ch, &source, &["t"]).context("unchanged values in ts1")?;
-        source.apply_schema_dump(&format!(
-            "ALTER TABLE s.t SET TABLESPACE ts2;\n{}",
-            shift(1000)
-        ))?;
-        converge(&ch, &source, &["t"]).context("unchanged values after move")
     })();
     fx::finish_daemon(guard, &daemon, result);
 }

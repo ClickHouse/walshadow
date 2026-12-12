@@ -52,8 +52,8 @@ use walshadow::xact_buffer::{BufferingDecoderSink, SubxactTracker, XactBuffer, X
 
 use crate::args::{Args, cli_base, finish_ch_config, positive_usize};
 use crate::bootstrap::{
-    BootstrapHandoff, BootstrapMetrics, BootstrapObservers, ShadowStart, resolve_bootstrap,
-    resolve_shadow_start, run_bootstrap,
+    BootstrapMetrics, BootstrapObservers, ShadowStart, resolve_bootstrap, resolve_shadow_start,
+    run_bootstrap,
 };
 use crate::housekeeping::{
     SEGMENT_FSYNC_QUEUE, spawn_desc_log_gc, spawn_segment_fsync, trim_retention,
@@ -410,11 +410,6 @@ async fn session_body(
     let source_databases = followed_databases(ch_config.as_ref(), &source_conn.dbname)?;
     let bootstrap_plan = resolve_bootstrap(args, ch_config.as_ref())?;
     let shadow_start = resolve_shadow_start(args, bootstrap_plan.mode)?;
-    if ch_config.as_ref().is_some_and(|c| c.toast.mode.is_shadow())
-        && let ShadowStart::Resume(dir) | ShadowStart::Handoff(dir, _) = &shadow_start
-    {
-        walshadow::filter::shadow_relations::ShadowRelations::load(dir).await?;
-    }
     let bridge_workers = bridge_pool_size(ch_config.as_ref());
     // Slot before bootstrap
     if let Some(slot) = source_conn.slot.as_deref() {
@@ -432,7 +427,7 @@ async fn session_body(
     // keeps inserter and TOAST totals from resetting at handoff
     let emitter_stats = Arc::new(EmitterStats::default());
     let mut bootstrap_metrics: Option<BootstrapMetrics> = None;
-    let mut bootstrap_handoff = if let ShadowStart::Bootstrap(_, attempt) = &shadow_start {
+    let bootstrap_handoff = if let ShadowStart::Bootstrap(_, attempt) = &shadow_start {
         if !args.skip_preflight {
             let source_sql = feed
                 .sql_client()
@@ -471,40 +466,32 @@ async fn session_body(
         bootstrap_metrics = Some(stage);
         Some(handoff)
     } else if let ShadowStart::Handoff(_, handoff) = &shadow_start {
-        Some(BootstrapHandoff::new(*handoff, None))
+        Some(*handoff)
     } else {
         None
     };
     let bootstrap_end_lsn: Option<u64> = bootstrap_handoff.as_ref().map(|h| h.end_lsn);
-    let bootstrap_resume_lsn: Option<u64> =
-        bootstrap_handoff.as_ref().map(BootstrapHandoff::resume_lsn);
+    let bootstrap_resume_lsn: Option<u64> = bootstrap_handoff.as_ref().map(|h| h.resume_lsn());
     let bootstrap_timeline: Option<u32> = bootstrap_handoff.as_ref().map(|h| h.timeline);
     // Regenerate config because shadow's port, socket, and GUC floor may change
     // Keep shadow alive until pipeline teardown finishes
-    // Reuse shadow instance started during bootstrap
-    let owned = match bootstrap_handoff.as_mut().and_then(|h| h.shadow.take()) {
-        Some(running) => running,
-        None => {
-            let owned = ShadowOwner::spawn(
-                build_owned_shadow(
-                    args,
-                    &source_conn.dbname,
-                    &source_databases,
-                    shadow_start.data_dir().to_path_buf(),
-                    bridge_workers,
-                ),
-                args.keep_shadow_running,
-            );
-            or_signal(
-                shutdown,
-                stages
-                    .shadow_replay
-                    .measure(owned.start(bootstrap_end_lsn, args.keep_shadow_running)),
-            )
-            .await?;
-            owned
-        }
-    };
+    let owned = ShadowOwner::spawn(
+        build_owned_shadow(
+            args,
+            &source_conn.dbname,
+            &source_databases,
+            shadow_start.data_dir().to_path_buf(),
+            bridge_workers,
+        ),
+        args.keep_shadow_running,
+    );
+    or_signal(
+        shutdown,
+        stages
+            .shadow_replay
+            .measure(owned.start(bootstrap_end_lsn, args.keep_shadow_running)),
+    )
+    .await?;
     let stand_in = stand_in_primary(owned.shadow(), &source_conn.dbname).await;
     let (owned, source_databases) = if let Some(name) = &stand_in {
         let substituted = substitute_database(&source_databases, &source_conn.dbname, name);
@@ -568,17 +555,6 @@ async fn session_body(
         Pos::new(ident.xlogpos),
     );
     let pinned = bootstrap_end_lsn.is_some() || start_lsn_override.is_some();
-    let shadow_holds_data = ch_config.as_ref().is_some_and(|c| c.toast.mode.is_shadow());
-    let shadow_replay_seed = manifest_at_boot
-        .as_ref()
-        .map(|m| m.lsn.shadow_replay.get().max(m.lsn.shadow_flush.get()))
-        .unwrap_or_default();
-    let boot_shadow_floor = if pinned {
-        manifest::ShadowFloor::unbounded()
-    } else {
-        manifest::ShadowFloor::new(shadow_holds_data, 0, shadow_replay_seed)
-    };
-    let raw_start = boot_shadow_floor.bound(raw_start);
     let floor_at_boot = manifest_at_boot
         .as_ref()
         .map(|m| m.floor)
@@ -595,13 +571,7 @@ async fn session_body(
     } else {
         None
     };
-    let aligned = manifest::resolve_start(
-        raw_start,
-        floor_at_boot,
-        pinned,
-        archive_end,
-        boot_shadow_floor,
-    );
+    let aligned = manifest::resolve_start(raw_start, floor_at_boot, pinned, archive_end);
     tracing::info!(
         target: "walshadow",
         raw = %raw_start,
@@ -953,19 +923,12 @@ async fn session_body(
             .context("pre-flight rejected daemon start")?;
         tracing::info!(target: "walshadow::preflight", "pre-flight passed");
     }
-    // Share pump's xid samples with shadow TOAST reads to detect reused IDs
-    let xid_ceiling = Arc::new(walshadow::toast::xid_ceiling::XidCeiling::default());
-    stream.filter_mut().set_xid_ceiling(xid_ceiling.clone());
-    let oracle = Some(Arc::new(
-        walshadow::oracle::Oracle::per_database(
-            db_conns
-                .iter()
-                .map(|conn| (conn.oid, conn.bridge.clone()))
-                .collect(),
-        )
-        .with_xid_ceiling(xid_ceiling)
-        .with_replay_wake(shadow_state.lock().await.applied()),
-    ));
+    let oracle = Some(Arc::new(walshadow::oracle::Oracle::per_database(
+        db_conns
+            .iter()
+            .map(|conn| (conn.oid, conn.bridge.clone()))
+            .collect(),
+    )));
 
     // START_REPLICATION runs after sinks are built so archive fallback can
     // advance identical filter and decode paths.
@@ -1004,13 +967,9 @@ async fn session_body(
     if let (Some(end_lsn), Some(resume)) = (bootstrap_end_lsn, bootstrap_resume_lsn) {
         let initial = manifest::Manifest {
             version: manifest::MANIFEST_VERSION,
-            horizon_xmin: None,
-            // Shadow replayed through end_lsn before handoff, so its bound
-            // never cuts below resume ≤ end_lsn
             floor: manifest::FloorInputs {
                 resume_safe: Pos::new(resume),
                 filter_durable: Pos::new(end_lsn),
-                shadow: manifest::ShadowFloor::new(shadow_holds_data, end_lsn, 0),
                 ..manifest::FloorInputs::default()
             }
             .floor(),
@@ -1049,43 +1008,9 @@ async fn session_body(
     if pending_dbs.is_empty() {
         stream.filter_mut().enable_header_routing();
     }
-    let shadow_toast = ch_config.as_ref().is_some_and(|c| c.toast.mode.is_shadow());
-    if ch_config
-        .as_ref()
-        .is_some_and(|c| c.toast.pins_source_horizon())
-    {
-        // Saved xmin answers for manifest floor, not for a start pinned elsewhere
-        let saved = manifest_at_boot
-            .as_ref()
-            .filter(|_| !pinned)
-            .and_then(|m| m.horizon_xmin);
-        let pin = feed
-            .horizon_pin_seed(source_conn.slot.as_deref(), saved)
-            .await
-            .context("seed source horizon pin")?;
-        stream.filter_mut().set_horizon_pin(pin);
-    }
     // Leave followed database free for `ALTER DATABASE … SET TABLESPACE`,
     // which waits on no session. Later uses redial
     feed.drop_sql_client();
-    // Check TOAST availability for opt-in and configured relations
-    let mut shadow_toast_held = None;
-    if shadow_toast {
-        stream
-            .filter_mut()
-            .load_shadow_rels(shadow_start.data_dir())
-            .await?;
-        let rels = stream
-            .filter()
-            .shadow_rels()
-            .context("shadow replay eligibility missing after load")?;
-        tracing::info!(
-            target: "walshadow::toast",
-            rels = rels.len(),
-            "[toast] mode = shadow: loaded durable replay eligibility",
-        );
-        shadow_toast_held = Some(rels.held());
-    }
     let pending_catalog = Arc::new(walshadow::pending::PendingCatalog::default());
     let smgr_markers = stream.filter().smgr_markers();
     let mut stream = stream.start();
@@ -1205,37 +1130,13 @@ async fn session_body(
         if let Some(store) = &toastdb
             && emitter_cfg.toast.migrates_to_local()
         {
-            use walshadow::backfill::toast_migration::{Migration, Seed, SeedDatabase};
-            let seed = if emitter_cfg.toast.mode.is_shadow() {
-                Seed::Shadow {
-                    databases: db_conns
-                        .iter()
-                        .map(|conn| {
-                            let mut source = source_conn.to_pg_config();
-                            source.database = conn.name.clone();
-                            SeedDatabase {
-                                oid: conn.oid,
-                                source,
-                            }
-                        })
-                        .collect(),
-                    held: shadow_toast_held
-                        .clone()
-                        .context("toast migration needs shadow replay eligibility")?,
-                }
-            } else {
-                // Same destination the pipeline's mirror store writes
-                let primary = db_conns[primary_index].emitter.clone();
-                let dest = walshadow::config::DestEmitter::new(
-                    Arc::new(primary.expect("[ch] present")),
-                    None,
-                );
-                Seed::Clickhouse(walshadow::toast::ClickHouseChunkStore::new(dest))
-            };
-            let migration = Migration {
+            // Same destination the pipeline's mirror store writes
+            let primary = db_conns[primary_index].emitter.clone();
+            let dest =
+                walshadow::config::DestEmitter::new(Arc::new(primary.expect("[ch] present")), None);
+            let migration = walshadow::backfill::toast_migration::Migration {
                 store: store.clone(),
-                stats: stats.clone(),
-                seed,
+                mirror: walshadow::toast::ClickHouseChunkStore::new(dest),
                 floor: resume_floor.watch(),
                 source: resume_source.clone(),
                 from: aligned,
@@ -1265,7 +1166,6 @@ async fn session_body(
                 stats: &stats,
                 source_major,
                 raw_start,
-                shadow_toast_held: shadow_toast_held.as_ref(),
                 system_id: live_identity.system_id,
                 pending_rows: &pending_rows,
                 tasks: &mut tasks,
@@ -1615,8 +1515,6 @@ async fn session_body(
     // only delays slot advance, never overshoots it.
     let cursor_write_interval = Duration::from_secs(args.status_interval);
     let mut last_cursor_write: Option<Instant> = None;
-    // Horizon pin xmin in last manifest written
-    let mut horizon_saved: Option<u64> = None;
     // A shadow catching up through `restore_command` holds no stream, so its
     // replay has to be polled or the floor freezes
     let mut shadow_replay_poll = walshadow::ticker::Ticker::new(cursor_write_interval);
@@ -1898,13 +1796,10 @@ async fn session_body(
             // Read acknowledgment first so no transaction escapes floor
             (drain_lsn, b.resume_safe_lsn(ea))
         };
-        let shadow_floor =
-            manifest::ShadowFloor::new(shadow_toast, shadow_replay.get(), shadow_replay_seed);
-        let mut cur = resume_manifest(
+        let cur = resume_manifest(
             &history,
             &live_identity,
             resume_floor.get(),
-            shadow_floor,
             stream.timeline(),
             manifest::LsnSet {
                 source_received: received,
@@ -1914,18 +1809,12 @@ async fn session_body(
                 emitter_ack: resume_safe_lsn,
                 shadow_flush: shadow_flush_lsn.get(),
             },
-            horizon_saved,
         );
         if last_cursor_write.is_none_or(|t| t.elapsed() >= cursor_write_interval) {
             mirror_resolver
                 .flush_mirror()
                 .await
                 .context("flush TOAST mirror before publishing the floor")?;
-            // Restart from this floor holds same xmin, source hears it below
-            // once manifest is durable
-            let pin = stream.filter_mut().horizon_pin_mut();
-            horizon_saved = pin.map(|p| p.advance(cur.floor.get()));
-            cur.horizon_xmin = horizon_saved;
             let persisted = persist_resume(&args.spill_dir, &cur, toastdb.as_ref())
                 .await
                 .context("write resume manifest")?;
@@ -1941,28 +1830,8 @@ async fn session_body(
         // flush caps physical slot's restart_lsn.
         // Manifest writes are cadence-gated above while keepalive replies inside
         // next_event can send this status at any time.
-        let mut status = StandbyStatus::bounded(
-            received,
-            resume_floor.get(),
-            resume_safe_lsn,
-            shadow_replay,
-            shadow_floor,
-        );
-        // Unpinned sessions release any xmin slot kept from an earlier one
-        let floor = status.flush_lsn.get();
-        let consumed = stream.next_lsn().get();
-        let pin = stream.filter_mut().horizon_pin_mut();
-        status.horizon_xmin = Some(pin.map_or(0, |p| {
-            if let Some(samples) = feed.horizon_samples() {
-                for (lsn, xmin) in samples {
-                    p.sample(lsn, xmin);
-                }
-            } else {
-                // Connection before this one may have sampled another timeline
-                p.forget_above(consumed);
-            }
-            p.advance(floor)
-        }));
+        let status =
+            StandbyStatus::bounded(received, resume_floor.get(), resume_safe_lsn, shadow_replay);
         let dispatched_before = stream.dispatched_lsn();
         // Set inside the select arm, acted on once the chunk borrow is released
         let mut ancestor_ended = false;
@@ -2304,7 +2173,6 @@ async fn session_body(
                             emitter_ack: resume_safe,
                             shadow_flush: shadow_flush_lsn.get(),
                         },
-                        horizon_saved,
                         resume_floor.get(),
                         toastdb.as_ref(),
                     )
@@ -2638,7 +2506,6 @@ async fn session_body(
             &history,
             &live_identity,
             resume_floor.get(),
-            manifest::ShadowFloor::new(shadow_toast, shadow_replay.get(), shadow_replay_seed),
             final_timeline,
             manifest::LsnSet {
                 source_received: Pos::new(final_received),
@@ -2648,7 +2515,6 @@ async fn session_body(
                 emitter_ack: resume_safe,
                 shadow_flush: shadow_flush_lsn.get(),
             },
-            horizon_saved,
         ),
         toastdb.as_ref(),
     )

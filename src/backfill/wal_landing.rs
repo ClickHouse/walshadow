@@ -44,9 +44,6 @@ pub async fn filter_landed_wal(
     timeline: u32,
     end_lsn: u64,
     tracker: CatalogTracker,
-    // Start with staged relations, then add relations created during recovery
-    // `None` keeps only catalog WAL
-    shadow_rels: Option<(foldhash::HashSet<walrus::pg::walparser::RelFileNode>, u64)>,
 ) -> Result<LandedWalStats> {
     let segments = segments_on_disk(pg_wal, timeline).await?;
     let in_window = segments
@@ -64,17 +61,6 @@ pub async fn filter_landed_wal(
     )
     .context("wal_landing: WalStream")?;
     *stream.filter_mut().tracker_mut() = tracker;
-    if let Some((rels, redo_lsn)) = shadow_rels {
-        stream.filter_mut().keep_user_rels(rels, redo_lsn);
-        stream
-            .filter_mut()
-            .persist_shadow_rels(
-                pg_wal
-                    .parent()
-                    .context("pg_wal must belong to shadow data directory")?,
-            )
-            .await?;
-    }
     let mut stream = stream.start();
 
     let mut records = DropRecords;
@@ -227,38 +213,6 @@ impl SegmentSink for WriteBack {
     }
 }
 
-/// Copy the in-window segments out of `pg_wal` into `dir`.
-///
-/// Backup WAL processing needs original bytes, while [`filter_landed_wal`]
-/// rewrites `pg_wal` before shadow recovery. Read original segments from copy.
-pub async fn copy_window_segments(
-    pg_wal: &Path,
-    dir: &Path,
-    timeline: u32,
-    from_lsn: u64,
-    end_lsn: u64,
-) -> Result<u64> {
-    tokio::fs::create_dir_all(dir)
-        .await
-        .with_context(|| format!("create {}", dir.display()))?;
-    let mut copied = 0u64;
-    for seg in segments_on_disk(pg_wal, timeline).await? {
-        if seg.start_lsn(WAL_SEG_SIZE) >= end_lsn {
-            break;
-        }
-        // Start copy at segment containing replay floor
-        if seg.start_lsn(WAL_SEG_SIZE) + WAL_SEG_SIZE <= from_lsn {
-            continue;
-        }
-        let name = seg.format();
-        tokio::fs::copy(pg_wal.join(&name), dir.join(&name))
-            .await
-            .with_context(|| format!("copy WAL segment {name}"))?;
-        copied += 1;
-    }
-    Ok(copied)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -352,29 +306,10 @@ mod tests {
     async fn filter_refuses_a_short_segment() {
         let tmp = tempfile::tempdir().unwrap();
         touch(tmp.path(), &seg(1).format()).await;
-        let err = filter_landed_wal(tmp.path(), 1, u64::MAX, CatalogTracker::new(), None)
+        let err = filter_landed_wal(tmp.path(), 1, u64::MAX, CatalogTracker::new())
             .await
             .unwrap_err();
         assert!(err.to_string().contains("is 0 bytes"), "{err}");
-    }
-
-    #[tokio::test]
-    async fn copy_takes_only_segments_inside_the_window() {
-        let tmp = tempfile::tempdir().unwrap();
-        for n in 1..=3 {
-            touch(tmp.path(), &seg(n).format()).await;
-        }
-        let out = tmp.path().join("window");
-        let from = seg(2).start_lsn(WAL_SEG_SIZE);
-        let copied = copy_window_segments(tmp.path(), &out, 1, from, from + 1)
-            .await
-            .unwrap();
-        assert_eq!(copied, 1);
-        assert!(out.join(seg(2).format()).exists());
-        let err = copy_window_segments(tmp.path(), &out.join(seg(2).format()), 1, from, from + 1)
-            .await
-            .unwrap_err();
-        assert!(err.to_string().starts_with("create "), "{err}");
     }
 
     /// Long page header of `seg`, then `body` at first record position
@@ -397,7 +332,7 @@ mod tests {
     }
 
     async fn filter_err(dir: &Path, end_lsn: u64) -> String {
-        filter_landed_wal(dir, 1, end_lsn, CatalogTracker::new(), None)
+        filter_landed_wal(dir, 1, end_lsn, CatalogTracker::new())
             .await
             .unwrap_err()
             .to_string()
@@ -415,7 +350,6 @@ mod tests {
             1,
             seg(2).start_lsn(WAL_SEG_SIZE),
             CatalogTracker::new(),
-            None,
         )
         .await
         .unwrap();
@@ -493,21 +427,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn copy_reports_segment_it_cannot_copy() {
-        let tmp = tempfile::tempdir().unwrap();
-        tokio::fs::create_dir(tmp.path().join(seg(1).format()))
-            .await
-            .unwrap();
-        let err = copy_window_segments(tmp.path(), &tmp.path().join("out"), 1, 0, u64::MAX)
-            .await
-            .unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            format!("copy WAL segment {}", seg(1).format())
-        );
-    }
-
-    #[tokio::test]
     async fn missing_pg_wal_is_not_an_error() {
         let tmp = tempfile::tempdir().unwrap();
         let stats = filter_landed_wal(
@@ -515,7 +434,6 @@ mod tests {
             1,
             WAL_SEG_SIZE,
             CatalogTracker::new(),
-            None,
         )
         .await
         .unwrap();

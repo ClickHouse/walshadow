@@ -1048,15 +1048,13 @@ mod tests {
         assert_eq!(plan.tables[0].heaps, 1);
     }
 
-    /// Model shadow, replayed ahead of planning: value bodies still in the
-    /// toast index, dead or alive, with the LSN their chunks were born at.
-    /// Chunks born after the referring row read as a later generation, as
-    /// the xid ceiling judges them
+    /// Model store: newest body per value id with the LSN its chunks were
+    /// born at. Chunks born after the referring row read as missing
     #[derive(Default)]
     struct ModelStore(std::sync::Mutex<HashMap<u32, (Vec<u8>, u64)>>);
 
     #[async_trait::async_trait]
-    impl crate::toast::ChunkStore for ModelStore {
+    impl crate::toast::FetchOnly for ModelStore {
         async fn fetch_many(
             &self,
             _db_oid: u32,
@@ -1070,7 +1068,7 @@ mod tests {
             Ok(values
                 .iter()
                 .map(|(id, _)| match index.get(id) {
-                    Some((_, born)) if *born > max_lsn => FetchedValue::Generation,
+                    Some((_, born)) if *born > max_lsn => FetchedValue::Missing,
                     Some((body, _)) => FetchedValue::Assembled(body.clone()),
                     None => FetchedValue::Missing,
                 })
@@ -1121,8 +1119,8 @@ mod tests {
 
     /// Value ids come from a tiny wrapping OID space, as in PostgreSQL only
     /// once every chunk of the previous value is vacuumed, truncated or
-    /// rewritten away; rewrites assign ids no WAL birth shows. Shadow and
-    /// prescan run up to a few commits ahead of planning. Whatever the
+    /// rewritten away; rewrites assign ids no WAL birth shows. Prescan runs
+    /// up to a few commits ahead of planning. Whatever the
     /// sequence, lead and budget, a row using read-ahead carries the value
     /// its pointer names at that commit whenever a store read at planning
     /// does, and NULL at worst

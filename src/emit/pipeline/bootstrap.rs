@@ -38,18 +38,16 @@ use crate::xact::xact_buffer::{MissPolicy, StoreMiss, fill_store_miss};
 use foldhash::{HashMap, HashMapExt, HashSet};
 
 /// Window replay coverage for deferred TOAST reads. Row versions and sequence
-/// positions remain at `start_lsn`
+/// positions remain at `start_lsn`, mirrors read at heap page LSN after
+/// replay through backup end
 #[derive(Debug, Default)]
 pub struct WindowCoverage {
-    /// Read mirrors at heap page LSN after replay through backup end.
-    /// Disabled for shadow, whose bound is a replay floor
-    pub page_bound: bool,
     /// Slots with a tombstone or newer row version emitted by window replay
     pub replaced: HashSet<HeapTid>,
 }
 
 fn lookup_bound(tuple: &BackfillTuple, coverage: Option<&WindowCoverage>) -> u64 {
-    if coverage.is_some_and(|c| c.page_bound) {
+    if coverage.is_some() {
         tuple.source_lsn.max(tuple.page_lsn)
     } else {
         tuple.source_lsn
@@ -280,7 +278,7 @@ pub async fn drain(
             let mut patch = Vec::new();
             if !sites.is_empty() {
                 // Defer until page walk has populated or started backing store
-                if !resolver.fill_on_miss() {
+                if resolver.stores_chunks() {
                     let spool = deferred.as_mut().ok_or_else(|| {
                         format!("bootstrap: undeferrable external value in {}", rel.rel_name)
                     })?;
@@ -415,7 +413,6 @@ async fn resolve_spooled(
         target: "walshadow::bootstrap",
         deferred = spool.records(),
         spooled_bytes = spool.spooled_bytes(),
-        page_bound = coverage.is_some_and(|c| c.page_bound),
         replaced_slots = coverage.map(|c| c.replaced.len()),
         "resolving deferred TOAST tuples from chunk store",
     );
@@ -1013,7 +1010,7 @@ fn apply_fetched(
         Err(miss) => miss,
     };
     let column =
-        fill_store_miss(miss, p, resolver, MissPolicy::bootstrap(resolver)).map_err(|detail| {
+        fill_store_miss(miss, p, resolver, MissPolicy::BootstrapOwned).map_err(|detail| {
             format!(
                 "bootstrap: relation {} column {target} value_id={} on toast relid={}: \
                  {detail}; remedy: fresher backup, or initial_load='copy'",
@@ -1120,27 +1117,9 @@ mod tests {
     use crate::decode::datum::{Datum, build};
     use crate::toast::ToastRow;
 
-    /// End-of-backup store, refuses puts
-    struct ReadOnly;
-
-    #[async_trait::async_trait]
-    impl crate::toast::ChunkStore for ReadOnly {
-        async fn fetch_many(
-            &self,
-            _: u32,
-            _: u32,
-            values: &[(u32, usize)],
-            _: u64,
-        ) -> Result<Vec<FetchedValue>, crate::toast::ChunkStoreError> {
-            // Incomplete value is absent from end-of-backup state
-            Ok(vec![FetchedValue::Mismatch { got: 7984 }; values.len()])
-        }
-    }
-
-    /// Distinguish missing data in walk-seeded store from superseded value in
-    /// read-only end-of-backup store
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_miss_is_fatal_for_a_seeded_mirror_and_superseded_for_a_read_only_store() {
+    /// Walk-seeded store missing its own chunks stops the load
+    #[test]
+    fn a_miss_is_fatal_for_a_seeded_mirror() {
         use crate::toast::MemChunkStore;
 
         let ptr = crate::decode::datum::ToastPointer {
@@ -1170,29 +1149,6 @@ mod tests {
                 .toast_fetch_miss
                 .load(Ordering::Relaxed),
             1
-        );
-
-        // Missing read-only value is superseded at end-of-backup state
-        let stats = Arc::new(EmitterStats::default());
-        let read_only = ToastResolver::with_store(Arc::new(ReadOnly), stats.clone());
-        assert!(!read_only.stores_chunks() && !read_only.fill_on_miss());
-        let fetched = read_only
-            .fetch_value(0, 16390, 16402, u64::MAX, 9100)
-            .await
-            .unwrap();
-        assert_eq!(fetched, short);
-        let (column, retained) = apply_fetched(fetched, &ptr, &rel, "body", &read_only)
-            .expect("a read-only backend fills instead of failing the load");
-        assert_eq!(column, Datum::Null);
-        assert_eq!(retained, 0);
-        assert_eq!(
-            stats.toast_values_filled_superseded.load(Ordering::Relaxed),
-            1
-        );
-        assert_eq!(
-            stats.toast_fetch_miss.load(Ordering::Relaxed),
-            0,
-            "not counted as a miss: it is the expected answer, not a fault",
         );
     }
     use crate::backfill::spool::DEFERRED_SPOOL_MEM_MAX;
@@ -1659,8 +1615,8 @@ mod tests {
             .unwrap();
         drop(tup_tx);
         let stats = Arc::new(EmitterStats::default());
-        let resolver =
-            ToastResolver::with_store(Arc::new(ReadOnly), stats.clone()).with_put_batch_rows(1);
+        let resolver = ToastResolver::with_store(Arc::new(crate::toast::EmptyStore), stats.clone())
+            .with_put_batch_rows(1);
         let outcome = drain(
             tup_rx,
             catalog,
@@ -2122,11 +2078,9 @@ mod tests {
             7,
         );
         let replaced = || WindowCoverage {
-            page_bound: true,
             replaced: [slot].into_iter().collect(),
         };
         let unreplaced = || WindowCoverage {
-            page_bound: true,
             replaced: HashSet::default(),
         };
         enum Want {
@@ -2685,11 +2639,11 @@ mod tests {
         use crate::emit::pipeline::tail::OwnedTail;
         use crate::emitter_config::EmitterConfig;
         use crate::mapping::InitialLoadMode;
-        use crate::toast::{ChunkStore, ChunkStoreError};
+        use crate::toast::{ChunkStoreError, FetchOnly};
 
         struct FailPrefetch(AtomicU64);
         #[async_trait::async_trait]
-        impl ChunkStore for FailPrefetch {
+        impl FetchOnly for FailPrefetch {
             async fn fetch_many(
                 &self,
                 _: u32,
@@ -2699,7 +2653,9 @@ mod tests {
             ) -> Result<Vec<FetchedValue>, ChunkStoreError> {
                 tokio::time::advance(std::time::Duration::from_secs(31)).await;
                 if self.0.fetch_add(1, Ordering::Relaxed) == 1 {
-                    return Err(ChunkStoreError::Shadow("injected prefetch failure".into()));
+                    return Err(ChunkStoreError::Clickhouse(
+                        "injected prefetch failure".into(),
+                    ));
                 }
                 Ok(values
                     .iter()
@@ -2804,7 +2760,7 @@ mod tests {
     async fn deferred_replay_isolates_database_value_ids() {
         use crate::toast::ChunkStore;
 
-        let mut stores = Vec::new();
+        let store = Arc::new(MemChunkStore::new());
         let mut batch = ReplayBatch {
             tables: Vec::new(),
             rows: Vec::new(),
@@ -2812,11 +2768,9 @@ mod tests {
             resident: 0,
         };
         for (db_oid, body) in [(1, b"first"), (2, b"other")] {
-            let store = Arc::new(MemChunkStore::new());
             let mut toast = (*toast_rel(16500)).clone();
             toast.rfn.db_node = db_oid;
             store.put(&[chunk_row(&toast, 1, body)]).await.unwrap();
-            stores.push((db_oid, store as Arc<dyn ChunkStore>));
             let mut tuple = bytea_toast_tuple(16400, 16500, 1);
             tuple.rfn.db_node = db_oid;
             let route = RouteSnapshot::freeze(
@@ -2837,8 +2791,7 @@ mod tests {
                 replay_covered: false,
             });
         }
-        let resolver = ToastResolver::with_store(stores[0].1.clone(), Arc::default())
-            .with_database_stores(stores);
+        let resolver = ToastResolver::with_store(store, Arc::default());
         resolve_batch(&mut batch, &resolver, &EmitterStats::default(), None)
             .await
             .unwrap();
@@ -3056,7 +3009,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let referrer = bytea_toast_tuple(16400, 16500, 1);
         let coverage = WindowCoverage {
-            page_bound: false,
             replaced: [(referrer.rfn, referrer.blkno, referrer.offnum)]
                 .into_iter()
                 .collect(),

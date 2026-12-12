@@ -5,13 +5,12 @@
 //! * `Special` rmgr → ToShadow (recovery plumbing shadow needs verbatim)
 //! * `Catalog` → ToShadow
 //! * `User` → ToDecoder (XLOG_NOOP placeholder on shadow; original bytes
-//!   feed the heap decoder), or ToBoth for a relation in `shadow_rels`
+//!   feed the heap decoder)
 //! * `Empty` → reclassify via `main_data::relation_for_empty` against
 //!   `CatalogTracker`. Unrecognised → ToShadow: correctness over bytes,
 //!   wrongly suppressing a catalog record breaks shadow.
 
 use std::collections::VecDeque;
-use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use walrus::pg::walparser::{
@@ -32,11 +31,8 @@ use crate::filter::classify::{Class, XLOG_FPI, XLOG_FPI_FOR_HINT, classify};
 use crate::filter::dirty_tree::{DirtyState, DirtyTree};
 use crate::filter::header_walk;
 use crate::filter::main_data;
-use crate::filter::shadow_relations::ShadowRelations;
 use crate::record::{AffectedOid, BoundaryInfo, BoundaryKind, Route, rmgr_label};
 use crate::schema::FIRST_NORMAL_OBJECT_ID;
-use crate::toast::horizon_pin::HorizonPin;
-use crate::toast::xid_ceiling::{XidCeiling, follows};
 use foldhash::{HashMap, HashSet, HashSetExt};
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -56,7 +52,7 @@ pub struct FilterStats {
 impl FilterStats {
     pub fn record(&mut self, class: Class, route: Route, bytes: u64) {
         match route {
-            Route::ToShadow | Route::ToBoth => {
+            Route::ToShadow => {
                 self.kept += 1;
                 self.kept_bytes += bytes;
                 match class {
@@ -198,12 +194,6 @@ pub struct Filter {
     /// Continue routing WAL and tracking catalog files for all databases
     targets: Vec<u32>,
     creating_dbs: HashMap<u32, u32>,
-    shadow_rels: Option<ShadowRelations>,
-    /// Xid ceilings the shadow TOAST store reads. Absent for offline
-    /// filters, which serve no reads
-    xid_ceiling: Option<Arc<XidCeiling>>,
-    /// Source xmin held for shadow TOAST reads, absent when not pinning
-    horizon_pin: Option<HorizonPin>,
     skip_stats: Option<Arc<DecoderStats>>,
     header_routing: bool,
 }
@@ -220,9 +210,6 @@ impl Filter {
             smgr_markers: Arc::new(Mutex::new(SmgrMarkers::default())),
             targets: Vec::new(),
             creating_dbs: HashMap::default(),
-            shadow_rels: None,
-            xid_ceiling: None,
-            horizon_pin: None,
             skip_stats: None,
             header_routing: false,
         }
@@ -266,20 +253,6 @@ impl Filter {
         self.header_routing = true;
     }
 
-    /// Feed xid ceilings for shadow TOAST generation checks
-    pub fn set_xid_ceiling(&mut self, ceiling: Arc<XidCeiling>) {
-        self.xid_ceiling = Some(ceiling);
-    }
-
-    /// Sample running xacts into source horizon pin
-    pub fn set_horizon_pin(&mut self, pin: HorizonPin) {
-        self.horizon_pin = Some(pin);
-    }
-
-    pub fn horizon_pin_mut(&mut self) -> Option<&mut HorizonPin> {
-        self.horizon_pin.as_mut()
-    }
-
     /// Scope descriptor-capture input to the followed database. Live
     /// streams set this before the first record
     pub fn set_target_db(&mut self, db_oid: u32) {
@@ -289,48 +262,6 @@ impl Filter {
     /// [`set_target_db`](Self::set_target_db) for a multi-database stream
     pub fn set_target_dbs(&mut self, db_oids: impl IntoIterator<Item = u32>) {
         self.targets = db_oids.into_iter().collect();
-    }
-
-    /// Route `rels` and relations created at or after `from_lsn` to both paths
-    ///
-    /// `rels` lists files shadow already holds at `from_lsn`
-    pub fn keep_user_rels(&mut self, rels: HashSet<RelFileNode>, from_lsn: u64) {
-        self.shadow_rels = Some(ShadowRelations::new(rels, from_lsn));
-    }
-
-    /// Relations routed to shadow as well as decoder, `None` when off
-    pub fn shadow_rels(&self) -> Option<&ShadowRelations> {
-        self.shadow_rels.as_ref()
-    }
-
-    fn keeps_user_rel(&self, rel: RelFileNode, lsn: u64) -> bool {
-        self.shadow_rels.as_ref().is_some_and(|s| s.keeps(rel, lsn))
-    }
-
-    fn user_rel_to_shadow(&self, record: &XLogRecord, lsn: u64) -> bool {
-        record
-            .blocks
-            .iter()
-            .any(|b| self.keeps_user_rel(b.header.location.rel, lsn))
-    }
-
-    pub async fn persist_shadow_rels(&mut self, dir: &Path) -> anyhow::Result<()> {
-        if let Some(rels) = &mut self.shadow_rels {
-            rels.persist(dir).await?;
-        }
-        Ok(())
-    }
-
-    pub async fn load_shadow_rels(&mut self, dir: &Path) -> anyhow::Result<()> {
-        self.shadow_rels = Some(ShadowRelations::load(dir).await?);
-        Ok(())
-    }
-
-    pub(crate) async fn flush_shadow_rels(&mut self) -> anyhow::Result<()> {
-        if let Some(rels) = &mut self.shadow_rels {
-            rels.flush().await?;
-        }
-        Ok(())
     }
 
     /// Capture reads rotation markers through this handle
@@ -389,8 +320,6 @@ impl Filter {
                 if any_block_is_catalog(&self.tracker, &record.blocks) {
                     // tracker has filenodes the bootstrap classify rule misses
                     (Route::ToShadow, self.descriptor_touch_db(record))
-                } else if self.user_rel_to_shadow(record, source_lsn) {
-                    (Route::ToBoth, None)
                 } else {
                     (Route::ToDecoder, None)
                 }
@@ -400,8 +329,6 @@ impl Filter {
                     if self.tracker.is_catalog(rel) {
                         let opaque = self.tracker.is_opaque_catalog(rel);
                         (Route::ToShadow, (!opaque).then_some(rel.db_node))
-                    } else if self.keeps_user_rel(rel, source_lsn) {
-                        (Route::ToBoth, None)
                     } else {
                         (Route::ToDecoder, None)
                     }
@@ -418,42 +345,19 @@ impl Filter {
                 .lock()
                 .expect("smgr markers poisoned")
                 .insert(rfn, source_lsn);
-            // Ignore other databases because their values are never read
-            if let Some(rels) = &mut self.shadow_rels
-                && (self.targets.is_empty() || self.targets.contains(&rfn.db_node))
-            {
-                rels.admit(rfn, source_lsn);
-            }
         }
         // Running-xacts records provide observation points during streaming
         if record.header.resource_manager_id == RmId::Standby as u8
             && record.header.info & 0xF0 == main_data::XLOG_RUNNING_XACTS
-            && let Some(running) = main_data::parse_running_xacts(&record.main_data)
+            && let Some(next_xid) = main_data::running_xacts_next_xid(&record.main_data)
         {
-            self.observe_from_xid(running.next_xid);
-            if let Some(pin) = &mut self.horizon_pin {
-                pin.observe(source_lsn, running.next_xid, running.oldest_running_xid);
-            }
+            self.observe_from_xid(next_xid);
         }
         let xid = record.header.xact_id;
         if xid != 0
             && let Some(db) = created_database(record)
         {
             self.creating_dbs.insert(xid, db);
-        }
-        if let Some(copy) = moved_database(record)
-            && let Some(rels) = &mut self.shadow_rels
-            && (self.targets.is_empty() || self.targets.contains(&copy.db_id))
-        {
-            rels.learn_database_move(
-                copy.db_id,
-                copy.src_tablespace_id,
-                copy.tablespace_id,
-                source_lsn,
-            );
-        }
-        if let Some(ceiling) = &self.xid_ceiling {
-            ceiling.observe(source_lsn, xid);
         }
         // Subxid → top link rides the subxact's first record at
         // wal_level=logical (`XLR_BLOCK_ID_TOPLEVEL_XID`); learn before
@@ -592,7 +496,7 @@ impl Filter {
     /// block is a user relation outside `shadow_rels`. `None` asks for the
     /// full parse, as does a filter without
     /// [`enable_header_routing`](Self::enable_header_routing)
-    pub fn route_from_header(&self, bytes: &[u8], source_lsn: u64) -> Option<XLogRecord<'static>> {
+    pub fn route_from_header(&self, bytes: &[u8]) -> Option<XLogRecord<'static>> {
         if !self.header_routing {
             return None;
         }
@@ -614,9 +518,7 @@ impl Filter {
         let mut blocks = 0;
         let record = header_walk::walk(header, bytes, |rel| {
             blocks += 1;
-            rel.rel_node != 0
-                && !self.tracker.is_catalog(rel)
-                && !self.keeps_user_rel(rel, source_lsn)
+            rel.rel_node != 0 && !self.tracker.is_catalog(rel)
         })?;
         (blocks > 0).then_some(record)
     }
@@ -624,11 +526,8 @@ impl Filter {
     /// [`decide_record`](Self::decide_record) for a
     /// [`route_from_header`](Self::route_from_header) record. Returns its
     /// `defer_catalog_decode`
-    pub fn decide_from_header(&mut self, record: &XLogRecord, source_lsn: u64) -> bool {
+    pub fn decide_from_header(&mut self, record: &XLogRecord) -> bool {
         let xid = record.header.xact_id;
-        if let Some(ceiling) = &self.xid_ceiling {
-            ceiling.observe(source_lsn, xid);
-        }
         self.dirty.link(xid, record.toplevel_xid);
         self.stats.record(
             Class::User,
@@ -976,15 +875,9 @@ fn created_database(record: &XLogRecord) -> Option<u32> {
     Some(u32::from_le_bytes(db.try_into().ok()?))
 }
 
-/// `ALTER DATABASE SET TABLESPACE` copy, a database copied onto itself
-fn moved_database(record: &XLogRecord) -> Option<main_data::DbaseFileCopy> {
-    if record.header.resource_manager_id != RmId::Dbase as u8
-        || record.header.info & 0xF0 != main_data::XLOG_DBASE_CREATE_FILE_COPY
-    {
-        return None;
-    }
-    let copy = main_data::parse_xl_dbase_create_file_copy(&record.main_data)?;
-    (copy.src_db_id == copy.db_id).then_some(copy)
+/// True when `a` is later than `b` in xid order, PG `TransactionIdFollows`
+fn follows(a: u32, b: u32) -> bool {
+    (a.wrapping_sub(b) as i32) > 0
 }
 
 fn is_index_rmgr(rm: u8) -> bool {
@@ -1066,154 +959,10 @@ mod tests {
         f
     }
 
-    /// Shadow receives chunk WAL while decoder emits row
-    #[test]
-    fn user_records_reach_both_sides_under_shadow_toast() {
-        let mut f = target_filter();
-        let user = rec(RmId::Heap, &[(TARGET_DB, 16500)]);
-        assert_eq!(f.decide(&user), Route::ToDecoder, "off by default");
-        assert!(f.shadow_rels().is_none());
-
-        f.keep_user_rels([test_rfn(TARGET_DB, 16500)].into_iter().collect(), 0);
-        assert_eq!(f.decide(&user), Route::ToBoth);
-        // Listed relations only, keyed by database
-        assert_eq!(
-            f.decide(&rec(RmId::Heap, &[(TARGET_DB, 16501)])),
-            Route::ToDecoder
-        );
-        assert_eq!(f.decide(&rec(RmId::Heap, &[(6, 16500)])), Route::ToDecoder);
-
-        // Preserve existing route for catalog and special records
-        assert_eq!(
-            f.decide(&rec(RmId::Heap, &[(TARGET_DB, 1259)])),
-            Route::ToShadow
-        );
-        assert_eq!(f.decide(&rec(RmId::Clog, &[])), Route::ToShadow);
-    }
-
-    /// Admit main-fork relations created while shadow is replaying WAL
-    #[test]
-    fn smgr_create_admits_relation_for_shadow() {
-        let heap = |db, rel| rec(RmId::Heap, &[(db, rel)]);
-        let mut f = target_filter();
-        f.keep_user_rels(HashSet::default(), 10);
-        assert_eq!(f.decide(&heap(TARGET_DB, 24000)), Route::ToDecoder);
-        f.decide_record(&smgr_create(TARGET_DB, 24000, 0), 10, 0xD116)
-            .unwrap();
-        assert_eq!(
-            f.decide_record(&heap(TARGET_DB, 24000), 10, 0xD116)
-                .unwrap()
-                .route,
-            Route::ToBoth
-        );
-
-        // Created before shadow's recovery started: shadow has no file
-        f.decide_record(&smgr_create(TARGET_DB, 23999, 0), 9, 0xD116)
-            .unwrap();
-        assert_eq!(f.decide(&heap(TARGET_DB, 23999)), Route::ToDecoder);
-
-        // Init fork is not main storage
-        f.decide_record(&smgr_create(TARGET_DB, 24001, 1), 11, 0xD116)
-            .unwrap();
-        assert_eq!(f.decide(&heap(TARGET_DB, 24001)), Route::ToDecoder);
-
-        // Foreign database serves no value read
-        f.decide_record(&smgr_create(FOREIGN_DB, 24002, 0), 12, 0xD116)
-            .unwrap();
-        assert_eq!(f.decide(&heap(FOREIGN_DB, 24002)), Route::ToDecoder);
-
-        // Offline filter has no followed database and admits every one
-        let mut offline = Filter::new();
-        offline.keep_user_rels(HashSet::default(), 0);
-        offline
-            .decide_record(&smgr_create(FOREIGN_DB, 24002, 0), 12, 0xD116)
-            .unwrap();
-        assert_eq!(
-            offline
-                .decide_record(&heap(FOREIGN_DB, 24002), 12, 0xD116)
-                .unwrap()
-                .route,
-            Route::ToBoth
-        );
-
-        // Off: creation changes nothing
-        let mut off = target_filter();
-        off.decide_record(&smgr_create(TARGET_DB, 24000, 0), 10, 0xD116)
-            .unwrap();
-        assert!(off.shadow_rels().is_none());
-        assert_eq!(off.decide(&heap(TARGET_DB, 24000)), Route::ToDecoder);
-    }
-
-    #[tokio::test]
-    async fn resume_uses_durable_routes_and_creation_lsn() {
-        let tmp = tempfile::tempdir().unwrap();
-        let mut bootstrap = target_filter();
-        bootstrap.keep_user_rels([test_rfn(TARGET_DB, 17000)].into_iter().collect(), 100);
-        bootstrap.persist_shadow_rels(tmp.path()).await.unwrap();
-        bootstrap
-            .decide_record(&smgr_create(TARGET_DB, 24000, 0), 120, 0xD116)
-            .unwrap();
-        bootstrap.flush_shadow_rels().await.unwrap();
-
-        // SMGR redo can recreate storage for a heap omitted from backup
-        let base = tmp.path().join("base/5");
-        tokio::fs::create_dir_all(&base).await.unwrap();
-        tokio::fs::write(base.join("16456"), []).await.unwrap();
-        let mut resumed = target_filter();
-        resumed.load_shadow_rels(tmp.path()).await.unwrap();
-        for (rel, lsn, expected) in [
-            (17000, 90, Route::ToBoth),
-            (16456, 110, Route::ToDecoder),
-            (24000, 119, Route::ToDecoder),
-            (24000, 120, Route::ToBoth),
-        ] {
-            let record = rec(RmId::Heap, &[(TARGET_DB, rel)]);
-            assert_eq!(
-                resumed.decide_record(&record, lsn, 0xD116).unwrap().route,
-                expected
-            );
-        }
-        resumed
-            .decide_record(&smgr_create(TARGET_DB, 16456, 0), 99, 0xD116)
-            .unwrap();
-        assert!(
-            !resumed
-                .shadow_rels()
-                .unwrap()
-                .contains(&test_rfn(TARGET_DB, 16456))
-        );
-        resumed
-            .decide_record(&smgr_create(TARGET_DB, 25000, 0), 130, 0xD116)
-            .unwrap();
-        resumed.flush_shadow_rels().await.unwrap();
-        let mut again = target_filter();
-        again.load_shadow_rels(tmp.path()).await.unwrap();
-        assert!(
-            again
-                .shadow_rels()
-                .unwrap()
-                .contains(&test_rfn(TARGET_DB, 25000))
-        );
-    }
-
-    /// Keep `ToBoth` records unchanged so shadow receives original bytes
-    #[test]
-    fn to_both_counts_as_kept_not_dropped() {
-        let mut stats = FilterStats::default();
-        stats.record(Class::User, Route::ToBoth, 64);
-        assert_eq!((stats.kept, stats.dropped), (1, 0));
-        assert_eq!(stats.kept_bytes, 64);
-        assert_eq!(stats.kept_user, 1);
-
-        let mut dropped = FilterStats::default();
-        dropped.record(Class::User, Route::ToDecoder, 64);
-        assert_eq!((dropped.kept, dropped.dropped), (0, 1));
-    }
-
     /// A record with no block refs whose relation resolves to a user relation
     /// takes the same route as one that names it in a block
     #[test]
-    fn empty_class_user_relation_follows_the_setting() {
+    fn empty_class_user_relation_routes_to_decoder() {
         let mut f = target_filter();
         let mut r = rec(RmId::Btree, &[]);
         r.header.info = main_data::XLOG_BTREE_REUSE_PAGE;
@@ -1226,8 +975,6 @@ mod tests {
         md.push(0);
         r.main_data = md.into();
         assert_eq!(f.decide(&r), Route::ToDecoder);
-        f.keep_user_rels([test_rfn(TARGET_DB, 16500)].into_iter().collect(), 0);
-        assert_eq!(f.decide(&r), Route::ToBoth);
     }
 
     fn rec(rm: RmId, rels: &[(u32, u32)]) -> XLogRecord<'static> {
@@ -1739,16 +1486,6 @@ mod tests {
         r.header.info = main_data::XLOG_RUNNING_XACTS;
         r.main_data = std::borrow::Cow::Owned(md);
         r
-    }
-
-    #[test]
-    fn running_xacts_feed_horizon_pin() {
-        let mut f = target_filter();
-        f.set_horizon_pin(HorizonPin::seed(900, 500, None, None));
-        let mut r = running_xacts_rec(800);
-        r.main_data.to_mut()[16..20].copy_from_slice(&650u32.to_le_bytes());
-        f.decide_record(&r, 10, 0xD116).unwrap();
-        assert_eq!(f.horizon_pin_mut().unwrap().advance(10), 650);
     }
 
     /// Build an in-place pg_class statistics write
@@ -2647,31 +2384,6 @@ mod tests {
         assert_eq!(b.tree_first_touch, 140);
     }
 
-    /// Moved relations keep their filenode under the new tablespace
-    #[test]
-    fn database_move_retargets_shadow_relations() {
-        let mut f = target_filter();
-        f.keep_user_rels([test_rfn(TARGET_DB, 16500)].into_iter().collect(), 50);
-        let moved = |spc_node| {
-            let mut r = rec(RmId::Heap, &[(TARGET_DB, 16500)]);
-            r.blocks[0].header.location.rel.spc_node = spc_node;
-            r
-        };
-        f.decide_record(&dbase_move(TARGET_DB, 1663, 16385), 100, 0xD116)
-            .unwrap();
-        f.decide_record(&dbase_move(FOREIGN_DB, 1663, 16386), 100, 0xD116)
-            .unwrap();
-        let route = |f: &mut Filter, spc_node, lsn| {
-            f.decide_record(&moved(spc_node), lsn, 0xD116)
-                .unwrap()
-                .route
-        };
-        assert_eq!(route(&mut f, 16385, 90), Route::ToDecoder);
-        assert_eq!(route(&mut f, 16385, 110), Route::ToBoth);
-        assert_eq!(route(&mut f, 1663, 110), Route::ToBoth, "move can abort");
-        assert_eq!(route(&mut f, 16386, 110), Route::ToDecoder);
-    }
-
     #[test]
     fn foreign_database_move_or_create_is_no_target_dirt() {
         let mut f = target_filter();
@@ -2805,16 +2517,6 @@ mod tests {
         assert_eq!(m.get(rfn(2)), Some(30));
     }
 
-    #[tokio::test]
-    async fn persisting_without_shadow_rels_writes_nothing() {
-        let tmp = tempfile::tempdir().unwrap();
-        target_filter()
-            .persist_shadow_rels(tmp.path())
-            .await
-            .unwrap();
-        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
-    }
-
     #[test]
     fn skip_attribution_takes_the_full_parse() {
         let mut bytes = vec![0; walrus::pg::walparser::X_LOG_RECORD_HEADER_SIZE];
@@ -2827,14 +2529,14 @@ mod tests {
         bytes[..4].copy_from_slice(&len.to_le_bytes());
         let mut f = target_filter();
         f.enable_header_routing();
-        let routed = f.route_from_header(&bytes, 0).unwrap();
-        // No toast xid ceiling to feed, clean xid defers nothing
-        assert!(!f.decide_from_header(&routed, 0));
+        let routed = f.route_from_header(&bytes).unwrap();
+        // Clean xid defers nothing
+        assert!(!f.decide_from_header(&routed));
         let stats = Arc::new(DecoderStats::default());
         stats
             .attribute_skips
             .store(true, std::sync::atomic::Ordering::Relaxed);
         f.set_skip_stats(stats);
-        assert!(f.route_from_header(&bytes, 0).is_none());
+        assert!(f.route_from_header(&bytes).is_none());
     }
 }

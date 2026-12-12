@@ -2508,7 +2508,7 @@ async fn prefetch_store_values(
     bound: u64,
 ) -> std::result::Result<HashMap<(u32, u32), CachedValue>, XactBufferError> {
     let mut cache = HashMap::new();
-    if resolver.fill_on_miss() {
+    if !resolver.stores_chunks() {
         return Ok(cache);
     }
     let mut wanted: HashMap<u32, HashMap<u32, (ToastPointer, u32)>> = HashMap::new();
@@ -2544,7 +2544,7 @@ async fn prefetch_store_values(
             .fetch_values(db_oid, toast_relid, &batch, bound)
             .await
             .map_err(|e| XactBufferError::Detoast(format!("toast store fetch: {e}")))?
-            .expect("store checked via fill_on_miss");
+            .expect("store checked via stores_chunks");
         for ((p, uses), fetched) in ptrs.iter().zip(got) {
             let cached = match StoreMiss::split(Some(fetched)) {
                 Ok(stored) => Ok(finish_value(p, stored)?),
@@ -2578,19 +2578,6 @@ pub(crate) enum MissPolicy {
     /// Walk-seeded store must contain chunks written during this pass, so a
     /// miss is a gap
     BootstrapOwned,
-    /// Read-only store holds state at end of backup: missing value was
-    /// removed after copied row and a later row version supersedes it
-    BootstrapReadOnly,
-}
-
-impl MissPolicy {
-    pub(crate) fn bootstrap(resolver: &ToastResolver) -> Self {
-        if resolver.reads_own_chunks() {
-            Self::BootstrapOwned
-        } else {
-            Self::BootstrapReadOnly
-        }
-    }
 }
 
 /// Store fetch outcome without assembled bytes
@@ -2603,8 +2590,6 @@ pub(crate) enum StoreMiss {
     Mismatch {
         got: usize,
     },
-    /// Value id now holds a later generation, original is unreadable
-    Generation,
 }
 
 impl StoreMiss {
@@ -2615,7 +2600,6 @@ impl StoreMiss {
             Some(FetchedValue::Assembled(stored)) => Ok(stored),
             Some(FetchedValue::Missing) => Err(Self::Missing),
             Some(FetchedValue::Mismatch { got }) => Err(Self::Mismatch { got }),
-            Some(FetchedValue::Generation) => Err(Self::Generation),
         }
     }
 }
@@ -2630,11 +2614,8 @@ pub(crate) fn fill_store_miss(
 ) -> std::result::Result<Datum, String> {
     match (miss, policy) {
         (StoreMiss::NoStore, _) => resolver.note_filled_default(),
-        (StoreMiss::Generation, _) => resolver.note_filled_generation(),
         (StoreMiss::Mismatch { .. }, MissPolicy::Streaming) => resolver.note_filled_mismatch(),
-        (StoreMiss::Missing, MissPolicy::Streaming) | (_, MissPolicy::BootstrapReadOnly) => {
-            resolver.note_filled_superseded()
-        }
+        (StoreMiss::Missing, MissPolicy::Streaming) => resolver.note_filled_superseded(),
         (StoreMiss::Missing, MissPolicy::BootstrapOwned) => {
             resolver.note_fetch_miss();
             return Err("has no chunks in the store".into());
@@ -2683,7 +2664,7 @@ impl ValueResolution<'_> {
             // Disabled mode: surface the unresolvable value as
             // NULL/default downstream (`append_default`), counted,
             // never an error.
-            Reassembled::Missing { .. } if self.resolver.fill_on_miss() => {
+            Reassembled::Missing { .. } if !self.resolver.stores_chunks() => {
                 self.resolver.note_filled_default();
                 Ok(Datum::Null)
             }
@@ -2711,7 +2692,7 @@ impl ValueResolution<'_> {
     /// stored size
     fn resolve_store(&mut self, p: &ToastPointer) -> std::result::Result<Datum, XactBufferError> {
         let key = (p.va_toastrelid, p.va_valueid);
-        let cached = if self.resolver.fill_on_miss() {
+        let cached = if !self.resolver.stores_chunks() {
             Err(StoreMiss::NoStore)
         } else {
             let Entry::Occupied(mut entry) = self.cache.entry(key) else {
@@ -2980,7 +2961,7 @@ impl BufferingDecoderSink {
                 return;
             };
             if rm == RmId::Heap as u8 && op == XLOG_HEAP_TRUNCATE
-                || !matches!(record.route, Route::ToDecoder | Route::ToBoth)
+                || record.route != Route::ToDecoder
                 || record.defer_catalog_decode
             {
                 return;
@@ -3418,7 +3399,7 @@ impl RecordSink for BufferingDecoderSink {
         let header = &record.parsed.header;
         let rm = header.resource_manager_id;
         let op = header.info & XLOG_HEAP_OPMASK;
-        let routed = matches!(record.route, Route::ToDecoder | Route::ToBoth);
+        let routed = record.route == Route::ToDecoder;
         if rm == RmId::Heap as u8 {
             // TRUNCATE rides Route::ToShadow (shadow replays it) but still
             // fans out per-relid HeapOp::Truncate for CH. LOCK and CONFIRM
@@ -4743,13 +4724,11 @@ mod tests {
             StoreMiss::NoStore,
             StoreMiss::Missing,
             StoreMiss::Mismatch { got: 3 },
-            StoreMiss::Generation,
         ];
-        // Columns: default, superseded, mismatch, generation, fetch_miss
+        // Columns: default, superseded, mismatch, fetch_miss
         let cases = [
-            (MissPolicy::Streaming, [1, 1, 1, 1, 0]),
-            (MissPolicy::BootstrapReadOnly, [1, 2, 0, 1, 0]),
-            (MissPolicy::BootstrapOwned, [1, 0, 0, 1, 2]),
+            (MissPolicy::Streaming, [1, 1, 1, 0]),
+            (MissPolicy::BootstrapOwned, [1, 0, 0, 2]),
         ];
         for (policy, want) in cases {
             let stats = Arc::new(crate::emit::stats::EmitterStats::default());
@@ -4765,7 +4744,6 @@ mod tests {
                 stats.toast_values_filled_default.load(Relaxed),
                 stats.toast_values_filled_superseded.load(Relaxed),
                 stats.toast_values_filled_mismatch.load(Relaxed),
-                stats.toast_values_filled_generation.load(Relaxed),
                 stats.toast_fetch_miss.load(Relaxed),
             ];
             assert_eq!(counts, want, "{policy:?}");
@@ -6351,6 +6329,33 @@ mod tests {
             .map(|h| h.decoded.op)
             .collect();
         assert_eq!(ops, [HeapOp::Truncate, HeapOp::Insert]);
+        drain.finish().await.unwrap();
+    }
+
+    /// No store, no tombstone rows
+    #[tokio::test(flavor = "current_thread")]
+    async fn drain_without_store_drops_tombstones() {
+        let tmp = tempdir().unwrap();
+        let mut b = XactBuffer::new(cfg(tmp.path().to_path_buf())).unwrap();
+        let delete = crate::xact::spill::ToastDelete {
+            db_oid: 0,
+            toast_relid: 16400,
+            blkno: 7,
+            offnum: 3,
+            source_lsn: 100,
+        };
+        b.on_toast_delete(delete, 9).await.unwrap();
+        b.on_heap(heap_with_value(9, 110, 16)).await.unwrap();
+        let mut drain = b
+            .drain_committed(StashResolved::nothing_stashed(9), 0, 0x1000, &[], false)
+            .await
+            .unwrap();
+        let batch = drain
+            .next_batch(usize::MAX, usize::MAX, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(batch.is_final && batch.new_rows.is_empty());
         drain.finish().await.unwrap();
     }
 
