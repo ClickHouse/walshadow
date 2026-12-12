@@ -46,7 +46,7 @@ jobs:
         run: echo "version=$(rustc --version | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
 
       - name: Install cargo-llvm-cov + cargo-nextest
-        uses: taiki-e/install-action@18101caa61cb89118e2ee749786f33c6d1f8a8cb # v2
+        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2
         with:
           tool: cargo-llvm-cov,cargo-nextest
 
@@ -120,7 +120,7 @@ jobs:
       # nextest runs one process per test and schedules across test
       # binaries; `cargo test` runs binaries one at a time.
       - name: Install cargo-llvm-cov + cargo-nextest
-        uses: taiki-e/install-action@18101caa61cb89118e2ee749786f33c6d1f8a8cb # v2
+        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2
         with:
           tool: cargo-llvm-cov,cargo-nextest
 
@@ -438,7 +438,7 @@ jobs:
         run: cargo doc --no-deps --lib --bins
 
       - name: Install cargo-deny
-        uses: taiki-e/install-action@18101caa61cb89118e2ee749786f33c6d1f8a8cb # v2
+        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2
         with:
           tool: cargo-deny
 
