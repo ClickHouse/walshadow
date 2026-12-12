@@ -151,7 +151,7 @@ pub fn compute_crc(record_bytes: &[u8]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use walrus::pg::walparser::{XLP_PAGE_MAGIC_PG15, parse_record_from_bytes};
+    use walrus::pg::walparser::parse_record_from_bytes;
 
     fn header_le(xl_tot_len: u32, xl_xid: u32, xl_prev: u64, info: u8, rmid: u8) -> Vec<u8> {
         let mut v = Vec::with_capacity(X_LOG_RECORD_HEADER_SIZE);
@@ -184,7 +184,7 @@ mod tests {
         );
         assert_eq!(bytes[16], XLOG_NOOP);
         assert_eq!(bytes[17], RmId::Xlog as u8);
-        let parsed = parse_record_from_bytes(&bytes, XLP_PAGE_MAGIC_PG15).unwrap();
+        let parsed = parse_record_from_bytes(&bytes).unwrap();
         assert_eq!(parsed.header.info, XLOG_NOOP);
         assert_eq!(parsed.header.total_record_length, bytes.len() as u32);
         assert_eq!(parsed.blocks.len(), 0);
@@ -196,7 +196,7 @@ mod tests {
         // body_len > 257 forces the LONG marker
         let mut bytes = build_record(1000, 0x42);
         noop_replace(&mut bytes).unwrap();
-        let parsed = parse_record_from_bytes(&bytes, XLP_PAGE_MAGIC_PG15).unwrap();
+        let parsed = parse_record_from_bytes(&bytes).unwrap();
         assert_eq!(parsed.header.info, XLOG_NOOP);
         assert_eq!(parsed.main_data_len as usize, 1000 - MIN_LONG_BODY);
     }
@@ -271,7 +271,7 @@ mod tests {
             assert!(is_tablespace_create(bytes[17], bytes[16]));
             assert!(blank_tablespace_path(&mut bytes));
             assert_eq!(bytes.len(), len);
-            let parsed = parse_record_from_bytes(&bytes, XLP_PAGE_MAGIC_PG15).unwrap();
+            let parsed = parse_record_from_bytes(&bytes).unwrap();
             assert_eq!(parsed.header.crc32_hash, compute_crc(&bytes));
             assert_eq!(&parsed.main_data[..4], &16385u32.to_le_bytes());
             assert!(parsed.main_data[4..].iter().all(|b| *b == 0));
@@ -312,7 +312,7 @@ mod tests {
         }
         let crc = compute_crc(&bytes);
         bytes[CRC_OFFSET..CRC_OFFSET + 4].copy_from_slice(&crc.to_le_bytes());
-        let parsed = parse_record_from_bytes(&bytes, XLP_PAGE_MAGIC_PG15).unwrap();
+        let parsed = parse_record_from_bytes(&bytes).unwrap();
         assert_eq!(parsed.header.crc32_hash, crc);
     }
 }

@@ -3560,7 +3560,7 @@ fn decode_image_insert(
         ));
     };
     let block = rec.blocks.first().expect("image checked by caller");
-    let page = crate::decode::fpi::restore_block_image(block, raw.page_magic)
+    let page = crate::decode::fpi::restore_block_image(block)
         .map_err(|e| XactBufferError::Detoast(format!("stashed FPI restore: {e}")))?;
     let Some(tuple) = crate::decode::page::page_tuple_bytes(&page, offnum) else {
         return Err(XactBufferError::Detoast(format!(

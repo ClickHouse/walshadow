@@ -112,10 +112,10 @@ async fn header_only_path_matches_full_parse() {
         while let Some(completed) = walker.try_next() {
             let completed = completed.unwrap();
             let bytes = completed.logical_bytes(walker.buffer());
-            let full = parse_record_from_bytes(bytes, completed.page_magic).unwrap();
+            let full = parse_record_from_bytes(bytes).unwrap();
             let mut rels = Vec::new();
             let header = read_xlog_record_header(&mut &*bytes).unwrap();
-            let walked = header_walk::walk(header, bytes, completed.page_magic, |rel| {
+            let walked = header_walk::walk(header, bytes, |rel| {
                 rels.push(rel);
                 true
             })

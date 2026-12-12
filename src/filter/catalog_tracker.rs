@@ -206,9 +206,8 @@ impl CatalogTracker {
         self.nodes.extend(moved);
     }
 
-    /// Observe catalog database and decoded user relation OID when present.
-    /// `page_magic` reads full-page images
-    pub fn observe(&mut self, record: &XLogRecord, page_magic: u16) -> Observation {
+    /// Observe catalog database and decoded user relation OID when present
+    pub fn observe(&mut self, record: &XLogRecord) -> Observation {
         let rm = record.header.resource_manager_id;
         let info_high = record.header.info & 0xF0;
 
@@ -244,14 +243,14 @@ impl CatalogTracker {
             return Observation::default();
         }
 
-        self.learn_imaged_pages(record, page_magic);
+        self.learn_imaged_pages(record);
         let heap_new_tuple = rm == RmId::Heap as u8 && info_carries_new_tuple_heap(info_high);
         let heap2_new_tuple = rm == RmId::Heap2 as u8 && info_carries_new_tuple_heap2(info_high);
         if heap_new_tuple || heap2_new_tuple {
-            return self.harvest_pg_class_blocks(record, page_magic);
+            return self.harvest_pg_class_blocks(record);
         }
         if rm == RmId::Heap as u8 && info_is_inplace(info_high) {
-            self.learn_inplace(record, page_magic);
+            self.learn_inplace(record);
             return Observation::default();
         }
         // DROP TABLE writes pg_class heap_delete, skipped by the
@@ -289,7 +288,7 @@ impl CatalogTracker {
     /// Decode block 0 when `record` targets pg_class. PG registers the
     /// new tuple via `XLogRegisterBufData(0, ...)`; later block refs
     /// (heap_update's block 1 old page) carry no tuple, must not decode.
-    fn harvest_pg_class_blocks(&mut self, record: &XLogRecord, page_magic: u16) -> Observation {
+    fn harvest_pg_class_blocks(&mut self, record: &XLogRecord) -> Observation {
         let Some(pg_class) = self.pg_class_block(record) else {
             return Observation::default();
         };
@@ -300,7 +299,7 @@ impl CatalogTracker {
             .and_then(|(blk, off)| self.catalog_slots.remove(&(db, rel, blk, off)));
         let mut user_oid = None;
         let mut catalog_row = None;
-        match decode_pg_class_tuple(record, 0, page_magic) {
+        match decode_pg_class_tuple(record, 0) {
             DecodeOutcome::Decoded(row) => {
                 self.pg_class_writes_decoded += 1;
                 if row.oid != 0 && row.oid < FIRST_NORMAL_OBJECT_ID && row.relfilenode != 0 {
@@ -386,7 +385,7 @@ impl CatalogTracker {
     }
 
     /// In-place update confirms which row a slot holds
-    fn learn_inplace(&mut self, record: &XLogRecord, page_magic: u16) {
+    fn learn_inplace(&mut self, record: &XLogRecord) {
         let Some(pg_class) = self.pg_class_block(record) else {
             return;
         };
@@ -394,7 +393,7 @@ impl CatalogTracker {
         let Some((blk, off)) = tuple_slots(record).new else {
             return;
         };
-        let row = match decode_pg_class_tuple(record, 0, page_magic) {
+        let row = match decode_pg_class_tuple(record, 0) {
             DecodeOutcome::Decoded(row) if row.oid != 0 && row.oid < FIRST_NORMAL_OBJECT_ID => {
                 Some((row.oid, row.relfilenode))
             }
@@ -405,7 +404,7 @@ impl CatalogTracker {
 
     /// Replace slot knowledge for every imaged pg_class page, including the
     /// transient heap a pg_class rebuild fills before relmap swaps it in
-    fn learn_imaged_pages(&mut self, record: &XLogRecord, page_magic: u16) {
+    fn learn_imaged_pages(&mut self, record: &XLogRecord) {
         for block in &record.blocks {
             let loc = block.header.location;
             let (db, rel, blk) = (loc.rel.db_node, loc.rel.rel_node, loc.block_no);
@@ -414,7 +413,7 @@ impl CatalogTracker {
             }
             self.catalog_slots
                 .retain(|&(d, r, b, _), _| (d, r, b) != (db, rel, blk));
-            let Ok(page) = restore_block_image(block, page_magic) else {
+            let Ok(page) = restore_block_image(block) else {
                 continue;
             };
             for (off, row) in page_rows(&page) {
@@ -647,13 +646,10 @@ pub(crate) fn test_relmap_record(dbid: u32, mappings: &[(u32, u32)]) -> XLogReco
 mod tests {
     use super::*;
     use walrus::pg::walparser::{
-        BlockLocation, RelFileNode, XLP_PAGE_MAGIC_PG15, XLogRecordBlock, XLogRecordBlockHeader,
-        XLogRecordHeader,
+        BlockLocation, RelFileNode, XLogRecordBlock, XLogRecordBlockHeader, XLogRecordHeader,
     };
 
     use super::test_relmap_record as relmap_record;
-
-    const MAGIC: u16 = XLP_PAGE_MAGIC_PG15;
 
     fn heap_block_record(
         rm: RmId,
@@ -769,7 +765,7 @@ mod tests {
             data,
             xl_heap_update_no_compression(),
         );
-        t.observe(&rec, MAGIC);
+        t.observe(&rec);
         assert!(t.is_opaque_catalog(test_rfn(5, 40000)));
         assert!(
             !t.is_opaque_catalog(test_rfn(5, 2619)),
@@ -787,7 +783,7 @@ mod tests {
             pg_class_block_data(2619, 41000),
             xl_heap_update_no_compression(),
         );
-        t.observe(&again, MAGIC);
+        t.observe(&again);
         assert!(t.is_opaque_catalog(test_rfn(5, 41000)));
         assert!(
             !t.is_opaque_catalog(test_rfn(5, 40000)),
@@ -799,7 +795,7 @@ mod tests {
     fn relmap_update_adds_post_rewrite_filenodes() {
         let mut t = CatalogTracker::new();
         let r = relmap_record(5, &[(1259, 50000)]);
-        t.observe(&r, MAGIC);
+        t.observe(&r);
         assert!(t.is_catalog(test_rfn(5, 50000)));
         assert_eq!(t.relmap_updates, 1);
     }
@@ -832,12 +828,12 @@ mod tests {
         let mut t = CatalogTracker::new();
         t.add(test_rfn(5, 50000));
         t.add(test_rfn(6, 50001));
-        t.observe(&dbase_copy(5, 16385, 5, 1663), MAGIC);
+        t.observe(&dbase_copy(5, 16385, 5, 1663));
         assert!(t.is_catalog(in_tablespace(16385, test_rfn(5, 50000))));
         assert!(t.is_catalog(test_rfn(5, 50000)));
         assert!(!t.is_catalog(in_tablespace(16385, test_rfn(6, 50001))));
         // Copying a template is database creation, no move
-        t.observe(&dbase_copy(7, 16386, 5, 1663), MAGIC);
+        t.observe(&dbase_copy(7, 16386, 5, 1663));
         assert!(!t.is_catalog(in_tablespace(16386, test_rfn(5, 50000))));
         assert!(!t.is_catalog(in_tablespace(16386, test_rfn(7, 50000))));
     }
@@ -847,7 +843,7 @@ mod tests {
     #[test]
     fn user_file_in_another_tablespace_is_not_catalog() {
         let mut t = CatalogTracker::new();
-        t.observe(&relmap_record(5, &[(PG_CLASS_OID, 50000)]), MAGIC);
+        t.observe(&relmap_record(5, &[(PG_CLASS_OID, 50000)]));
         let elsewhere = in_tablespace(16385, test_rfn(5, 50000));
         assert!(t.is_catalog(test_rfn(5, 50000)));
         assert!(!t.is_catalog(elsewhere));
@@ -856,7 +852,7 @@ mod tests {
         assert!(!t.reads_image(elsewhere));
         let mut insert = heap_block_record(RmId::Heap, 0x00, 5, 50000, Vec::new());
         insert.blocks[0].header.location.rel = elsewhere;
-        let obs = t.observe(&insert, MAGIC);
+        let obs = t.observe(&insert);
         assert!(!obs.catalog_write, "user heap insert is no pg_class write");
         assert_eq!(t.pg_class_writes_undecoded + t.pg_class_writes_decoded, 0);
     }
@@ -866,7 +862,7 @@ mod tests {
         let mut t = CatalogTracker::new();
         // pg_database (oid 1262) in shared/global (dbid 0)
         let r = relmap_record(0, &[(1262, 60000)]);
-        t.observe(&r, MAGIC);
+        t.observe(&r);
         assert!(t.is_catalog(test_rfn(0, 60000)));
         // Same number in a database is another relation's file
         assert!(!t.is_catalog(test_rfn(99, 60000)));
@@ -876,7 +872,7 @@ mod tests {
     fn relmap_for_pg_class_updates_pg_class_filenode() {
         let mut t = CatalogTracker::new();
         let r = relmap_record(5, &[(1259, 50000), (1247, 60000)]);
-        t.observe(&r, MAGIC);
+        t.observe(&r);
         assert_eq!(t.pg_class_filenode.get(&5), Some(&50000));
     }
 
@@ -886,7 +882,7 @@ mod tests {
         // VACUUM FULL pg_namespace (oid 2615) -> fresh relfilenode
         let data = pg_class_block_data(2615, 30000);
         let rec = heap_block_record(RmId::Heap, 0x00, 5, 1259, data); // XLOG_HEAP_INSERT
-        t.observe(&rec, MAGIC);
+        t.observe(&rec);
         assert!(t.is_catalog(test_rfn(5, 30000)));
         assert_eq!(t.pg_class_writes_decoded, 1);
         assert_eq!(t.pg_class_writes_undecoded, 0);
@@ -907,7 +903,7 @@ mod tests {
             data,
             xl_heap_update_no_compression(),
         );
-        t.observe(&rec, MAGIC);
+        t.observe(&rec);
         assert!(t.is_catalog(test_rfn(5, 40000)));
         assert_eq!(t.pg_class_writes_decoded, 1);
         assert_eq!(t.pg_class_writes_oid_in_prefix, 0);
@@ -923,7 +919,7 @@ mod tests {
         let mut md = xl_heap_update_no_compression();
         md[7] = 0x20; // XLH_UPDATE_PREFIX_FROM_OLD
         let rec = heap_block_record_with_main(RmId::Heap, 0x20, 5, 1259, data, md);
-        t.observe(&rec, MAGIC);
+        t.observe(&rec);
         assert_eq!(t.pg_class_writes_oid_in_prefix, 1);
         assert_eq!(t.pg_class_writes_undecoded, 0);
         assert_eq!(t.pg_class_writes_decoded, 0);
@@ -936,7 +932,7 @@ mod tests {
         // CREATE TABLE: pg_class INSERT with oid >= 16384, must not add
         let data = pg_class_block_data(50000, 50001);
         let rec = heap_block_record(RmId::Heap, 0x00, 5, 1259, data);
-        t.observe(&rec, MAGIC);
+        t.observe(&rec);
         assert!(!t.is_catalog(test_rfn(5, 50001)));
         assert_eq!(t.pg_class_writes_decoded, 1); // decoded, filtered by oid range
     }
@@ -945,7 +941,7 @@ mod tests {
     fn pg_class_truncated_block_data_increments_undecoded() {
         let mut t = CatalogTracker::new();
         let rec = heap_block_record(RmId::Heap, 0x00, 5, 1259, vec![]);
-        t.observe(&rec, MAGIC);
+        t.observe(&rec);
         assert_eq!(t.pg_class_writes_undecoded, 1);
         assert_eq!(t.pg_class_writes_decoded, 0);
     }
@@ -957,7 +953,7 @@ mod tests {
         // xl_heap_header + tuple, must skip
         let data = pg_class_block_data(2608, 40000);
         let rec = heap_block_record(RmId::Heap, 0x30, 5, 1259, data);
-        t.observe(&rec, MAGIC);
+        t.observe(&rec);
         assert!(!t.is_catalog(test_rfn(5, 40000)));
         assert_eq!(t.pg_class_writes_decoded, 0);
     }
@@ -967,7 +963,7 @@ mod tests {
         let mut t = CatalogTracker::new();
         // Source rotated pg_class to filenode 50000 first
         let rm = relmap_record(5, &[(1259, 50000)]);
-        t.observe(&rm, MAGIC);
+        t.observe(&rm);
         // VACUUM FULL pg_depend; pg_class block now at 50000, not 1259.
         // Tests relmap -> pg_class filenode lookup, not the prefix path.
         let data = pg_class_block_data(2608, 70000);
@@ -979,7 +975,7 @@ mod tests {
             data,
             xl_heap_update_no_compression(),
         );
-        t.observe(&rec, MAGIC);
+        t.observe(&rec);
         assert!(t.is_catalog(test_rfn(5, 70000)));
         assert_eq!(t.pg_class_writes_decoded, 1);
     }
@@ -989,7 +985,7 @@ mod tests {
         let mut t = CatalogTracker::new();
         let mut r = relmap_record(5, &[(1259, 50000)]);
         r.main_data.to_mut().truncate(8); // chop off nbytes
-        t.observe(&r, MAGIC);
+        t.observe(&r);
         assert!(!t.is_catalog(test_rfn(5, 50000)));
         assert_eq!(t.relmap_updates, 1); // counted, no update applied
     }
@@ -997,7 +993,7 @@ mod tests {
     #[test]
     fn observe_relmap_update_signals() {
         let mut t = CatalogTracker::new();
-        let v = t.observe(&relmap_record(5, &[(1259, 50000)]), MAGIC);
+        let v = t.observe(&relmap_record(5, &[(1259, 50000)]));
         assert!(v.catalog_write, "relmap update must signal");
         assert_eq!(t.invalidation_signals_sent, 1);
     }
@@ -1006,7 +1002,7 @@ mod tests {
     fn observe_pg_class_decoded_signals() {
         let mut t = CatalogTracker::new();
         let data = pg_class_block_data(2615, 30000);
-        let v = t.observe(&heap_block_record(RmId::Heap, 0x00, 5, 1259, data), MAGIC);
+        let v = t.observe(&heap_block_record(RmId::Heap, 0x00, 5, 1259, data));
         assert!(v.catalog_write, "decoded pg_class write must signal");
         assert_eq!(t.invalidation_signals_sent, 1);
     }
@@ -1017,10 +1013,14 @@ mod tests {
         let data = pg_class_update_block_prefix_88(40000);
         let mut md = xl_heap_update_no_compression();
         md[7] = 0x20;
-        let v = t.observe(
-            &heap_block_record_with_main(RmId::Heap, 0x20, 5, 1259, data, md),
-            MAGIC,
-        );
+        let v = t.observe(&heap_block_record_with_main(
+            RmId::Heap,
+            0x20,
+            5,
+            1259,
+            data,
+            md,
+        ));
         assert!(
             v.catalog_write,
             "oid_in_prefix is still a catalog mutation — must signal",
@@ -1032,7 +1032,7 @@ mod tests {
     fn observe_pg_class_undecoded_still_signals() {
         let mut t = CatalogTracker::new();
         // Undecoded but still touched pg_class: coarse signal, cache drops
-        let v = t.observe(&heap_block_record(RmId::Heap, 0x00, 5, 1259, vec![]), MAGIC);
+        let v = t.observe(&heap_block_record(RmId::Heap, 0x00, 5, 1259, vec![]));
         assert!(v.catalog_write);
         assert_eq!(t.invalidation_signals_sent, 1);
         assert_eq!(t.pg_class_writes_undecoded, 1);
@@ -1043,35 +1043,32 @@ mod tests {
         // Verdict rides the record; the decoder worker bumps epochs off it
         // at its own stream position
         let mut t = CatalogTracker::new();
-        assert!(
-            t.observe(&relmap_record(5, &[(1259, 50000)]), MAGIC)
-                .catalog_write
-        );
+        assert!(t.observe(&relmap_record(5, &[(1259, 50000)])).catalog_write);
         let data = pg_class_block_data(2615, 30000);
         assert!(
-            t.observe(&heap_block_record(RmId::Heap, 0x00, 5, 50000, data), MAGIC)
+            t.observe(&heap_block_record(RmId::Heap, 0x00, 5, 50000, data))
                 .catalog_write
         );
         // HEAP_DELETE on pg_class: DROP shape counts as a catalog write
         assert!(
-            t.observe(
-                &heap_block_record(RmId::Heap, 0x10, 5, 50000, vec![]),
-                MAGIC
-            )
-            .catalog_write
+            t.observe(&heap_block_record(RmId::Heap, 0x10, 5, 50000, vec![]))
+                .catalog_write
         );
         // User-table write: no catalog effect
         assert!(
-            !t.observe(
-                &heap_block_record(RmId::Heap, 0x00, 5, 60000, vec![0u8; 16]),
-                MAGIC
-            )
+            !t.observe(&heap_block_record(
+                RmId::Heap,
+                0x00,
+                5,
+                60000,
+                vec![0u8; 16]
+            ))
             .catalog_write
         );
         // Malformed relmap: counted but not applied, no signal
         let mut r = relmap_record(5, &[(1247, 70000)]);
         r.main_data.to_mut().truncate(8);
-        assert!(!t.observe(&r, MAGIC).catalog_write);
+        assert!(!t.observe(&r).catalog_write);
     }
 
     /// Filter admits capture input only for the followed database, so every
@@ -1080,7 +1077,7 @@ mod tests {
     fn observation_carries_source_database() {
         let mut t = CatalogTracker::new();
         assert_eq!(
-            t.observe(&relmap_record(6, &[(1259, 50000)]), MAGIC)
+            t.observe(&relmap_record(6, &[(1259, 50000)]))
                 .catalog_db_oid,
             Some(6)
         );
@@ -1089,29 +1086,29 @@ mod tests {
             "foreign mapping still installed"
         );
         assert_eq!(
-            t.observe(&relmap_record(0, &[(1262, 60000)]), MAGIC)
+            t.observe(&relmap_record(0, &[(1262, 60000)]))
                 .catalog_db_oid,
             Some(0),
             "shared map keeps PG's dbid 0"
         );
         // db 6's pg_class now lives at 50000
         let data = pg_class_block_data(2615, 30000);
-        let obs = t.observe(&heap_block_record(RmId::Heap, 0x00, 6, 50000, data), MAGIC);
+        let obs = t.observe(&heap_block_record(RmId::Heap, 0x00, 6, 50000, data));
         assert_eq!(obs.catalog_db_oid, Some(6));
         assert_eq!(
-            t.observe(
-                &heap_block_record(RmId::Heap, 0x10, 6, 50000, vec![]),
-                MAGIC
-            )
-            .catalog_db_oid,
+            t.observe(&heap_block_record(RmId::Heap, 0x10, 6, 50000, vec![]))
+                .catalog_db_oid,
             Some(6),
             "DROP-shaped delete names its database too"
         );
         assert_eq!(
-            t.observe(
-                &heap_block_record(RmId::Heap, 0x00, 6, 70000, vec![0u8; 16]),
-                MAGIC
-            )
+            t.observe(&heap_block_record(
+                RmId::Heap,
+                0x00,
+                6,
+                70000,
+                vec![0u8; 16]
+            ))
             .catalog_db_oid,
             None,
             "user write is no catalog signal"
@@ -1123,7 +1120,7 @@ mod tests {
         let mut t = CatalogTracker::new();
         // User-table relfilenode (no relmap seen), harvest skipped
         let rec = heap_block_record(RmId::Heap, 0x00, 5, 50000, vec![0u8; 16]);
-        assert!(!t.observe(&rec, MAGIC).catalog_write);
+        assert!(!t.observe(&rec).catalog_write);
         assert_eq!(t.invalidation_signals_sent, 0);
     }
 
@@ -1150,7 +1147,7 @@ mod tests {
         let mut r = relmap_record(5, &[(1259, 50000)]);
         // nbytes at main_data[8..12]; mismatch must short-circuit
         r.main_data.to_mut()[8..12].copy_from_slice(&12345i32.to_le_bytes());
-        t.observe(&r, MAGIC);
+        t.observe(&r);
         assert!(!t.is_catalog(test_rfn(5, 50000)));
         assert_eq!(t.relmap_updates, 1);
     }
@@ -1161,7 +1158,7 @@ mod tests {
         let mut r = relmap_record(5, &[(1259, 50000)]);
         // magic at main_data[12..16] (12 header + magic offset 0)
         r.main_data.to_mut()[12..16].copy_from_slice(&0xDEADBEEFu32.to_le_bytes());
-        t.observe(&r, MAGIC);
+        t.observe(&r);
         assert!(!t.is_catalog(test_rfn(5, 50000)));
     }
 
@@ -1171,7 +1168,7 @@ mod tests {
         let mut r = relmap_record(5, &[(1259, 50000)]);
         // num_mappings at main_data[16..20] (12 header + 4 magic)
         r.main_data.to_mut()[16..20].copy_from_slice(&((MAX_MAPPINGS + 1) as i32).to_le_bytes());
-        t.observe(&r, MAGIC);
+        t.observe(&r);
         assert!(!t.is_catalog(test_rfn(5, 50000)));
     }
 
@@ -1180,7 +1177,7 @@ mod tests {
         let mut t = CatalogTracker::new();
         // mapoid=0 or filenum=0 entries are absentees, must not pollute
         let r = relmap_record(5, &[(0, 50000), (1259, 0)]);
-        t.observe(&r, MAGIC);
+        t.observe(&r);
         assert!(t.is_empty(), "zero-tagged entries must be skipped");
     }
 
@@ -1189,7 +1186,7 @@ mod tests {
         let mut t = CatalogTracker::new();
         let mut r = relmap_record(5, &[(1259, 50000)]);
         r.main_data.to_mut().truncate(4); // len < 12 + REL_MAP_FILE_SIZE
-        t.observe(&r, MAGIC);
+        t.observe(&r);
         assert!(!t.is_catalog(test_rfn(5, 50000)));
     }
 
@@ -1243,18 +1240,18 @@ mod tests {
             named_block_data(50000, "pg_temp_2608", 11, 50000),
             1u16.to_le_bytes().to_vec(),
         );
-        t.observe(&with_xid(insert, 900), MAGIC);
+        t.observe(&with_xid(insert, 900));
         assert!(
             t.is_catalog(test_rfn(5, 50000)),
             "transient heap is catalog storage"
         );
-        t.observe(&smgr_create(5, 50003, 900), MAGIC);
+        t.observe(&smgr_create(5, 50003, 900));
         assert!(t.is_catalog(test_rfn(5, 50003)), "toast or rebuilt index");
-        t.observe(&smgr_create(5, 50004, 901), MAGIC);
+        t.observe(&smgr_create(5, 50004, 901));
         assert!(!t.is_catalog(test_rfn(5, 50004)), "other xact");
         let delete = heap_block_record_with_main(RmId::Heap, 0x10, 5, 1259, vec![], vec![0; 6]);
-        t.observe(&with_xid(delete, 900), MAGIC);
-        t.observe(&smgr_create(5, 50005, 900), MAGIC);
+        t.observe(&with_xid(delete, 900));
+        t.observe(&smgr_create(5, 50005, 900));
         assert!(
             !t.is_catalog(test_rfn(5, 50005)),
             "transient drop closes the rebuild"
@@ -1272,13 +1269,13 @@ mod tests {
             named_block_data(50010, "pg_temp_1259", 11, 50010),
             1u16.to_le_bytes().to_vec(),
         );
-        t.observe(&insert, MAGIC);
+        t.observe(&insert);
         assert!(t.is_catalog(test_rfn(5, 50010)));
         assert!(
             t.reads_image(test_rfn(5, 50010)),
             "transient pg_class pages teach slots"
         );
-        t.observe(&smgr_create(5, 50011, 0), MAGIC);
+        t.observe(&smgr_create(5, 50011, 0));
         assert!(
             !t.is_catalog(test_rfn(5, 50011)),
             "no xact claims later storage"
@@ -1296,8 +1293,8 @@ mod tests {
             named_block_data(50000, "pg_temp_16400", 2200, 50000),
             1u16.to_le_bytes().to_vec(),
         );
-        t.observe(&with_xid(insert, 900), MAGIC);
-        t.observe(&smgr_create(5, 50003, 900), MAGIC);
+        t.observe(&with_xid(insert, 900));
+        t.observe(&smgr_create(5, 50003, 900));
         assert!(!t.is_catalog(test_rfn(5, 50000)));
         assert!(!t.is_catalog(test_rfn(5, 50003)));
     }
@@ -1314,7 +1311,7 @@ mod tests {
             pg_class_block_data(2674, 2674),
             update_main_data(3, 7, 0),
         );
-        t.observe(&seed, MAGIC);
+        t.observe(&seed);
         // REINDEX moves it to 40000 at (0, 9), OID compressed away
         let reindex = heap_block_record_with_main(
             RmId::Heap,
@@ -1324,7 +1321,7 @@ mod tests {
             pg_class_update_block_prefix_88(40000),
             update_main_data(7, 9, 0x20),
         );
-        t.observe(&reindex, MAGIC);
+        t.observe(&reindex);
         assert!(t.is_catalog(test_rfn(5, 40000)));
         // Chained rotation resolves from the new slot
         let again = heap_block_record_with_main(
@@ -1335,7 +1332,7 @@ mod tests {
             pg_class_update_block_prefix_88(40100),
             update_main_data(9, 10, 0x20),
         );
-        t.observe(&again, MAGIC);
+        t.observe(&again);
         assert!(t.is_catalog(test_rfn(5, 40100)));
     }
 
@@ -1355,7 +1352,7 @@ mod tests {
             hole_length: 1,
             info: 0,
         };
-        t.observe(&lock, MAGIC);
+        t.observe(&lock);
         let left: Vec<_> = t.catalog_slots.into_iter().collect();
         assert_eq!(left, [((5, 1259, 1, 7), (2675, 2675))]);
     }
@@ -1373,7 +1370,7 @@ mod tests {
             pg_class_block_data(50000, 50000),
             7u16.to_le_bytes().to_vec(),
         );
-        t.observe(&insert, MAGIC);
+        t.observe(&insert);
         let rotate = heap_block_record_with_main(
             RmId::Heap,
             0x40,
@@ -1382,7 +1379,7 @@ mod tests {
             pg_class_update_block_prefix_88(40000),
             update_main_data(7, 8, 0x20),
         );
-        t.observe(&rotate, MAGIC);
+        t.observe(&rotate);
         assert!(
             !t.is_catalog(test_rfn(5, 40000)),
             "user index rotation stays user"
@@ -1393,7 +1390,7 @@ mod tests {
     fn pg_class_rewrite_drops_slots_of_old_filenode() {
         let mut t = CatalogTracker::new();
         t.catalog_slots.insert((5, 1259, 0, 7), (2674, 2674));
-        t.observe(&relmap_record(5, &[(1259, 50000)]), MAGIC);
+        t.observe(&relmap_record(5, &[(1259, 50000)]));
         assert!(t.catalog_slots.is_empty());
     }
 }
