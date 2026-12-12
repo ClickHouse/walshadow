@@ -23,7 +23,7 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -38,7 +38,7 @@ use crate::toast::fetched::FetchedValue;
 use crate::toast::{ChunkStore, ChunkStoreError, ToastRow};
 use crate::xact::spill::ToastDelete;
 use index::{
-    BIRTH, Body, Mem, Meta, Op, Tid, View, address, file_of, offset_of, slot_key, slot_parts,
+    BIRTH, Body, Mem, Meta, Op, Slot, Tid, View, address, file_of, offset_of, slot_key, slot_parts,
 };
 use log::{Entry, Manifest, Scanned};
 use merge::{MEMTABLE, Unlinked};
@@ -133,6 +133,15 @@ struct Move {
     body: Body,
 }
 
+impl Move {
+    /// Whether the latest entry under this slot key still points to this chunk
+    fn named_by(&self, slot: Option<Slot>) -> bool {
+        slot.is_some_and(|(tag, v)| tag == BIRTH && slot_parts(&v).2 == self.body)
+    }
+}
+
+type Files = HashMap<u32, Arc<File>>;
+
 /// Sealed log segment a compaction empties: id, handle, size
 type Victim = (u32, Arc<File>, u64);
 
@@ -146,9 +155,9 @@ pub struct Inner {
     published: Mutex<Manifest>,
     meta: RwLock<Meta>,
     view: RwLock<Arc<View>>,
-    /// Open logs by id. Readers hold it while planning, so a compaction
-    /// drops a file only once no plan can name it
-    files: RwLock<HashMap<u32, Arc<File>>>,
+    /// Open logs by id, replaced whole on change. Readers pin a copy and
+    /// fall back to holding the lock while planning when it lacks a file
+    files: RwLock<Arc<Files>>,
     /// Gate per `(db, rel)`, held by each seed page or heap copy and each
     /// migrating mirror rewrite, so rows read before a rewrite land before it
     seeding: Mutex<HashMap<(u32, u32), SeedGate>>,
@@ -630,8 +639,9 @@ impl Inner {
                 active: Arc::new(RwLock::new(mem)),
                 frozen: Vec::new(),
                 runs,
+                freezes: 0,
             })),
-            files: RwLock::new(files),
+            files: RwLock::new(Arc::new(files)),
             seeding: Mutex::default(),
             pending: Mutex::new(0),
             urgent_puts: AtomicUsize::new(0),
@@ -684,7 +694,7 @@ impl Inner {
         // Segment IDs restart, so leave no stale ID for a later compaction
         self.doomed.lock().expect("toastdb doomed poisoned").clear();
         *self.damage.lock().expect("toastdb damage poisoned") = None;
-        files.clear();
+        *files = Arc::default();
         let active = Arc::new(
             OpenOptions::new()
                 .read(true)
@@ -694,7 +704,7 @@ impl Inner {
                 .open(self.dir.join(log_name(0)))?,
         );
         active.sync_all()?;
-        files.insert(0, active.clone());
+        Arc::make_mut(&mut files).insert(0, active.clone());
         *self.meta.write().expect("toastdb meta poisoned") = Meta::default();
         *published = Manifest::default();
         *self.view.write().expect("toastdb view poisoned") = Arc::default();
@@ -721,6 +731,19 @@ impl Inner {
 
     fn writer(&self) -> MutexGuard<'_, Writer> {
         self.writer.lock().expect("toastdb writer poisoned")
+    }
+
+    fn files_held(&self) -> RwLockReadGuard<'_, Arc<Files>> {
+        self.files.read().expect("toastdb files poisoned")
+    }
+
+    fn files(&self) -> Arc<Files> {
+        self.files_held().clone()
+    }
+
+    fn edit_files(&self, edit: impl FnOnce(&mut Files)) {
+        let mut files = self.files.write().expect("toastdb files poisoned");
+        edit(Arc::make_mut(&mut files));
     }
 
     fn published(&self) -> MutexGuard<'_, Manifest> {
@@ -863,10 +886,9 @@ impl Inner {
                 .open(self.dir.join(log_name(id)))?;
             File::open(&self.dir)?.sync_all()?;
             w.active = Arc::new(file);
-            self.files
-                .write()
-                .expect("toastdb files poisoned")
-                .insert(id, w.active.clone());
+            self.edit_files(|f| {
+                f.insert(id, w.active.clone());
+            });
             w.next_id += 1;
             w.len = address(id, 0);
         }
@@ -954,6 +976,7 @@ impl Inner {
         self.swap_view(|v| {
             v.active = Arc::default();
             v.frozen.insert(0, frozen.mem.clone());
+            v.freezes += 1;
         });
         let tx = self.flush_tx.lock().expect("toastdb flusher poisoned");
         // Shutdown takes the sender, the log still holds the memtable
@@ -1102,9 +1125,8 @@ impl Inner {
         for (file, bytes) in merged.freed {
             *freed.entry(file).or_default() += bytes;
         }
-        let held = self.files.read().expect("toastdb files poisoned");
+        let held = self.files();
         freed.retain(|f, _| held.contains_key(f));
-        drop(held);
         let next = Manifest {
             freed,
             ..published.clone()
@@ -1157,11 +1179,11 @@ impl Inner {
         self.append_apply(&mut w, &forget)?;
         self.sync_active(&w)?;
         drop(w);
-        let mut files = self.files.write().expect("toastdb files poisoned");
-        for v in &victims {
-            files.remove(&v.0);
-        }
-        drop(files);
+        self.edit_files(|files| {
+            for v in &victims {
+                files.remove(&v.0);
+            }
+        });
         let doomed = victims.iter().map(|v| v.0);
         self.doomed
             .lock()
@@ -1199,7 +1221,7 @@ impl Inner {
         };
         let meta = self.meta.read().expect("toastdb meta poisoned");
         let mut sparse = Vec::new();
-        for (&id, file) in self.files.read().expect("toastdb files poisoned").iter() {
+        for (&id, file) in self.files().iter() {
             let size = file.metadata()?.len();
             let added = meta.added.get(&id).copied().unwrap_or(0);
             let live = added.saturating_sub(freed.get(&id).copied().unwrap_or(0));
@@ -1254,9 +1276,10 @@ impl Inner {
             }
         }
         births.sort_unstable_by_key(|m| m.key);
+        let mut exact = view.exact_slots();
         let mut live = Vec::new();
         for m in births {
-            if self.names_body(&view, &m)? {
+            if m.named_by(exact.get(&m.key)?) {
                 live.push(m);
             }
         }
@@ -1264,15 +1287,10 @@ impl Inner {
         Ok(live)
     }
 
-    /// Check whether the latest slot entry still points to this chunk
-    fn names_body(&self, view: &View, m: &Move) -> io::Result<bool> {
-        let found = view.slot(&m.key)?;
-        Ok(found.is_some_and(|(tag, v)| tag == BIRTH && slot_parts(&v).2 == m.body))
-    }
-
-    /// Read chunks before taking locks. For each batch, pause merges
-    /// while checking and copying chunks still referenced by the index
-    /// in the current generation.
+    /// Read chunks before taking locks. For each batch, pause merges while
+    /// checking and copying chunks still referenced by the index in the
+    /// current generation. Check the index before taking the writer, then
+    /// only memtables for puts since
     fn relocate(&self, victims: &[Victim], moves: &[Move], epoch: u64) -> io::Result<usize> {
         let sources: HashMap<u32, &Arc<File>> = victims.iter().map(|(id, f, _)| (*id, f)).collect();
         let mut moved = 0;
@@ -1306,21 +1324,92 @@ impl Inner {
                 });
             }
             let _merging = self.merging.lock().expect("toastdb merging poisoned");
+            let before = self.view();
+            let mut live = still_named(&before, batch)?;
             let mut w = self.writer_in(epoch)?;
-            let view = self.view();
+            catch_up(&before, &self.view(), batch, &mut live)?;
             let meta = self.meta.read().expect("toastdb meta poisoned");
-            let mut keep = Vec::with_capacity(rows.len());
-            for (m, row) in batch.iter().zip(&rows) {
-                if self.names_body(&view, m)? && meta.generation(m.tid.0, m.tid.1) == m.generation {
-                    keep.push(Entry::Chunk(row));
-                }
+            for (m, live) in batch.iter().zip(&mut live) {
+                *live &= meta.generation(m.tid.0, m.tid.1) == m.generation;
             }
+            let keep: Vec<_> = rows
+                .iter()
+                .zip(live)
+                .filter_map(|(row, live)| live.then_some(Entry::Chunk(row)))
+                .collect();
             drop(meta);
             moved += keep.len();
             self.append_apply(&mut w, &keep)?;
         }
         Ok(moved)
     }
+
+    /// Plan with the file registry, view and relation bounds pinned together,
+    /// holding the registry lock while planning only when `held`. Without it,
+    /// a plan can name a segment opened after the pin. Give its ID then
+    fn fetch_pinned(
+        &self,
+        held: bool,
+        rel: (u32, u32),
+        values: &[(u32, usize)],
+        max_lsn: u64,
+    ) -> Result<Result<Vec<FetchedValue>, u32>, ChunkStoreError> {
+        let guard = self.files_held();
+        let files = Arc::clone(&guard);
+        let view = self.view();
+        let bounds = {
+            let meta = self.meta.read().expect("toastdb meta poisoned");
+            if !meta.mirrors.contains(&rel) {
+                return Err(ChunkStoreError::MissingMirror {
+                    db_oid: rel.0,
+                    toast_relid: rel.1,
+                });
+            }
+            meta.bounds(rel, max_lsn)
+        };
+        let guard = held.then_some(guard);
+        let plans = view.plan(rel, bounds, values, max_lsn)?;
+        let mut ids = plans.iter().flatten().map(|(_, b)| file_of(b.at));
+        if let Some(id) = ids.find(|id| !files.contains_key(id)) {
+            return Ok(Err(id));
+        }
+        drop(guard);
+        log::read_plans(&files, &plans, values).map(Ok)
+    }
+}
+
+/// Whether the index entry under each move's slot key still names its body
+fn still_named(view: &View, moves: &[Move]) -> io::Result<Vec<bool>> {
+    let mut by_key: Vec<_> = (0..moves.len()).collect();
+    by_key.sort_unstable_by_key(|&i| moves[i].key);
+    let mut exact = view.exact_slots();
+    let mut live = vec![false; moves.len()];
+    for i in by_key {
+        live[i] = moves[i].named_by(exact.get(&moves[i].key)?);
+    }
+    Ok(live)
+}
+
+/// Update [`still_named`] results from `before` with entries put since,
+/// which only memtables of `before` and `now` hold. Check `now` in full when
+/// a memtable made in between already flushed. Merges must not run in between
+fn catch_up(before: &View, now: &View, moves: &[Move], live: &mut [bool]) -> io::Result<()> {
+    let made = now.freezes - before.freezes;
+    if (now.frozen.len() as u64) + 1 < made {
+        live.copy_from_slice(&still_named(now, moves)?);
+        return Ok(());
+    }
+    let tables: Vec<_> = std::iter::once(&now.active)
+        .chain(&now.frozen)
+        .chain([&before.active])
+        .map(|m| m.read().expect("toastdb memtable poisoned"))
+        .collect();
+    for (m, live) in moves.iter().zip(live) {
+        if let Some(slot) = tables.iter().find_map(|t| t.slot.get(&m.key)) {
+            *live = m.named_by(Some(*slot));
+        }
+    }
+    Ok(())
 }
 
 /// Delete manifest, log segments and runs
@@ -1383,26 +1472,10 @@ impl ChunkStore for ToastDb {
         let values = values.to_vec();
         let rel = (db_oid, toast_relid);
         self.blocking(move |s| {
-            let held = s.files.read().expect("toastdb files poisoned");
-            let view = s.view();
-            let bounds = {
-                let meta = s.meta.read().expect("toastdb meta poisoned");
-                if !meta.mirrors.contains(&rel) {
-                    return Err(ChunkStoreError::MissingMirror {
-                        db_oid,
-                        toast_relid,
-                    });
-                }
-                meta.bounds(rel, max_lsn)
-            };
-            let plans = view.plan(rel, bounds, &values, max_lsn)?;
-            let mut files = HashMap::default();
-            for id in plans.iter().flatten().map(|(_, b)| file_of(b.at)) {
-                let file = held.get(&id).ok_or_else(|| missing_file(id))?;
-                files.insert(id, file.clone());
-            }
-            drop(held);
-            log::read_plans(&files, &plans, &values)
+            s.fetch_pinned(false, rel, &values, max_lsn)?.or_else(|_| {
+                s.fetch_pinned(true, rel, &values, max_lsn)?
+                    .map_err(missing_file)
+            })
         })
         .await
     }
@@ -2271,6 +2344,62 @@ mod tests {
         same_wide(&db, &mem, 1000).await;
     }
 
+    /// A plan naming a file the pinned registry lacks plans again holding
+    /// the registry, which still lacks it
+    #[tokio::test]
+    async fn fetch_missing_from_pinned_files_retries_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = ToastDb::open(dir.path()).unwrap();
+        db.put(&[birth(0, 1, 1, 0, 10)]).await.unwrap();
+        db.edit_files(|f| {
+            f.remove(&0);
+        });
+        let err = db.fetch(1, 2, 1, 10, 4).await.unwrap_err().to_string();
+        assert!(err.contains("toastdb file 0 is missing"), "{err}");
+    }
+
+    /// Puts since the check decide from memtables, or the whole index once
+    /// a memtable made in between flushed
+    #[test]
+    fn catch_up_reads_new_memtables_until_one_flushed() {
+        let tid = (1, 2, 0, 1);
+        let m = Move {
+            key: slot_key(tid, 0, 10),
+            generation: 0,
+            tid,
+            id: 7,
+            seq: 0,
+            lsn: 10,
+            body: Body {
+                at: 0,
+                len: 4,
+                crc: 0,
+            },
+        };
+        let now = View {
+            freezes: 2,
+            frozen: vec![Arc::default()],
+            ..View::default()
+        };
+        now.active
+            .write()
+            .unwrap()
+            .slot
+            .insert(m.key, (index::DEAD, [0; run::SV]));
+        let moves = std::slice::from_ref(&m);
+        let mut live = [true];
+        catch_up(&View::default(), &now, moves, &mut live).unwrap();
+        assert_eq!(live, [false]);
+        // Only the index can say what the flushed memtable held
+        let flushed = View {
+            freezes: 3,
+            ..View::default()
+        };
+        live = [true];
+        catch_up(&View::default(), &flushed, moves, &mut live).unwrap();
+        assert_eq!(live, [false]);
+    }
+
     /// A version replaced between the snapshot and the copy keeps its newer
     /// body
     #[tokio::test]
@@ -2308,13 +2437,13 @@ mod tests {
         db.put(&[death(0, 0, 3)]).await.unwrap();
         db.write(&[Entry::Done(3)]).unwrap();
         db.settle();
-        assert!(db.view().slot(&key).unwrap().is_none());
+        assert!(db.view().exact_slots().get(&key).unwrap().is_none());
 
         let epoch = db.epoch.load(Relaxed);
         assert_eq!(db.relocate(&victims, &moves, epoch).unwrap(), 0);
         drop((victims, db));
         let db = ToastDb::open(dir.path()).unwrap();
-        assert!(db.view().slot(&key).unwrap().is_none());
+        assert!(db.view().exact_slots().get(&key).unwrap().is_none());
         assert_eq!(fetch(&db, 1, 200, 3).await, FetchedValue::Missing);
     }
 
@@ -2707,7 +2836,7 @@ mod tests {
         db.put(&[birth(0, 1, 7, 0, 10)]).await.unwrap();
         db.checkpoint().await.unwrap();
         let key = slot_key((1, 2, 0, 1), 0, 10);
-        let (_, slot) = db.view().slot(&key).unwrap().unwrap();
+        let (_, slot) = db.view().exact_slots().get(&key).unwrap().unwrap();
         let (_, _, body) = slot_parts(&slot);
         drop(db);
 
