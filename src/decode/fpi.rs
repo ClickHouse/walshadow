@@ -22,12 +22,7 @@ pub enum FpiError {
     SizeMismatch { got: usize, expected: usize },
 }
 
-/// `page_magic` selects PG-14 vs PG-15 bimg_info bit layout; pass
-/// `XLogPageHeader.magic` of the page that started the record
-pub fn restore_block_image(
-    block: &XLogRecordBlock<'_>,
-    page_magic: u16,
-) -> Result<[u8; PAGE_BYTES], FpiError> {
+pub fn restore_block_image(block: &XLogRecordBlock<'_>) -> Result<[u8; PAGE_BYTES], FpiError> {
     if !block.header.has_image() {
         return Err(FpiError::NoImage);
     }
@@ -44,7 +39,7 @@ pub fn restore_block_image(
     let mut scratch = [0u8; PAGE_BYTES];
     let body = &mut scratch[..body_len];
 
-    match ih.compression_method(page_magic) {
+    match ih.compression_method() {
         // Complete check fills `body` exactly or fails
         Some(FpiCompressionMethod::Pglz) => {
             pglz::decompress_into(&block.image, body, true).ok_or(FpiError::Pglz)?;
@@ -102,7 +97,7 @@ mod tests {
     use super::*;
     use walrus::pg::walparser::{
         BKP_BLOCK_HAS_IMAGE, BKP_IMAGE_COMPRESS_LZ4, BKP_IMAGE_COMPRESS_PGLZ,
-        BKP_IMAGE_COMPRESS_ZSTD, BKP_IMAGE_HAS_HOLE, XLP_PAGE_MAGIC_PG15, XLogRecordBlockHeader,
+        BKP_IMAGE_COMPRESS_ZSTD, BKP_IMAGE_HAS_HOLE, XLogRecordBlockHeader,
         XLogRecordBlockImageHeader,
     };
 
@@ -139,7 +134,7 @@ mod tests {
     fn uncompressed_no_hole_round_trip() {
         let page = synth_page();
         let block = build_block(page.to_vec(), 0, 0, 0);
-        let out = restore_block_image(&block, XLP_PAGE_MAGIC_PG15).unwrap();
+        let out = restore_block_image(&block).unwrap();
         assert_eq!(out, page);
     }
 
@@ -161,7 +156,7 @@ mod tests {
             hole_offset as u16,
             hole_length as u16,
         );
-        let out = restore_block_image(&block, XLP_PAGE_MAGIC_PG15).unwrap();
+        let out = restore_block_image(&block).unwrap();
         assert_eq!(&out[..hole_offset], &page[..hole_offset]);
         assert!(
             out[hole_offset..hole_offset + hole_length]
@@ -179,7 +174,7 @@ mod tests {
         let mut block = build_block(vec![0u8; PAGE_BYTES], 0, 0, 0);
         block.header.fork_flags = 0;
         assert!(matches!(
-            restore_block_image(&block, XLP_PAGE_MAGIC_PG15),
+            restore_block_image(&block),
             Err(FpiError::NoImage),
         ));
     }
@@ -188,7 +183,7 @@ mod tests {
     fn bad_hole_errors() {
         let block = build_block(vec![0u8; 100], BKP_IMAGE_HAS_HOLE, 7000, 2000);
         assert!(matches!(
-            restore_block_image(&block, XLP_PAGE_MAGIC_PG15),
+            restore_block_image(&block),
             Err(FpiError::BadHole { .. }),
         ));
     }
@@ -197,7 +192,7 @@ mod tests {
     fn uncompressed_size_mismatch_errors() {
         let block = build_block(vec![0u8; 100], 0, 0, 0);
         assert!(matches!(
-            restore_block_image(&block, XLP_PAGE_MAGIC_PG15),
+            restore_block_image(&block),
             Err(FpiError::SizeMismatch { .. }),
         ));
     }
@@ -207,7 +202,7 @@ mod tests {
         let page = synth_page();
         let compressed = pglz::compress(&page, &pglz::Strategy::ALWAYS).expect("pglz compress");
         let block = build_block(compressed, BKP_IMAGE_COMPRESS_PGLZ, 0, 0);
-        let out = restore_block_image(&block, XLP_PAGE_MAGIC_PG15).unwrap();
+        let out = restore_block_image(&block).unwrap();
         assert_eq!(out, page);
     }
 
@@ -226,7 +221,7 @@ mod tests {
             hole_offset as u16,
             hole_length as u16,
         );
-        let out = restore_block_image(&block, XLP_PAGE_MAGIC_PG15).unwrap();
+        let out = restore_block_image(&block).unwrap();
         assert_eq!(&out[..hole_offset], &page[..hole_offset]);
         assert!(
             out[hole_offset..hole_offset + hole_length]
@@ -244,7 +239,7 @@ mod tests {
         let page = synth_page();
         let compressed = lz4::block::compress(&page, None, false).expect("lz4 compress");
         let block = build_block(compressed, BKP_IMAGE_COMPRESS_LZ4, 0, 0);
-        let out = restore_block_image(&block, XLP_PAGE_MAGIC_PG15).unwrap();
+        let out = restore_block_image(&block).unwrap();
         assert_eq!(out, page);
     }
 
@@ -253,7 +248,7 @@ mod tests {
         let page = synth_page();
         let compressed = zstd::bulk::compress(&page, 0).expect("zstd compress");
         let block = build_block(compressed, BKP_IMAGE_COMPRESS_ZSTD, 0, 0);
-        let out = restore_block_image(&block, XLP_PAGE_MAGIC_PG15).unwrap();
+        let out = restore_block_image(&block).unwrap();
         assert_eq!(out, page);
     }
 
@@ -265,7 +260,7 @@ mod tests {
         let compressed = lz4::block::compress(&short, None, false).expect("lz4 compress");
         let block = build_block(compressed, BKP_IMAGE_COMPRESS_LZ4, 0, 0);
         assert!(matches!(
-            restore_block_image(&block, XLP_PAGE_MAGIC_PG15),
+            restore_block_image(&block),
             Err(FpiError::SizeMismatch { .. }),
         ));
     }
@@ -276,7 +271,7 @@ mod tests {
         let compressed = zstd::bulk::compress(&short, 0).expect("zstd compress");
         let block = build_block(compressed, BKP_IMAGE_COMPRESS_ZSTD, 0, 0);
         assert!(matches!(
-            restore_block_image(&block, XLP_PAGE_MAGIC_PG15),
+            restore_block_image(&block),
             Err(FpiError::SizeMismatch { .. }),
         ));
     }
@@ -286,23 +281,14 @@ mod tests {
         // decompress_into uses check_complete=true: size mismatch => None =>
         // FpiError::Pglz
         let block = build_block(vec![0u8; 16], BKP_IMAGE_COMPRESS_PGLZ, 0, 0);
-        assert!(matches!(
-            restore_block_image(&block, XLP_PAGE_MAGIC_PG15),
-            Err(FpiError::Pglz),
-        ));
+        assert!(matches!(restore_block_image(&block), Err(FpiError::Pglz),));
     }
 
     #[test]
     fn corrupt_lz4_and_zstd_images_error() {
         let lz4 = build_block(vec![0xFF; 16], BKP_IMAGE_COMPRESS_LZ4, 0, 0);
-        assert!(matches!(
-            restore_block_image(&lz4, XLP_PAGE_MAGIC_PG15),
-            Err(FpiError::Lz4(_)),
-        ));
+        assert!(matches!(restore_block_image(&lz4), Err(FpiError::Lz4(_)),));
         let zstd = build_block(vec![0xFF; 16], BKP_IMAGE_COMPRESS_ZSTD, 0, 0);
-        assert!(matches!(
-            restore_block_image(&zstd, XLP_PAGE_MAGIC_PG15),
-            Err(FpiError::Zstd(_)),
-        ));
+        assert!(matches!(restore_block_image(&zstd), Err(FpiError::Zstd(_)),));
     }
 }

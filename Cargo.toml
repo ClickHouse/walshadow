@@ -3,7 +3,7 @@ members = ["bench"]
 
 [package]
 name = "walshadow"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2024"
 description = "Schema-only Postgres + WAL replay catalog mirror for CDC to ClickHouse"
 license = "AGPL-3.0-only"
@@ -52,7 +52,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(coverage)"] }
 unused_async = "warn"
 
 [dependencies]
-wal-rus = { version = "0.4.2", default-features = false, features = ["s3", "gcs", "backup"] }
+wal-rus = { version = "0.5", default-features = false, features = ["s3", "gcs", "backup"] }
 clickhouse-c-rs = { version = "0.4", default-features = false, features = ["tokio", "tls"] }
 # hash keys are internal (relfilenodes, oids, xids, names), never network
 # input, so SipHash's HashDoS margin buys nothing at 2-4x per probe

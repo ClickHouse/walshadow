@@ -187,11 +187,7 @@ pub enum DecodeOutcome {
 /// Caller must pre-filter rmgr + info via [`info_carries_new_tuple_heap`]
 /// or [`info_is_inplace`]. Full-page image stands in for block data PG
 /// omits once it takes one
-pub fn decode_pg_class_tuple(
-    record: &XLogRecord,
-    block_idx: usize,
-    page_magic: u16,
-) -> DecodeOutcome {
+pub fn decode_pg_class_tuple(record: &XLogRecord, block_idx: usize) -> DecodeOutcome {
     let Some(block) = record.blocks.get(block_idx) else {
         return DecodeOutcome::Undecoded;
     };
@@ -199,7 +195,7 @@ pub fn decode_pg_class_tuple(
         let Some((_, offnum)) = tuple_slots(record).new else {
             return DecodeOutcome::Undecoded;
         };
-        return restore_block_image(block, page_magic)
+        return restore_block_image(block)
             .ok()
             .and_then(|page| PgClassRow::from_tuple(page_tuple_bytes(&page, offnum)?))
             .map_or(DecodeOutcome::Undecoded, DecodeOutcome::Decoded);
@@ -326,11 +322,9 @@ pub fn info_carries_new_tuple_heap2(_info: u8) -> bool {
 mod tests {
     use super::*;
     use walrus::pg::walparser::{
-        BKP_BLOCK_HAS_IMAGE, BlockLocation, RelFileNode, RmId, XLP_PAGE_MAGIC_PG15,
-        XLogRecordBlock, XLogRecordBlockHeader, XLogRecordBlockImageHeader, XLogRecordHeader,
+        BKP_BLOCK_HAS_IMAGE, BlockLocation, RelFileNode, RmId, XLogRecordBlock,
+        XLogRecordBlockHeader, XLogRecordBlockImageHeader, XLogRecordHeader,
     };
-
-    const MAGIC: u16 = XLP_PAGE_MAGIC_PG15;
 
     /// Reconstructed pg_class tuple from offset 23 on: bitmap/pad (1 byte)
     /// + 8 cols. `extra_cols` adds trailing bytes for suffix tests.
@@ -437,7 +431,7 @@ mod tests {
     fn decodes_minimal_pg_class_insert() {
         let data = pg_class_insert_block(2615, 30000);
         let rec = record(RmId::Heap, HEAP_INSERT_OP, Vec::new(), data);
-        assert_eq!(decode_pg_class_tuple(&rec, 0, MAGIC), decoded(2615, 30000));
+        assert_eq!(decode_pg_class_tuple(&rec, 0), decoded(2615, 30000));
     }
 
     #[test]
@@ -455,7 +449,7 @@ mod tests {
         v.extend_from_slice(&[0u8; 20]); // cols 3-7
         v.extend_from_slice(&77777u32.to_le_bytes()); // relfilenode
         let rec = record(RmId::Heap, HEAP_INSERT_OP, Vec::new(), v);
-        assert_eq!(decode_pg_class_tuple(&rec, 0, MAGIC), decoded(1234, 77777));
+        assert_eq!(decode_pg_class_tuple(&rec, 0), decoded(1234, 77777));
     }
 
     #[test]
@@ -464,7 +458,7 @@ mod tests {
         for data in cases {
             let rec = record(RmId::Heap, HEAP_INSERT_OP, Vec::new(), data);
             assert!(matches!(
-                decode_pg_class_tuple(&rec, 0, MAGIC),
+                decode_pg_class_tuple(&rec, 0),
                 DecodeOutcome::Undecoded
             ));
         }
@@ -476,7 +470,7 @@ mod tests {
         v.extend_from_slice(&[0u8; 10]);
         let rec = record(RmId::Heap, HEAP_INSERT_OP, Vec::new(), v);
         assert!(matches!(
-            decode_pg_class_tuple(&rec, 0, MAGIC),
+            decode_pg_class_tuple(&rec, 0),
             DecodeOutcome::Undecoded
         ));
     }
@@ -490,7 +484,7 @@ mod tests {
         v.extend_from_slice(&[0u8; 200]);
         let rec = record(RmId::Heap, HEAP_INSERT_OP, Vec::new(), v);
         assert!(matches!(
-            decode_pg_class_tuple(&rec, 0, MAGIC),
+            decode_pg_class_tuple(&rec, 0),
             DecodeOutcome::Undecoded
         ));
     }
@@ -499,7 +493,7 @@ mod tests {
     fn missing_block_returns_undecoded() {
         let rec = record(RmId::Heap, HEAP_INSERT_OP, Vec::new(), Vec::new());
         assert!(matches!(
-            decode_pg_class_tuple(&rec, 1, MAGIC),
+            decode_pg_class_tuple(&rec, 1),
             DecodeOutcome::Undecoded
         ));
     }
@@ -535,7 +529,7 @@ mod tests {
             xl_heap_update_main_data(0),
             data,
         );
-        assert_eq!(decode_pg_class_tuple(&rec, 0, MAGIC), decoded(2608, 40000));
+        assert_eq!(decode_pg_class_tuple(&rec, 0), decoded(2608, 40000));
     }
 
     #[test]
@@ -549,7 +543,7 @@ mod tests {
             data,
         );
         assert!(matches!(
-            decode_pg_class_tuple(&rec, 0, MAGIC),
+            decode_pg_class_tuple(&rec, 0),
             DecodeOutcome::OidInPrefix(_)
         ));
     }
@@ -565,7 +559,7 @@ mod tests {
             data,
         );
         assert!(matches!(
-            decode_pg_class_tuple(&rec, 0, MAGIC),
+            decode_pg_class_tuple(&rec, 0),
             DecodeOutcome::OidInPrefix(_)
         ));
     }
@@ -582,7 +576,7 @@ mod tests {
             data,
         );
         assert_eq!(
-            decode_pg_class_tuple(&rec, 0, MAGIC),
+            decode_pg_class_tuple(&rec, 0),
             DecodeOutcome::OidInPrefix(40000u32.to_le_bytes().map(Some))
         );
     }
@@ -599,7 +593,7 @@ mod tests {
         );
         let [_, b1, b2, b3] = 40000u32.to_le_bytes();
         assert_eq!(
-            decode_pg_class_tuple(&rec, 0, MAGIC),
+            decode_pg_class_tuple(&rec, 0),
             DecodeOutcome::OidInPrefix([None, Some(b1), Some(b2), Some(b3)])
         );
     }
@@ -614,7 +608,7 @@ mod tests {
             xl_heap_update_main_data(XLH_UPDATE_SUFFIX_FROM_OLD),
             data,
         );
-        assert_eq!(decode_pg_class_tuple(&rec, 0, MAGIC), decoded(2608, 40000));
+        assert_eq!(decode_pg_class_tuple(&rec, 0), decoded(2608, 40000));
     }
 
     #[test]
@@ -629,7 +623,7 @@ mod tests {
             data,
         );
         assert!(matches!(
-            decode_pg_class_tuple(&rec, 0, MAGIC),
+            decode_pg_class_tuple(&rec, 0),
             DecodeOutcome::OidInPrefix(_)
         ));
     }
@@ -639,7 +633,7 @@ mod tests {
         let data = pg_class_update_block(2608, 40000, 0, 0, 0);
         let rec = record(RmId::Heap, HEAP_UPDATE_OP, Vec::new(), data);
         assert!(matches!(
-            decode_pg_class_tuple(&rec, 0, MAGIC),
+            decode_pg_class_tuple(&rec, 0),
             DecodeOutcome::Undecoded
         ));
     }
@@ -655,7 +649,7 @@ mod tests {
             data,
         );
         assert!(matches!(
-            decode_pg_class_tuple(&rec, 0, MAGIC),
+            decode_pg_class_tuple(&rec, 0),
             DecodeOutcome::OidInPrefix(_)
         ));
     }
@@ -718,7 +712,7 @@ mod tests {
     fn inplace_block_data_is_bare_columns() {
         let tail = pg_class_tuple_tail(2608, 40000, 0);
         let rec = record(RmId::Heap, HEAP_INPLACE_OP, vec![1, 0], tail[1..].to_vec());
-        assert_eq!(decode_pg_class_tuple(&rec, 0, MAGIC), decoded(2608, 40000));
+        assert_eq!(decode_pg_class_tuple(&rec, 0), decoded(2608, 40000));
     }
 
     /// Page holding `rows` at offnums 1.., tuples with t_hoff 24
@@ -766,23 +760,17 @@ mod tests {
             info: 0,
         };
         block.image = std::borrow::Cow::Owned(page_with(&[(2608, 40000), (2615, 41000)]));
-        assert_eq!(decode_pg_class_tuple(&rec, 0, MAGIC), decoded(2615, 41000));
+        assert_eq!(decode_pg_class_tuple(&rec, 0), decoded(2615, 41000));
         // Image without a new-tuple offnum
         rec.main_data = std::borrow::Cow::Owned(Vec::new());
-        assert_eq!(
-            decode_pg_class_tuple(&rec, 0, MAGIC),
-            DecodeOutcome::Undecoded
-        );
+        assert_eq!(decode_pg_class_tuple(&rec, 0), DecodeOutcome::Undecoded);
     }
 
     #[test]
     fn ops_without_new_tuple_stay_undecoded() {
         let data = pg_class_insert_block(2615, 30000);
         let delete = record(RmId::Heap, HEAP_DELETE_OP, vec![0; 8], data.clone());
-        assert_eq!(
-            decode_pg_class_tuple(&delete, 0, MAGIC),
-            DecodeOutcome::Undecoded
-        );
+        assert_eq!(decode_pg_class_tuple(&delete, 0), DecodeOutcome::Undecoded);
         let lock = record(RmId::Heap, 0x60, vec![0; 8], data);
         assert_eq!(tuple_slots(&lock), TupleSlots::default());
     }
@@ -792,9 +780,6 @@ mod tests {
         let mut v = pg_class_insert_block(2615, 30000);
         v[4] = 255;
         let rec = record(RmId::Heap, HEAP_INSERT_OP, Vec::new(), v);
-        assert_eq!(
-            decode_pg_class_tuple(&rec, 0, MAGIC),
-            DecodeOutcome::Undecoded
-        );
+        assert_eq!(decode_pg_class_tuple(&rec, 0), DecodeOutcome::Undecoded);
     }
 }

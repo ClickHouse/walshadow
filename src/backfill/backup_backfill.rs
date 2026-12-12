@@ -1125,7 +1125,7 @@ impl PrescanSink {
         }
         // pg_class rows carry oid at data offset 0, pg_attribute rows
         // attrelid at 0 — one decode covers both membership checks
-        match decode_pg_class_tuple(&record.parsed, 0, record.page_magic) {
+        match decode_pg_class_tuple(&record.parsed, 0) {
             DecodeOutcome::Decoded(row) => {
                 if self.filter_oids.contains(&row.oid) {
                     if rel_node == PG_CLASS_RELNODE

@@ -389,11 +389,10 @@ impl WalStream {
             let byte_ranges = completed.byte_ranges.clone();
             let last_range = byte_ranges.last().copied().unwrap_or((0, 0));
             let source_lsn = self.current_lsn + start_offset as u64;
-            let (record, touch) = if let Some(parsed) = self.filter.route_from_header(
-                completed.logical_bytes(self.walker.buffer()),
-                page_magic,
-                source_lsn,
-            ) {
+            let (record, touch) = if let Some(parsed) = self
+                .filter
+                .route_from_header(completed.logical_bytes(self.walker.buffer()), source_lsn)
+            {
                 let record = Record {
                     next_lsn: self.end_rec_ptr(&last_range, &parsed),
                     defer_catalog_decode: self.filter.decide_from_header(&parsed, source_lsn),
@@ -526,9 +525,8 @@ impl WalStream {
         // after the shadow stream is clobbered. Skip the copy when
         // dispatch reads only the header
         let (record, touch) = {
-            let parsed =
-                parse_record_from_bytes(completed.logical_bytes(self.walker.buffer()), page_magic)
-                    .map_err(|source| WalStreamError::Parse { offset, source })?;
+            let parsed = parse_record_from_bytes(completed.logical_bytes(self.walker.buffer()))
+                .map_err(|source| WalStreamError::Parse { offset, source })?;
             let verdict = self
                 .filter
                 .decide_record(&parsed, source_lsn, page_magic)

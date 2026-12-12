@@ -373,7 +373,7 @@ impl Filter {
         source_lsn: u64,
         page_magic: u16,
     ) -> Result<Verdict, XactPayloadError> {
-        let obs = self.tracker.observe(record, page_magic);
+        let obs = self.tracker.observe(record);
         let class = classify(record);
         // `catalog_touch_db` names the database whose catalog this record
         // wrote: only paths proving a catalog relation was written yield
@@ -592,12 +592,7 @@ impl Filter {
     /// block is a user relation outside `shadow_rels`. `None` asks for the
     /// full parse, as does a filter without
     /// [`enable_header_routing`](Self::enable_header_routing)
-    pub fn route_from_header(
-        &self,
-        bytes: &[u8],
-        page_magic: u16,
-        source_lsn: u64,
-    ) -> Option<XLogRecord<'static>> {
+    pub fn route_from_header(&self, bytes: &[u8], source_lsn: u64) -> Option<XLogRecord<'static>> {
         if !self.header_routing {
             return None;
         }
@@ -617,7 +612,7 @@ impl Filter {
             return None;
         }
         let mut blocks = 0;
-        let record = header_walk::walk(header, bytes, page_magic, |rel| {
+        let record = header_walk::walk(header, bytes, |rel| {
             blocks += 1;
             rel.rel_node != 0
                 && !self.tracker.is_catalog(rel)
@@ -2832,7 +2827,7 @@ mod tests {
         bytes[..4].copy_from_slice(&len.to_le_bytes());
         let mut f = target_filter();
         f.enable_header_routing();
-        let routed = f.route_from_header(&bytes, 0xD116, 0).unwrap();
+        let routed = f.route_from_header(&bytes, 0).unwrap();
         // No toast xid ceiling to feed, clean xid defers nothing
         assert!(!f.decide_from_header(&routed, 0));
         let stats = Arc::new(DecoderStats::default());
@@ -2840,6 +2835,6 @@ mod tests {
             .attribute_skips
             .store(true, std::sync::atomic::Ordering::Relaxed);
         f.set_skip_stats(stats);
-        assert!(f.route_from_header(&bytes, 0xD116, 0).is_none());
+        assert!(f.route_from_header(&bytes, 0).is_none());
     }
 }

@@ -645,7 +645,7 @@ impl SourceFeed {
     }
 
     pub fn server_version_num(&self) -> i32 {
-        self.conn.server_version_num
+        self.conn.server_pg_version()
     }
 
     /// Prove a pre-created physical slot can carry this consumer: it exists, it

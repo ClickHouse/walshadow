@@ -470,7 +470,7 @@ impl WalReplaySink {
             if rel.kind != b't' {
                 continue;
             }
-            let page = crate::decode::fpi::restore_block_image(block, record.page_magic)
+            let page = crate::decode::fpi::restore_block_image(block)
                 .map_err(SinkError::ctx("wal_replay: toast image restore"))?;
             let page_lsn = crate::decode::page::page_pd_lsn(&page);
             let blkno = block.header.location.block_no;

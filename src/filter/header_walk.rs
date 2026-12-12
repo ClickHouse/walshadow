@@ -23,7 +23,6 @@ const BKPBLOCK_SAME_REL: u8 = 0x80;
 pub(crate) fn walk(
     header: XLogRecordHeader,
     bytes: &[u8],
-    page_magic: u16,
     mut block: impl FnMut(RelFileNode) -> bool,
 ) -> Option<XLogRecord<'static>> {
     let mut c = bytes.get(X_LOG_RECORD_HEADER_SIZE..header.total_record_length as usize)?;
@@ -54,7 +53,7 @@ pub(crate) fn walk(
                 }
                 c.reserve(data_length.into())?;
                 if flags & BKP_BLOCK_HAS_IMAGE != 0 {
-                    let image_length = image_header(&mut c, page_magic)?;
+                    let image_length = image_header(&mut c)?;
                     c.reserve(image_length.into())?;
                 }
                 let rel = if flags & BKPBLOCK_SAME_REL != 0 {
@@ -86,14 +85,14 @@ pub(crate) fn header_part(record: &XLogRecord) -> XLogRecord<'static> {
 }
 
 /// Image length of a consistent block image header
-fn image_header(c: &mut &[u8], page_magic: u16) -> Option<u16> {
+fn image_header(c: &mut &[u8]) -> Option<u16> {
     let mut h = XLogRecordBlockImageHeader {
         image_length: c.u16()?,
         hole_offset: c.u16()?,
         hole_length: 0,
         info: c.u8()?,
     };
-    let compressed = h.is_compressed(page_magic);
+    let compressed = h.is_compressed();
     let has_hole = h.has_hole();
     h.hole_length = match (compressed, has_hole) {
         (true, true) => c.u16()?,
@@ -115,7 +114,7 @@ fn image_header(c: &mut &[u8], page_magic: u16) -> Option<u16> {
 
 #[cfg(test)]
 mod tests {
-    use walrus::pg::walparser::{XLP_PAGE_MAGIC_PG15, XLogRecordHeader};
+    use walrus::pg::walparser::XLogRecordHeader;
 
     use super::*;
 
@@ -129,7 +128,7 @@ mod tests {
             total_record_length: bytes.len() as u32,
             ..Default::default()
         };
-        walk(header, &bytes, XLP_PAGE_MAGIC_PG15, |_| true)
+        walk(header, &bytes, |_| true)
     }
 
     /// Block 0 carrying only a 4-byte image whose header ends in `image`
