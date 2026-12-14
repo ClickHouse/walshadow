@@ -348,6 +348,7 @@ async fn object_store_database_in_tablespace() {
         application_name: "walshadow-tablespace-push".into(),
         sslmode: SslMode::Disable,
         tls: TlsParams::default(),
+        tls_server_name: None,
     };
     walrus::pg::backup::push::handle(&settings, storage.clone(), Default::default(), pg)
         .await

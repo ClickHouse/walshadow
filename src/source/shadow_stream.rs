@@ -1140,6 +1140,7 @@ pub mod fake_source {
             application_name: "fake-source".into(),
             sslmode: SslMode::Disable,
             tls: Default::default(),
+            tls_server_name: None,
         }
     }
 

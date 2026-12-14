@@ -104,6 +104,7 @@ async fn full_pipeline_source_to_filtered_segments_on_disk() {
         application_name: "walshadow-test".into(),
         sslmode: SslMode::Disable,
         tls: TlsParams::default(),
+        tls_server_name: None,
     };
     let mut feed = SourceFeed::connect(&pgcfg)
         .await
@@ -344,6 +345,7 @@ async fn pre_rotated_pg_class_seed_keeps_catalog_writes() {
         application_name: "walshadow-pre-rotated".into(),
         sslmode: SslMode::Disable,
         tls: TlsParams::default(),
+        tls_server_name: None,
     };
     let mut feed = SourceFeed::connect(&pgcfg)
         .await
@@ -573,6 +575,7 @@ async fn sidecar_sql_client_negotiates_tls_over_tcp() {
         application_name: "walshadow-tls-test".into(),
         sslmode: SslMode::Require,
         tls: TlsParams::default(),
+        tls_server_name: None,
     };
     let mut feed = SourceFeed::connect(&pgcfg)
         .await
@@ -644,6 +647,7 @@ async fn shutdown_mid_segment_then_resume_from_start_lsn_continues() {
         application_name: "walshadow-shutdown".into(),
         sslmode: SslMode::Disable,
         tls: TlsParams::default(),
+        tls_server_name: None,
     };
     let mut feed = SourceFeed::connect(&pgcfg)
         .await

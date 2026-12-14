@@ -32,6 +32,10 @@ pub struct SourceConn {
     pub dbname: String,
     #[serde(deserialize_with = "de_sslmode")]
     pub sslmode: SslMode,
+    /// Name matched against server certificate when `host` differs, eg an IP.
+    /// Unset uses `host`
+    #[serde(deserialize_with = "crate::toml_de::de_nonempty")]
+    pub tls_server_name: Option<String>,
     #[serde(deserialize_with = "crate::toml_de::de_nonempty")]
     pub slot: Option<String>,
 }
@@ -46,6 +50,7 @@ impl Default for SourceConn {
             dbname: String::new(),
             // libpq default, matching `PgConfig::resolve`
             sslmode: SslMode::Prefer,
+            tls_server_name: None,
             slot: None,
         }
     }
@@ -61,6 +66,7 @@ impl std::fmt::Debug for SourceConn {
             .field("password", &self.password.as_ref().map(|_| "***"))
             .field("dbname", &self.dbname)
             .field("sslmode", &self.sslmode)
+            .field("tls_server_name", &self.tls_server_name)
             .field("slot", &self.slot)
             .finish()
     }
@@ -102,6 +108,7 @@ impl SourceConn {
             application_name: "walshadow".into(),
             sslmode: self.sslmode,
             tls: TlsParams::resolve(&walrus::config::Vars::default()),
+            tls_server_name: self.tls_server_name.clone(),
         }
     }
 

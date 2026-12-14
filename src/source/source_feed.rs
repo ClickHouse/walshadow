@@ -609,7 +609,7 @@ pub async fn open_sql_client(cfg: &PgConfig) -> Result<Client> {
         if cfg.sslmode == SslMode::Disable {
             Box::new(raw)
         } else {
-            let (sock, _used_tls) = maybe_upgrade(raw, &cfg.host, cfg.sslmode, &cfg.tls)
+            let (sock, _used_tls) = maybe_upgrade(raw, cfg.tls_name(), cfg.sslmode, &cfg.tls)
                 .await
                 .with_context(|| format!("tls negotiation against {addr}"))?;
             sock
@@ -645,6 +645,7 @@ mod tests {
             application_name: "source-timeout-test".into(),
             sslmode: SslMode::Disable,
             tls: Default::default(),
+            tls_server_name: None,
         }
     }
 

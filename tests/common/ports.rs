@@ -150,5 +150,6 @@ pub fn pg_cfg(sh: &Shadow, application_name: &str) -> PgConfig {
         application_name: application_name.into(),
         sslmode: SslMode::Disable,
         tls: TlsParams::default(),
+        tls_server_name: None,
     }
 }
