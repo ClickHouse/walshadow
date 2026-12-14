@@ -11,6 +11,11 @@ Accepted PostgreSQL form:
 postgres://user:password@host:5432/database?sslmode=require&slot=walshadow
 ```
 
+When `host` differs from the name on the server certificate, such as an IP,
+add `tls_server_name=<name>` so `verify-full` checks the certificate against
+that name and sends it as SNI. Config file key is `tls_server_name` under
+`[source]`
+
 Accepted ClickHouse forms:
 
 ```text

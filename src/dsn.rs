@@ -11,6 +11,7 @@ use thiserror::Error;
 use tokio_postgres::config::Host;
 use toml::{Table, Value};
 use url::{ParseError, Url};
+use walrus::pg::replication::tls::SslMode;
 
 #[derive(Debug, Error)]
 pub enum DsnError {
@@ -73,7 +74,7 @@ fn redacted(url: &str) -> String {
     format!("{base}?{query}")
 }
 
-const PG_PARAMS: &str = "sslmode, slot, host, port, user, password, dbname";
+const PG_PARAMS: &str = "sslmode, tls_server_name, slot, host, port, user, password, dbname";
 const CH_PARAMS: &str = "secure, tls_server_name, compression, database, user, password, port";
 
 /// `postgres://user:pass@host:5432/dbname?sslmode=require&slot=walshadow`
@@ -94,6 +95,7 @@ pub fn source_table(url: &str) -> Result<Table, DsnError> {
         parse_port(url, port)?;
     }
     let mut slot = None;
+    let mut tls_server_name = None;
     let mut host_set = false;
     let mut port_set = false;
     let mut sslmode = None;
@@ -103,9 +105,12 @@ pub fn source_table(url: &str) -> Result<Table, DsnError> {
         let key = decode(url, raw_key)?.to_ascii_lowercase();
         if key == "slot" {
             slot = Some(decode(url, raw_value)?);
+        } else if key == "tls_server_name" {
+            tls_server_name = Some(decode(url, raw_value)?);
         } else if key == "sslmode" {
-            sslmode = Some(decode(url, raw_value)?);
-            retained.push(format!("{key}={raw_value}"));
+            let v = decode(url, raw_value)?;
+            SslMode::parse(&v).map_err(|e| invalid(url, "PostgreSQL", e))?;
+            sslmode = Some(v);
         } else if matches!(
             key.as_str(),
             "host" | "port" | "user" | "password" | "dbname"
@@ -143,7 +148,9 @@ pub fn source_table(url: &str) -> Result<Table, DsnError> {
     if let Some(v) = slot {
         out.insert("slot".into(), v.into());
     }
-    // Parse above accepted it, so it names a mode tokio-postgres supports
+    if let Some(v) = tls_server_name {
+        out.insert("tls_server_name".into(), v.into());
+    }
     if let Some(v) = sslmode {
         out.insert("sslmode".into(), v.into());
     }
@@ -332,14 +339,17 @@ mod tests {
 
     #[test]
     fn source_url_full() {
-        let t = source_table("postgres://repl:s3cret@db.example:5433/app?sslmode=require&slot=ws")
-            .unwrap();
-        assert_eq!(s(&t, "host"), "db.example");
+        let t = source_table(
+            "postgres://repl:s3cret@10.0.0.5:5433/app?sslmode=verify-full&slot=ws&tls_server_name=db.example",
+        )
+        .unwrap();
+        assert_eq!(s(&t, "host"), "10.0.0.5");
+        assert_eq!(s(&t, "tls_server_name"), "db.example");
         assert_eq!(i(&t, "port"), 5433);
         assert_eq!(s(&t, "user"), "repl");
         assert_eq!(s(&t, "password"), "s3cret");
         assert_eq!(s(&t, "dbname"), "app");
-        assert_eq!(s(&t, "sslmode"), "require");
+        assert_eq!(s(&t, "sslmode"), "verify-full");
         assert_eq!(s(&t, "slot"), "ws");
     }
 
@@ -416,6 +426,11 @@ mod tests {
     fn source_url_uses_postgres_validation() {
         let e = source_table("postgres://h/d?sslmode=maybe").unwrap_err();
         assert!(matches!(e, DsnError::Invalid { .. }), "{e}");
+        let e = source_table("postgres://h/d?port=abc").unwrap_err();
+        assert!(
+            matches!(e, DsnError::Invalid { .. }) && e.to_string().contains("port"),
+            "{e}"
+        );
     }
 
     #[test]

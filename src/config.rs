@@ -2387,10 +2387,12 @@ mod tests {
     fn source_conn_parses_string_and_integer_port() {
         let root: toml::Table = toml::from_str(
             "[source]\nhost = \"db.internal\"\nport = 5433\nuser = \"repl\"\n\
-             password = \"pw\"\ndbname = \"app\"\nsslmode = \"require\"\n",
+             password = \"pw\"\ndbname = \"app\"\nsslmode = \"require\"\n\
+             tls_server_name = \"primary.example\"\n",
         )
         .unwrap();
         let conn = SourceConn::from_table(&root).unwrap();
+        assert_eq!(conn.to_pg_config().tls_name(), "primary.example");
         assert_eq!(conn.host, "db.internal");
         assert_eq!(conn.port, 5433);
         assert_eq!(conn.user, "repl");
