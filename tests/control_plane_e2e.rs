@@ -1566,6 +1566,7 @@ async fn boot_redials_while_another_consumer_holds_the_slot() {
             application_name: "slot-holder".into(),
             sslmode: walrus::pg::replication::tls::SslMode::Disable,
             tls: Default::default(),
+            tls_server_name: None,
         };
         let mut holder = walshadow::source_feed::SourceFeed::connect(&cfg).await?;
         holder

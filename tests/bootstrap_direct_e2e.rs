@@ -140,6 +140,7 @@ async fn direct_source_self_hosted_via_replication_protocol() {
         application_name: "walshadow-bootstrap-direct".into(),
         sslmode: SslMode::Disable,
         tls: TlsParams::default(),
+        tls_server_name: None,
     };
     let opts = BaseBackupOpts {
         label: "bootstrap-direct".into(),

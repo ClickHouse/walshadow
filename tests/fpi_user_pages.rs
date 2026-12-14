@@ -145,6 +145,7 @@ async fn attach(source: &Shadow) -> (SourceFeed, WalStream) {
         application_name: "fpi-user-pages".into(),
         sslmode: SslMode::Disable,
         tls: TlsParams::default(),
+        tls_server_name: None,
     };
     let mut feed = SourceFeed::connect(&pgcfg)
         .await

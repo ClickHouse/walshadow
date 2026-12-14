@@ -1754,6 +1754,7 @@ mod tests {
             application_name: "misplaced".into(),
             sslmode: walrus::pg::replication::tls::SslMode::Disable,
             tls: Default::default(),
+            tls_server_name: None,
         };
         (dir, cfg)
     }

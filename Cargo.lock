@@ -2849,9 +2849,9 @@ checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 
 [[package]]
 name = "wal-rus"
-version = "0.5.0"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9f9c7cf73d0635ab2977a23b4f795d6a2bf6380a4883756f52c590e714697906"
+checksum = "2f730aa5c26ec4417df97ca74d0967095cddb53dd894acaa8aec591abb554420"
 dependencies = [
  "anyhow",
  "async-compression",

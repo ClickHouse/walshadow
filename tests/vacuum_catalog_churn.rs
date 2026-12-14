@@ -368,6 +368,7 @@ async fn attach(source: &Shadow, app_name: &str) -> (SourceFeed, WalStreamBuilde
         application_name: app_name.into(),
         sslmode: SslMode::Disable,
         tls: TlsParams::default(),
+        tls_server_name: None,
     };
     let mut feed = SourceFeed::connect(&pgcfg)
         .await
