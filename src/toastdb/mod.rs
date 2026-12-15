@@ -158,6 +158,8 @@ pub struct Inner {
     /// Open logs by id, replaced whole on change. Readers pin a copy and
     /// fall back to holding the lock while planning when it lacks a file
     files: RwLock<Arc<Files>>,
+    /// Sealed segment lengths, fixed once sealed
+    sealed: Mutex<HashMap<u32, u64>>,
     /// Gate per `(db, rel)`, held by each seed page or heap copy and each
     /// migrating mirror rewrite, so rows read before a rewrite land before it
     seeding: Mutex<HashMap<(u32, u32), SeedGate>>,
@@ -605,6 +607,10 @@ impl Inner {
         if let Some(id) = meta.added.keys().find(|id| !files.contains_key(id)) {
             return Err(missing_file(*id));
         }
+        let mut sealed = HashMap::default();
+        for (&id, file) in files.iter().filter(|(id, _)| **id != file_of(len)) {
+            sealed.insert(id, file.metadata()?.len());
+        }
         File::open(&dir)?.sync_all()?;
         File::open(dir.parent().unwrap_or(&dir))?.sync_all()?;
         published.freed.retain(|f, _| files.contains_key(f));
@@ -642,6 +648,7 @@ impl Inner {
                 freezes: 0,
             })),
             files: RwLock::new(Arc::new(files)),
+            sealed: Mutex::new(sealed),
             seeding: Mutex::default(),
             pending: Mutex::new(0),
             urgent_puts: AtomicUsize::new(0),
@@ -695,6 +702,7 @@ impl Inner {
         self.doomed.lock().expect("toastdb doomed poisoned").clear();
         *self.damage.lock().expect("toastdb damage poisoned") = None;
         *files = Arc::default();
+        self.sealed().clear();
         let active = Arc::new(
             OpenOptions::new()
                 .read(true)
@@ -744,6 +752,10 @@ impl Inner {
     fn edit_files(&self, edit: impl FnOnce(&mut Files)) {
         let mut files = self.files.write().expect("toastdb files poisoned");
         edit(Arc::make_mut(&mut files));
+    }
+
+    fn sealed(&self) -> MutexGuard<'_, HashMap<u32, u64>> {
+        self.sealed.lock().expect("toastdb sealed poisoned")
     }
 
     fn published(&self) -> MutexGuard<'_, Manifest> {
@@ -885,6 +897,7 @@ impl Inner {
                 .create_new(true)
                 .open(self.dir.join(log_name(id)))?;
             File::open(&self.dir)?.sync_all()?;
+            self.sealed().insert(file_of(w.len), offset_of(w.len));
             w.active = Arc::new(file);
             self.edit_files(|f| {
                 f.insert(id, w.active.clone());
@@ -1165,25 +1178,33 @@ impl Inner {
         self.remove_forgotten()?;
         let started = Instant::now();
         let epoch = self.epoch.load(Relaxed);
-        let victims = self.sparse_segments()?;
+        let victims = self.sparse_segments();
         if victims.is_empty() {
             return Ok(());
         }
         let moves = self.live_bodies(&victims)?;
         let bytes: u64 = moves.iter().map(|m| u64::from(m.body.len)).sum();
-        ensure_room(&self.writer().active, bytes)?;
+        let active = self.writer().active.clone();
+        ensure_room(&active, bytes)?;
         let moved = self.relocate(&victims, &moves, epoch)?;
         // Clearing the store can reuse segment IDs.
         let mut w = self.writer_in(epoch)?;
         let forget: Vec<_> = victims.iter().map(|v| Entry::Forget(v.0)).collect();
         self.append_apply(&mut w, &forget)?;
-        self.sync_active(&w)?;
+        let active = w.active.clone();
         drop(w);
+        // A rotation in between syncs this segment too
+        self.sync_log(&active)?;
         self.edit_files(|files| {
             for v in &victims {
                 files.remove(&v.0);
             }
         });
+        let mut sealed = self.sealed();
+        for v in &victims {
+            sealed.remove(&v.0);
+        }
+        drop(sealed);
         let doomed = victims.iter().map(|v| v.0);
         self.doomed
             .lock()
@@ -1213,33 +1234,39 @@ impl Inner {
     }
 
     /// Sparsest sealed segments within the copy budget whose entries a
-    /// published manifest already covers
-    fn sparse_segments(&self) -> io::Result<Vec<Victim>> {
+    /// published manifest already covers. Scan copies so puts never wait on it
+    fn sparse_segments(&self) -> Vec<Victim> {
         let (first, freed) = {
             let published = self.published();
             (file_of(published.covered), published.freed.clone())
         };
-        let meta = self.meta.read().expect("toastdb meta poisoned");
+        let added = self
+            .meta
+            .read()
+            .expect("toastdb meta poisoned")
+            .added
+            .clone();
+        let sealed = self.sealed().clone();
         let mut sparse = Vec::new();
-        for (&id, file) in self.files().iter() {
-            let size = file.metadata()?.len();
-            let added = meta.added.get(&id).copied().unwrap_or(0);
+        for (id, size) in sealed {
+            let added = added.get(&id).copied().unwrap_or(0);
             let live = added.saturating_sub(freed.get(&id).copied().unwrap_or(0));
             if id < first && 2 * live < size {
-                sparse.push((live, id, file.clone(), size));
+                sparse.push((live, id, size));
             }
         }
         sparse.sort_unstable_by_key(|s| (s.0, s.1));
+        let files = self.files();
         let mut victims = Vec::new();
         let mut budget = COMPACT_BYTES;
-        for (live, id, file, size) in sparse {
+        for (live, id, size) in sparse {
             if live > budget && !victims.is_empty() {
                 break;
             }
             budget = budget.saturating_sub(live);
-            victims.push((id, file, size));
+            victims.push((id, files[&id].clone(), size));
         }
-        Ok(victims)
+        victims
     }
 
     /// Chunks still referenced by the index, in log address order
@@ -2293,6 +2320,16 @@ mod tests {
         }
     }
 
+    /// Sealed lengths cached for victim selection, read from disk
+    fn sealed_on_disk(db: &Inner) -> HashMap<u32, u64> {
+        let active = file_of(db.writer().len);
+        db.files()
+            .iter()
+            .filter(|(id, _)| **id != active)
+            .map(|(&id, f)| (id, f.metadata().unwrap().len()))
+            .collect()
+    }
+
     /// Dead sealed segments go without a copy and sparse ones move their
     /// live bodies to the active one first
     #[tokio::test]
@@ -2319,6 +2356,7 @@ mod tests {
         );
         release(&db, 1000).await;
         same_wide(&db, &mem, 1000).await;
+        assert_eq!(*db.sealed(), sealed_on_disk(&db));
 
         // Budget takes the dead segment and stops before the sparse one
         db.compact().unwrap();
@@ -2327,6 +2365,7 @@ mod tests {
         db.compact().unwrap();
         assert!(!dir.path().join("toast.1.log").exists());
         same_wide(&db, &mem, 1000).await;
+        assert_eq!(*db.sealed(), sealed_on_disk(&db));
 
         // Strays nothing references go at the next open
         drop(db);
@@ -2337,6 +2376,7 @@ mod tests {
         assert!(!dir.path().join("toast.77.run").exists());
         assert!(!logs(dir.path()).contains("toast.1.log"));
         same_wide(&db, &mem, 1000).await;
+        assert_eq!(*db.sealed(), sealed_on_disk(&db));
     }
 
     /// A plan naming a file the pinned registry lacks plans again holding
@@ -2402,7 +2442,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = ToastDb::open(dir.path()).unwrap();
         seal_sparse_first_segment(&db).await;
-        let victims = db.sparse_segments().unwrap();
+        let victims = db.sparse_segments();
         let moves = db.live_bodies(&victims).unwrap();
         assert_eq!(moves.len(), 1, "slot 0 is the only live slot in segment 0");
         let newer = ToastRow {
@@ -2423,7 +2463,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = ToastDb::open(dir.path()).unwrap();
         seal_sparse_first_segment(&db).await;
-        let victims = db.sparse_segments().unwrap();
+        let victims = db.sparse_segments();
         let moves = db.live_bodies(&victims).unwrap();
         assert_eq!(moves.len(), 1);
         let key = slot_key((1, 2, 0, 0), 0, 1);
@@ -2449,7 +2489,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = ToastDb::open(dir.path()).unwrap();
         seal_sparse_first_segment(&db).await;
-        let victims = db.sparse_segments().unwrap();
+        let victims = db.sparse_segments();
         let moves = db.live_bodies(&victims).unwrap();
         let log = OpenOptions::new()
             .write(true)
@@ -2475,7 +2515,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = ToastDb::open(dir.path()).unwrap();
         seal_sparse_first_segment(&db).await;
-        let victims = db.sparse_segments().unwrap();
+        let victims = db.sparse_segments();
         assert_eq!(victims.iter().map(|v| v.0).collect::<Vec<_>>(), [0]);
         drop(victims);
         let path = dir.path().join(LOG);
@@ -3103,7 +3143,7 @@ mod tests {
             mem.put(&[row]).await.unwrap();
         }
         release(&db, 2).await;
-        let victims = db.sparse_segments().unwrap();
+        let victims = db.sparse_segments();
         let moves = db.live_bodies(&victims).unwrap();
         let epoch = db.epoch.load(Relaxed);
         assert_eq!(db.relocate(&victims, &moves, epoch).unwrap(), 1);
@@ -3202,7 +3242,7 @@ mod tests {
             })
             .await
             .unwrap();
-            let victims = db.sparse_segments().unwrap();
+            let victims = db.sparse_segments();
             assert_eq!(victims.iter().map(|v| v.0).collect::<Vec<_>>(), [0]);
             assert_eq!(db.live_bodies(&victims).unwrap().len(), 3);
             drop(victims);
