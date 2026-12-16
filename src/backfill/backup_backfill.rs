@@ -119,6 +119,7 @@ async fn run_base_backup_pass(ctx: &PassContext, reqs: &[BackupRequest]) -> Resu
         max_rate_kib: None,
         // WAL rides the live stream; the tar only feeds the page walk
         wal: false,
+        no_wait: false,
     };
     let source = Box::new(DirectSource::new(ctx.pg.clone(), opts));
     // Tag S per rel: backup B ≥ S, live stream covers (S, ∞)

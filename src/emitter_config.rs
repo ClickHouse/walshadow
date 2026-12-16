@@ -597,7 +597,7 @@ impl BackupBackend for S3Backend {
             region: bk.region.clone().unwrap_or_else(|| "us-east-1".into()),
             creds,
             endpoint: bk.endpoint.clone(),
-            force_path_style: bk.force_path_style,
+            path_style: bk.force_path_style,
         }))
     }
 }
@@ -619,6 +619,7 @@ impl BackupBackend for GcsBackend {
                 prefix,
                 credentials_path: bk.credentials_path.clone(),
                 endpoint: bk.endpoint.clone(),
+                disable_http2_client: false,
             },
         ))
     }
@@ -2593,7 +2594,7 @@ mod tests {
         assert_eq!(s3.prefix, "walshadow/prefix");
         assert_eq!(s3.region, "eu-west-1");
         assert_eq!(s3.endpoint.as_deref(), Some("https://minio.internal"));
-        assert!(s3.force_path_style);
+        assert!(s3.path_style);
         let Static(cr) = s3.creds else { panic!() };
         assert_eq!(cr.access_key, "AK");
         assert_eq!(cr.secret_key, "SK");

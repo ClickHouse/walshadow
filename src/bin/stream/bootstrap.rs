@@ -223,6 +223,7 @@ pub(crate) async fn run_bootstrap(
                 no_verify_checksums: false,
                 max_rate_kib: args.bootstrap_max_rate_kib,
                 wal: hydrate.is_none(),
+                no_wait: false,
             };
             (Box::new(DirectSource::new(src_cfg.clone(), opts)), hydrate)
         }
