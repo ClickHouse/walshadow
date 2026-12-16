@@ -148,6 +148,7 @@ async fn direct_source_self_hosted_via_replication_protocol() {
         no_verify_checksums: false,
         max_rate_kib: None,
         wal: false,
+        no_wait: false,
     };
     let direct = DirectSource::new(pgcfg, opts);
 
@@ -306,6 +307,7 @@ async fn dropped_direct_source_ends_base_backup() {
         no_verify_checksums: false,
         max_rate_kib: Some(32),
         wal: false,
+        no_wait: false,
     };
     let direct = DirectSource::new(ports::pg_cfg(&source, "walshadow-drop"), opts);
     let sink = Arc::new(SignalSink(tokio::sync::Notify::new()));
