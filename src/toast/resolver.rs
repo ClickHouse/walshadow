@@ -4,6 +4,7 @@
 //! record LSN. `ReplacingMergeTree` reclaims tombstoned chunk bodies
 
 use std::collections::BTreeMap;
+use std::ops::RangeInclusive;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
@@ -947,24 +948,74 @@ impl ClickHouseChunkStore {
         after: Option<ScanKey>,
         limit: usize,
     ) -> Result<Vec<ToastRow>, ChunkStoreError> {
+        self.scan_range(db_oid, toast_relid, 0..=u32::MAX, after, limit)
+            .await
+    }
+
+    pub async fn scan_range(
+        &self,
+        db_oid: u32,
+        toast_relid: u32,
+        blocks: RangeInclusive<u32>,
+        after: Option<ScanKey>,
+        limit: usize,
+    ) -> Result<Vec<ToastRow>, ChunkStoreError> {
         let table = self.toast_table(db_oid, toast_relid);
-        // Leading `blkno` bound lets the primary key skip scanned granules
+        let start = after.map_or(*blocks.start(), |(block, _, _)| block.max(*blocks.start()));
+        let end = blocks.end();
+        // ClickHouse only extracts the block bounds from this predicate
         let past = after.map_or_else(String::new, |(b, o, l)| {
-            format!("WHERE `blkno` >= {b} AND (`blkno`, `offnum`, `_lsn`) > ({b}, {o}, {l})\n")
+            format!(" AND (`blkno`, `offnum`, `_lsn`) > ({b}, {o}, {l})")
         });
         let sql = format!(
             "SELECT `blkno`, `offnum`, `chunk_id`, `chunk_seq`, `chunk_data`, `_lsn`\n\
-             FROM {table}\n{past}ORDER BY `blkno`, `offnum`, `_lsn` LIMIT {limit}"
+             FROM {table} WHERE `blkno` >= {start} AND `blkno` <= {end}{past}\n\
+             ORDER BY `blkno`, `offnum`, `_lsn` LIMIT {limit}"
         );
+        self.scan_query(&sql, |block, out| {
+            read_scan_block(block, db_oid, toast_relid, out)
+        })
+        .await
+    }
+
+    pub(crate) async fn next_scan_block(
+        &self,
+        db_oid: u32,
+        toast_relid: u32,
+        start: u32,
+    ) -> Result<Option<u32>, ChunkStoreError> {
+        let table = self.toast_table(db_oid, toast_relid);
+        let sql = format!(
+            "SELECT `blkno` FROM {table} WHERE `blkno` >= {start} ORDER BY `blkno` LIMIT 1"
+        );
+        self.scan_query(&sql, |block, out| {
+            if block.n_rows() == 0 {
+                return Ok(());
+            }
+            let (_, bytes) = block
+                .column(0)
+                .and_then(|column| column.fixed())
+                .ok_or_else(|| scan_shape(0))?;
+            *out = Some(u32::from_le_bytes(
+                bytes.try_into().map_err(|_| scan_shape(0))?,
+            ));
+            Ok(())
+        })
+        .await
+    }
+
+    async fn scan_query<A: Default>(
+        &self,
+        sql: &str,
+        parse: impl Fn(&Block, &mut A) -> Result<(), EmitterError>,
+    ) -> Result<A, ChunkStoreError> {
         let mut state = self.slot().await;
-        let rows = self
-            .query_locked(&mut state, &sql, &QueryOpts::new(), |block, out| {
-                read_scan_block(block, db_oid, toast_relid, out)
-            })
-            .await;
-        match rows {
-            Err(e) if is_missing_mirror(&e) => Ok(Vec::new()),
-            rows => rows.map_err(|e| ChunkStoreError::Clickhouse(e.to_string())),
+        match self
+            .query_locked(&mut state, sql, &QueryOpts::new(), parse)
+            .await
+        {
+            Err(e) if is_missing_mirror(&e) => Ok(A::default()),
+            result => result.map_err(|e| ChunkStoreError::Clickhouse(e.to_string())),
         }
     }
 }

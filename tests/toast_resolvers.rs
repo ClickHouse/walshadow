@@ -24,13 +24,18 @@ mod fx;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use walshadow::backfill::toast_migration::Migration;
 use walshadow::emit::stats::EmitterStats;
 use walshadow::emitter_config::{EmitterConfig, InstanceConfig};
+use walshadow::manifest::SourceIdentity;
+use walshadow::pos::{Monotone, Pos};
 use walshadow::spill::ToastDelete;
 use walshadow::toast::fetched::FetchedValue;
 use walshadow::toast::{
     ChunkStore, ChunkStoreError, ClickHouseChunkStore, ToastResolver, ToastRow,
 };
+use walshadow::toastdb::ToastDb;
+use walshadow::toastdb::migration::LocalState;
 
 fn assembled(body: &[u8]) -> FetchedValue {
     FetchedValue::Assembled(body.to_vec())
@@ -749,10 +754,9 @@ async fn ch_chunk_store_scans_every_mirror_row() {
         "CREATE TABLE {DB}.pg_toast_x (a UInt8) ENGINE = Memory"
     ))
     .expect("create unrelated table");
-    let store = ClickHouseChunkStore::new(walshadow::config::DestEmitter::new(
-        Arc::new(config(ch.port)),
-        None,
-    ));
+    let mut cfg = config(ch.port);
+    cfg.retry.max_attempts = 1;
+    let store = ClickHouseChunkStore::new(walshadow::config::DestEmitter::new(Arc::new(cfg), None));
     assert_eq!(store.mirrors().await.unwrap(), Vec::new());
 
     // Separate puts keep each version: one block collapses equal keys
@@ -761,9 +765,14 @@ async fn ch_chunk_store_scans_every_mirror_row() {
         tomb(16900, (0, 1), 0x20),
         row(16900, 8, 0, (0, 1), 0x30, b"b"),
         row(16900, 8, 1, (0, 2), 0x31, b""),
-        row(16900, 9, 0, (2, 1), 0x40, b"c"),
+        row(16900, 9, 0, (8191, 1), 0x40, b"c"),
+        row(16900, 10, 0, (8192, 1), 0x41, b"d"),
+        row(16900, 11, 0, (u32::MAX, 1), 0x50, b"e"),
     ];
-    for r in &rows {
+    store.put(&rows[..1]).await.unwrap();
+    ch.query(&format!("SYSTEM STOP MERGES {DB}.pg_toast_{SRC_DB}_16900"))
+        .unwrap();
+    for r in &rows[1..] {
         store.put(std::slice::from_ref(r)).await.unwrap();
     }
     store
@@ -788,8 +797,84 @@ async fn ch_chunk_store_scans_every_mirror_row() {
     assert_eq!(got, rows);
     assert!(got[1].is_tombstone());
     assert_eq!(
+        store
+            .scan_range(SRC_DB, 16900, 0..=8191, Some((0, 1, 0x20)), 8)
+            .await
+            .unwrap(),
+        rows[2..5],
+    );
+    assert_eq!(
+        store
+            .scan_range(SRC_DB, 16900, 8192..=u32::MAX, None, 8)
+            .await
+            .unwrap(),
+        rows[5..],
+    );
+    assert_eq!(
         store.scan(SRC_DB, 70000, None, 2).await.unwrap(),
         Vec::new(),
         "absent mirror reads empty"
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let local = ToastDb::open(dir.path()).unwrap();
+    let floor = Monotone::new(Pos::ZERO);
+    let migration = Migration {
+        store: local.clone(),
+        mirror: store,
+        floor: floor.watch(),
+        source: SourceIdentity {
+            system_id: 5,
+            timeline: 1,
+            timeline_begin: Pos::ZERO,
+        },
+        from: Pos::ZERO,
+    };
+    migration.begin().await.unwrap();
+
+    let broken = format!("{DB}.pg_toast_{SRC_DB}_16902");
+    ch.query(&format!(
+        "CREATE TABLE {broken} (blkno Nullable(UInt32), offnum UInt16, chunk_id UInt32,
+         chunk_seq UInt32, chunk_data String, _lsn UInt64) ENGINE = Memory"
+    ))
+    .unwrap();
+    ch.query(&format!(
+        "INSERT INTO {broken} VALUES (8192, 1, 1, 0, 'f', 96)"
+    ))
+    .unwrap();
+    let err = migration.run().await.unwrap_err();
+    assert!(err.to_string().contains("next block from 8192"), "{err:#}");
+    assert!(format!("{err:#}").contains("toast scan: column 0"));
+    ch.query(&format!(
+        "INSERT INTO {broken} VALUES (0, 1, 2, 0, 'h', 96)"
+    ))
+    .unwrap();
+    let err = migration.run().await.unwrap_err();
+    assert!(err.to_string().contains("blocks 0 through 8191"), "{err:#}");
+    ch.query(&format!("DROP TABLE {broken}")).unwrap();
+    migration
+        .mirror
+        .put(&[row(16902, 1, 0, (0, 1), 0x60, b"f")])
+        .await
+        .unwrap();
+    let complete = format!("{DB}.pg_toast_{SRC_DB}_16900");
+    ch.query(&format!("RENAME TABLE {complete} TO {DB}.copied_mirror"))
+        .unwrap();
+    ch.query(&format!(
+        "CREATE TABLE {complete} (blkno UInt32) ENGINE = Memory"
+    ))
+    .unwrap();
+
+    migration.run().await.unwrap();
+    assert_eq!(local.state().unwrap(), LocalState::Ready);
+    for (id, body) in [(9, b"c"), (10, b"d"), (11, b"e")] {
+        assert_eq!(
+            local.fetch(SRC_DB, 16900, id, u64::MAX, 1).await.unwrap(),
+            assembled(body),
+        );
+    }
+    assert_eq!(
+        local.fetch(SRC_DB, 16902, 1, u64::MAX, 1).await.unwrap(),
+        assembled(b"f"),
     );
 }
