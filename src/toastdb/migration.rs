@@ -1,13 +1,16 @@
 //! Migration steps, and the store a migration writes through while the old
 //! mode serves reads
 
+use std::collections::BTreeMap;
+use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 
-use super::state;
 pub use super::state::LocalState;
+use super::state::{self, SEED_PROGRESS};
 use super::{Inner, ToastDb, open_configured};
 use crate::config::DestEmitter;
 use crate::emit::stats::EmitterStats;
@@ -15,7 +18,29 @@ use crate::emitter_config::{ToastMode, ToastSettings};
 use crate::manifest::SourceIdentity;
 use crate::pos::{Floor, Pos};
 use crate::toast::fetched::FetchedValue;
-use crate::toast::{ChunkStore, ChunkStoreError, ClickHouseChunkStore, ToastResolver, ToastRow};
+use crate::toast::{
+    ChunkStore, ChunkStoreError, ClickHouseChunkStore, ScanKey, ToastResolver, ToastRow,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) enum SeedCursor {
+    Block(u32),
+    After(ScanKey),
+    Done,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) struct MirrorSeed {
+    pub cursor: SeedCursor,
+    pub rows: u64,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct SeedProgress {
+    store_id: u64,
+    end: u64,
+    pub mirrors: BTreeMap<String, MirrorSeed>,
+}
 
 impl Inner {
     pub fn dir(&self) -> &Path {
@@ -24,6 +49,42 @@ impl Inner {
 }
 
 impl ToastDb {
+    pub(crate) async fn seed_progress(&self) -> Result<SeedProgress, ChunkStoreError> {
+        let store_id = self
+            .id()?
+            .ok_or_else(|| io::Error::other("toastdb migration needs a store identity"))?;
+        match tokio::fs::read(self.dir.join(SEED_PROGRESS)).await {
+            Ok(bytes) => {
+                if let Ok(progress) = serde_json::from_slice::<SeedProgress>(&bytes)
+                    && progress.store_id == store_id
+                    && progress.end <= self.writer().len
+                {
+                    return Ok(progress);
+                }
+                tracing::warn!(target: "walshadow::toast", "unusable TOAST seed cursor, restarting copy");
+                tokio::fs::remove_file(self.dir.join(SEED_PROGRESS)).await?;
+                crate::fs::fsync_dir(&self.dir).await?;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        Ok(SeedProgress {
+            store_id,
+            end: 0,
+            mirrors: BTreeMap::new(),
+        })
+    }
+
+    pub(crate) async fn save_seed_progress(
+        &self,
+        progress: &mut SeedProgress,
+    ) -> Result<(), ChunkStoreError> {
+        progress.end = self.sync().await?;
+        let bytes = serde_json::to_vec(progress).map_err(io::Error::from)?;
+        crate::fs::write_atomic(&self.dir, SEED_PROGRESS, &bytes).await?;
+        Ok(())
+    }
+
     /// Empty store a migration fills from floor `from`. WAL below `from`
     /// is the seed's to fill, so the empty log covers it
     pub async fn begin_migration(
@@ -47,7 +108,11 @@ impl ToastDb {
         };
         let end = self.sync().await?;
         let seeded = LocalState::Seeded { from, through, end };
-        self.blocking(move |s| state::write(&s.dir, seeded)).await
+        self.blocking(move |s| {
+            state::write(&s.dir, seeded)?;
+            super::remove_present(&s.dir.join(SEED_PROGRESS))
+        })
+        .await
     }
 
     pub async fn mark_ready(&self) -> Result<(), ChunkStoreError> {
@@ -223,6 +288,54 @@ mod tests {
 
     async fn fetch(store: &dyn ChunkStore, id: u32, max_lsn: u64) -> FetchedValue {
         store.fetch(1, 2, id, max_lsn, 4).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn seed_cursor_requires_intact_log_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = ToastDb::open(dir.path()).unwrap();
+        assert!(db.seed_progress().await.is_err());
+        db.begin_migration(&source(), 100.into()).await.unwrap();
+        let prefix = db.sync().await.unwrap();
+        db.seeding().put(&[birth(0, 1, 10)]).await.unwrap();
+        let mut progress = db.seed_progress().await.unwrap();
+        let saved = MirrorSeed {
+            cursor: SeedCursor::After((0, 1, 10)),
+            rows: 1,
+        };
+        let name = "pg_toast_1_2";
+        progress.mirrors.insert(name.into(), saved);
+        db.save_seed_progress(&mut progress).await.unwrap();
+        assert!(progress.end > prefix);
+        drop(db);
+
+        let db = ToastDb::open(dir.path()).unwrap();
+        db.recover_migration(&source(), 100.into()).await.unwrap();
+        assert_eq!(db.seed_progress().await.unwrap().mirrors[name], saved);
+        assert_eq!(
+            fetch(&db, 1, 100).await,
+            FetchedValue::Assembled(vec![1, 0, 10, 0])
+        );
+        drop(db);
+
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(dir.path().join("toast.0.log"))
+            .unwrap()
+            .set_len(prefix)
+            .unwrap();
+        let db = ToastDb::open(dir.path()).unwrap();
+        db.recover_migration(&source(), 100.into()).await.unwrap();
+        assert!(!dir.path().join(SEED_PROGRESS).exists());
+        db.put(&[birth(0, 2, 101)]).await.unwrap();
+        assert!(db.sync().await.unwrap() >= progress.end);
+        assert!(db.seed_progress().await.unwrap().mirrors.is_empty());
+
+        let checkpoint = dir.path().join(SEED_PROGRESS);
+        std::fs::write(&checkpoint, b"{").unwrap();
+        assert!(db.seed_progress().await.unwrap().mirrors.is_empty());
+        std::fs::create_dir(&checkpoint).unwrap();
+        assert!(db.seed_progress().await.is_err());
     }
 
     #[tokio::test]

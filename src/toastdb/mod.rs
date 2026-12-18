@@ -378,6 +378,10 @@ impl ToastDb {
         let covered = self.check_coverage(source, floor).is_ok();
         let lost_seed = matches!(state, LocalState::Seeded { end, .. } if end > len);
         if state == LocalState::Empty || (covered && !lost_seed) {
+            if matches!(state, LocalState::Migrating { .. }) {
+                // WAL can reuse a truncated log position after recovery
+                self.seed_progress().await?;
+            }
             return Ok(self.repair()?);
         }
         tracing::warn!(
@@ -1442,6 +1446,7 @@ fn catch_up(before: &View, now: &View, moves: &[Move], live: &mut [bool]) -> io:
 /// Delete manifest, log segments and runs
 fn wipe(dir: &Path) -> io::Result<()> {
     remove_present(&dir.join(MANIFEST))?;
+    remove_present(&dir.join(state::SEED_PROGRESS))?;
     for entry in std::fs::read_dir(dir)? {
         let name = entry?.file_name();
         if name.to_str().and_then(parse_name).is_some() {

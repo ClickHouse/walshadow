@@ -7,6 +7,7 @@ use std::path::Path;
 use std::time::SystemTime;
 
 pub(super) const STATE: &str = "toast.state";
+pub(super) const SEED_PROGRESS: &str = "toast.seed";
 /// Identity each clear renews, so a checkpoint can tell its store apart
 /// from one reset or put in its place
 const ID: &str = "toast.id";

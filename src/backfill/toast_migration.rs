@@ -3,20 +3,25 @@
 //! Every commit past boot floor `from` writes its chunks through the
 //! migrating store. Every mirror row is then copied with its own version. A
 //! floor publishes only after its puts, so mirror rows cover `from` and the
-//! store does once the copy syncs. Each page holds the seed gate, so a
+//! store does once the copy syncs. Each mirror holds the seed gate, so a
 //! truncate or rewrite the migrating store applies never precedes rows read
 //! before it
 
-use anyhow::Result;
+use std::future::Future;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
 use futures::FutureExt;
 
 use crate::manifest::SourceIdentity;
 use crate::pos::{Floor, Gate, Pos};
-use crate::toast::{ChunkStore, ClickHouseChunkStore};
+use crate::toast::{ChunkStore, ChunkStoreError, ClickHouseChunkStore, mirror_table_name};
 use crate::toastdb::ToastDb;
-use crate::toastdb::migration::LocalState;
+use crate::toastdb::migration::{LocalState, MirrorSeed, SeedCursor};
 
-const RETRY: std::time::Duration = std::time::Duration::from_secs(30);
+const RETRY: Duration = Duration::from_secs(30);
+const QUERY_TIMEOUT: Duration = Duration::from_secs(60);
+const SEED_BLOCKS: u32 = 8192;
 
 /// Mirror rows per seed page, about 32 MiB of full chunks
 const SEED_PAGE_ROWS: usize = if cfg!(feature = "test-support") {
@@ -41,7 +46,7 @@ impl Migration {
     pub fn run_retrying(self) -> impl Future<Output = ()> {
         async move {
             while let Err(e) = self.run().await {
-                tracing::error!(target: "walshadow::toast", error = %e, "toast migration failed, retrying");
+                tracing::error!(target: "walshadow::toast", error = %format_args!("{e:#}"), "toast migration failed, retrying");
                 tokio::time::sleep(RETRY).await;
             }
         }
@@ -88,33 +93,69 @@ impl Migration {
     async fn copy_mirrors(&self) -> Result<u64> {
         let mirror = &self.mirror;
         let seed = self.store.seeding();
-        for (db, rel) in mirror.mirrors().await? {
+        let mut progress = self.store.seed_progress().await?;
+        let mut mirrors = read_mirror(mirror.mirrors()).await?;
+        mirrors.sort_unstable();
+        for (db, rel) in mirrors {
+            let name = mirror_table_name(db, rel);
+            let mut saved = progress.mirrors.get(&name).copied().unwrap_or(MirrorSeed {
+                cursor: SeedCursor::Block(0),
+                rows: 0,
+            });
+            if saved.cursor == SeedCursor::Done {
+                continue;
+            }
             self.store.register(db, rel).await?;
-            let mut after = None;
-            let mut rows = 0;
             // Mirror TRUNCATE is a full wipe, so a truncate between pages
             // would drop versions below its LSN the seed has yet to copy
             let _seeding = self.store.seed_gate(db, rel).await;
             loop {
-                let page = mirror.scan(db, rel, after, SEED_PAGE_ROWS).await?;
+                let (start, after) = match saved.cursor {
+                    SeedCursor::Block(start) => (start, None),
+                    SeedCursor::After(key) => (key.0, Some(key)),
+                    SeedCursor::Done => break,
+                };
+                let end = start | (SEED_BLOCKS - 1);
+                let page =
+                    read_mirror(mirror.scan_range(db, rel, start..=end, after, SEED_PAGE_ROWS))
+                        .await
+                        .with_context(|| format!("{name}, blocks {start} through {end}"))?;
                 seed.put(&page).await?;
-                rows += page.len();
-                after = page.last().map(|r| (r.blkno, r.offnum, r.lsn));
-                if page.len() < SEED_PAGE_ROWS {
-                    break;
-                }
+                saved.rows += page.len() as u64;
+                saved.cursor =
+                    if let Some(last) = page.last().filter(|_| page.len() == SEED_PAGE_ROWS) {
+                        SeedCursor::After((last.blkno, last.offnum, last.lsn))
+                    } else if let Some(next) = end.checked_add(1) {
+                        if page.is_empty() && after.is_none() {
+                            read_mirror(mirror.next_scan_block(db, rel, next))
+                                .await
+                                .with_context(|| format!("{name}, next block from {next}"))?
+                                .map_or(SeedCursor::Done, SeedCursor::Block)
+                        } else {
+                            SeedCursor::Block(next)
+                        }
+                    } else {
+                        SeedCursor::Done
+                    };
+                progress.mirrors.insert(name.clone(), saved);
+                self.store.save_seed_progress(&mut progress).await?;
             }
             tracing::info!(
                 target: "walshadow::toast",
                 db,
                 toast_relid = rel,
-                rows,
+                rows = saved.rows,
                 "local TOAST store seeded mirror",
             );
         }
-        self.store.sync().await?;
         Ok(self.from.get())
     }
+}
+
+async fn read_mirror<T>(query: impl Future<Output = Result<T, ChunkStoreError>>) -> Result<T> {
+    Ok(tokio::time::timeout(QUERY_TIMEOUT, query)
+        .await
+        .context("TOAST mirror query timed out")??)
 }
 
 fn log_ready(store: &ToastDb) {
@@ -206,5 +247,15 @@ mod tests {
         assert!(!task.is_finished());
         task.abort();
         assert_eq!(store.state().unwrap(), LocalState::Migrating { from: 100 });
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mirror_read_has_a_deadline() {
+        let started = tokio::time::Instant::now();
+        let err = read_mirror(std::future::pending::<Result<(), ChunkStoreError>>())
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "TOAST mirror query timed out");
+        assert_eq!(started.elapsed(), QUERY_TIMEOUT);
     }
 }
