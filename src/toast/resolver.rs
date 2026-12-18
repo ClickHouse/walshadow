@@ -19,7 +19,9 @@ use tokio_util::task::AbortOnDropHandle;
 use bytes::Bytes;
 
 use crate::ch::conn::ChConn;
-use crate::ch::{EmitterError, drain_to_end_of_stream, is_retryable, quote_ident};
+use crate::ch::{
+    EmitterError, NO_DROP_SIZE_LIMIT, drain_to_end_of_stream, is_retryable, quote_ident,
+};
 use crate::decode::datum::{Datum, ToastPointer};
 use crate::decode::heap_decoder::{VARLENA_EXTSIZE_BITS, decompress_varlena};
 use crate::emit::stats::EmitterStats;
@@ -679,7 +681,7 @@ impl ClickHouseChunkStore {
 
     fn truncate_sql(&self, db_oid: u32, toast_relid: u32) -> String {
         format!(
-            "TRUNCATE TABLE IF EXISTS {}",
+            "TRUNCATE TABLE IF EXISTS {}{NO_DROP_SIZE_LIMIT}",
             self.toast_table(db_oid, toast_relid)
         )
     }
@@ -3064,7 +3066,8 @@ mod tests {
 
         assert_eq!(
             store.truncate_sql(5, 16500),
-            "TRUNCATE TABLE IF EXISTS `wh`.`pg_toast_5_16500`"
+            "TRUNCATE TABLE IF EXISTS `wh`.`pg_toast_5_16500` \
+             SETTINGS max_table_size_to_drop = 0, max_partition_size_to_drop = 0"
         );
 
         assert_eq!(

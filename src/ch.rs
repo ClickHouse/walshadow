@@ -330,6 +330,12 @@ pub fn quote_ident(name: &str) -> String {
     format!("`{}`", name.replace('\\', "\\\\").replace('`', "``"))
 }
 
+/// Lifts CH `max_table_size_to_drop` guard (50 GB default), which also blocks
+/// TRUNCATE, for statements removing tables or rows walshadow owns. Query-level
+/// since CH 23.12
+pub const NO_DROP_SIZE_LIMIT: &str =
+    " SETTINGS max_table_size_to_drop = 0, max_partition_size_to_drop = 0";
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -35,7 +35,9 @@ use tokio::sync::watch;
 use crate::catalog::type_bridge::{self, ResolvedColumn};
 use crate::ch::conn::{ChConn, connect_creating_database};
 use crate::ch::types::{self, ServerVersion};
-use crate::ch::{EmitterError, exec_drain, is_retryable, query_strings, quote_ident};
+use crate::ch::{
+    EmitterError, NO_DROP_SIZE_LIMIT, exec_drain, is_retryable, query_strings, quote_ident,
+};
 use crate::column_rules::ColumnRules;
 use crate::config::{ConfigResolver, DestEmitter, ResolvedConfig};
 #[cfg(feature = "test-support")]
@@ -771,7 +773,7 @@ impl DdlApplicator {
             }
             DropTableStrategy::Drop => {
                 for target in mapping.targets() {
-                    let sql = format!("DROP TABLE IF EXISTS {}", target.sql());
+                    let sql = format!("DROP TABLE IF EXISTS {}{NO_DROP_SIZE_LIMIT}", target.sql());
                     self.execute(&target, &sql).await?;
                     self.stats.drops_applied += 1;
                 }
@@ -824,8 +826,11 @@ impl DdlApplicator {
             return Ok(());
         }
         for target in mapping.targets() {
-            self.execute(&target, &format!("TRUNCATE TABLE {}", target.sql()))
-                .await?;
+            self.execute(
+                &target,
+                &format!("TRUNCATE TABLE {}{NO_DROP_SIZE_LIMIT}", target.sql()),
+            )
+            .await?;
         }
         self.truncated = Some((at.lsn, mapping.target));
         Ok(())

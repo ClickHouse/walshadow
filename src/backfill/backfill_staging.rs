@@ -22,7 +22,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::backfill::backfill_types::BackupRequest;
 use crate::ch::conn::ChConn;
-use crate::ch::{EmitterError, exec_drain, query_strings, quote_ident};
+use crate::ch::{EmitterError, NO_DROP_SIZE_LIMIT, exec_drain, query_strings, quote_ident};
 use crate::config::DestEmitter;
 use crate::mapping::{MappingHandle, TableMapping, TableTarget};
 use crate::schema::RelName;
@@ -207,8 +207,11 @@ impl StagingSession {
 
     pub async fn rebuild_staging(&mut self, rel: &StagingRel) -> Result<()> {
         self.select(rel.target.instance.as_deref())?;
-        self.exec_retry(&format!("DROP TABLE IF EXISTS {}", rel.staging_sql()))
-            .await?;
+        self.exec_retry(&format!(
+            "DROP TABLE IF EXISTS {}{NO_DROP_SIZE_LIMIT}",
+            rel.staging_sql()
+        ))
+        .await?;
         // IF NOT EXISTS only shields an ambiguous-timeout resend; the table
         // is fresh from the DROP above either way
         self.exec_retry(&format!(
@@ -221,8 +224,11 @@ impl StagingSession {
 
     pub async fn drop_staging(&mut self, rel: &StagingRel) -> Result<()> {
         self.select(rel.target.instance.as_deref())?;
-        self.exec_retry(&format!("DROP TABLE IF EXISTS {}", rel.staging_sql()))
-            .await
+        self.exec_retry(&format!(
+            "DROP TABLE IF EXISTS {}{NO_DROP_SIZE_LIMIT}",
+            rel.staging_sql()
+        ))
+        .await
     }
 
     /// Ordered `name type` list; equality across real/staging gates the swap
@@ -346,9 +352,9 @@ mod tests {
 
     #[tokio::test]
     async fn prepare_names_the_rel_whose_staging_rebuild_failed() {
-        let sql = "DROP TABLE IF EXISTS `db`.`t__wsstg`";
+        let sql = format!("DROP TABLE IF EXISTS `db`.`t__wsstg`{NO_DROP_SIZE_LIMIT}");
         let (config, server) =
-            crate::ch::test_support::retry_server(0, sql, true, 0, false, None).await;
+            crate::ch::test_support::retry_server(0, &sql, true, 0, false, None).await;
         let desc = crate::backfill::backup_page_walk::make_rel_named(
             16400,
             16400,

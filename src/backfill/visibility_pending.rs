@@ -27,7 +27,7 @@ use crate::backfill::backup_page_walk::{BOOTSTRAP_TUPLE_CHANNEL_CAP, CatalogMap}
 use crate::backfill::spool::{DEFERRED_SPOOL_MEM_MAX, DeferredSpool};
 use crate::backfill::tuple::BackfillTuple;
 use crate::backfill::tuple::metadata_base;
-use crate::ch::quote_ident;
+use crate::ch::{NO_DROP_SIZE_LIMIT, quote_ident};
 use crate::config::ResolvedConfig;
 use crate::decode::visibility::{PendingXids, PgXactView, XidStatus};
 use crate::emit::pipeline::bootstrap;
@@ -433,8 +433,10 @@ fn pending_create_sql(rel: &PendingRel) -> String {
 async fn rebuild_pending(sess: &mut StagingSession, rel: &PendingRel) -> anyhow::Result<()> {
     sess.select(rel.target.instance.as_deref())?;
     let pending = rel.pending_sql();
-    sess.exec_retry(&format!("DROP TABLE IF EXISTS {pending}"))
-        .await?;
+    sess.exec_retry(&format!(
+        "DROP TABLE IF EXISTS {pending}{NO_DROP_SIZE_LIMIT}"
+    ))
+    .await?;
     sess.exec_retry(&pending_create_sql(rel)).await?;
     for (name, ty) in [
         (XMIN_COLUMN, "UInt32"),
@@ -801,8 +803,11 @@ async fn settle_round(
         }
         for copy in rel.remote_copies().chain(std::iter::once(rel.clone())) {
             sess.select(copy.target.instance.as_deref())?;
-            sess.exec_retry(&format!("DROP TABLE IF EXISTS {}", copy.pending_sql()))
-                .await?;
+            sess.exec_retry(&format!(
+                "DROP TABLE IF EXISTS {}{NO_DROP_SIZE_LIMIT}",
+                copy.pending_sql()
+            ))
+            .await?;
         }
         stats.pending_tables_dropped.fetch_add(1, Ordering::Relaxed);
         done.push(i);
