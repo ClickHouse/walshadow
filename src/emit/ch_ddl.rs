@@ -1153,11 +1153,24 @@ impl DdlApplicator {
         {
             return Ok(());
         }
-        let sql = format!(
-            "CREATE DATABASE IF NOT EXISTS {}",
-            quote_ident(&target.database)
+        let exists = format!(
+            "SELECT name FROM system.databases WHERE name = {}",
+            type_bridge::sql_string_literal(&target.database)
         );
-        self.execute_selected(&sql).await?;
+        let exists = exists.as_str();
+        let found = self
+            .retry_selected(exists, |mut client| async move {
+                let result = query_strings(&mut client, exists).await;
+                (client, result)
+            })
+            .await?;
+        if found.is_empty() {
+            let sql = format!(
+                "CREATE DATABASE IF NOT EXISTS {}",
+                quote_ident(&target.database)
+            );
+            self.execute_selected(&sql).await?;
+        }
         self.ensured_databases.insert(key, config);
         Ok(())
     }
