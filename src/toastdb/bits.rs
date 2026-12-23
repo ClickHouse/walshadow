@@ -42,6 +42,8 @@ pub(super) struct Layout {
 const PAD: usize = 16;
 /// Column minimum and bit width
 const HEAD: usize = 9;
+/// Widest value an 8-byte load holds at any bit offset
+const NARROW: usize = 57;
 
 fn get(r: &[u8], (at, f): Col) -> u64 {
     let (n, be) = f.shape();
@@ -139,6 +141,28 @@ fn unpack(
     }
 }
 
+/// Store successive `next` values at `off` of the records `idx` names, or of
+/// every record
+#[inline(always)]
+fn fill<const N: usize>(
+    rows: &mut [u8],
+    rec: usize,
+    off: usize,
+    idx: Option<&[u32]>,
+    mut next: impl FnMut() -> [u8; N],
+) {
+    if let Some(idx) = idx {
+        for &i in idx {
+            let r = i as usize * rec + off;
+            rows[r..r + N].copy_from_slice(&next());
+        }
+    } else {
+        for r in rows.chunks_exact_mut(rec) {
+            r[off..off + N].copy_from_slice(&next());
+        }
+    }
+}
+
 /// Field width and endianness are constants, so the loop compiles to a
 /// fixed-width store per value
 #[inline(always)]
@@ -158,16 +182,32 @@ fn scatter<const N: usize, const BE: bool>(
     let col = data
         .get(*at + HEAD..*at + HEAD + len + PAD)
         .filter(|_| w <= 64)?;
-    let mask = if w == 0 { 0 } else { u64::MAX >> (64 - w) };
-    for i in 0..n {
-        let bit = i * w;
-        let b = bit / 8;
-        let x = u128::from_le_bytes(col[b..b + 16].try_into().unwrap()) >> (bit % 8);
-        let v = (x as u64 & mask).wrapping_add(lo);
-        let r = idx.map_or(i, |idx| idx[i] as usize) * rec + off;
+    let field = |v: u64| -> [u8; N] {
         let bytes = if BE { v.to_be_bytes() } else { v.to_le_bytes() };
         let src = if BE { &bytes[8 - N..] } else { &bytes[..N] };
-        rows[r..r + N].copy_from_slice(src);
+        src.try_into().unwrap()
+    };
+    if w == 0 {
+        let v = field(lo);
+        fill(rows, rec, off, idx, || v);
+    } else {
+        let mask = u64::MAX >> (64 - w);
+        let mut bit = 0;
+        if w <= NARROW {
+            fill(rows, rec, off, idx, || {
+                let b = bit / 8;
+                let x = u64::from_le_bytes(col[b..b + 8].try_into().unwrap()) >> (bit % 8);
+                bit += w;
+                field((x & mask).wrapping_add(lo))
+            });
+        } else {
+            fill(rows, rec, off, idx, || {
+                let b = bit / 8;
+                let x = u128::from_le_bytes(col[b..b + 16].try_into().unwrap()) >> (bit % 8);
+                bit += w;
+                field((x as u64 & mask).wrapping_add(lo))
+            });
+        }
     }
     *at += HEAD + len;
     Some(())
@@ -232,6 +272,19 @@ mod tests {
             .collect();
         assert_eq!(decode(&encode(&wide, &WIDE), &WIDE, 64).unwrap(), wide);
         assert_eq!(decode(&encode(&[], &L), &L, 0).unwrap(), Vec::<u8>::new());
+    }
+
+    #[test]
+    fn round_trips_every_width() {
+        for w in 0..=64 {
+            let top = u64::MAX.checked_shr(64 - w).unwrap_or(0);
+            let rows: Vec<u8> = (0..17)
+                .flat_map(|i| [&[1][..], &(top - top / 16 * i).to_le_bytes()].concat())
+                .chain([1, 0, 0, 0, 0, 0, 0, 0, 0])
+                .collect();
+            let packed = encode(&rows, &WIDE);
+            assert_eq!(decode(&packed, &WIDE, rows.len()).unwrap(), rows, "{w}");
+        }
     }
 
     #[test]
