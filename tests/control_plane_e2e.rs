@@ -1369,6 +1369,22 @@ async fn resume_overrides_rebaseline_a_lost_descriptor_log() {
             .await?;
         h.stop_daemon();
         let spill = h.tmp.path().join("spill");
+        let manifest = walshadow::manifest::manifest_path(&spill);
+        let saved = fs::read(&manifest)?;
+        fs::remove_file(&manifest)?;
+        let checkpoint = spill.join(walshadow::desc_log::CKPT_FILE);
+        let seed = fs::read(&checkpoint)?;
+        let mut rewind = h.args.clone();
+        rewind.extend(["--start-lsn".into(), "0/1000000".into()]);
+        let mut child = spawn_daemon(&h.bin, &rewind, &h.stderr_path)?;
+        let status = fx::wait_with_timeout(&mut child, Duration::from_secs(15))?;
+        ensure!(
+            !status.success() && h.daemon_log().contains("below descriptor log floor"),
+            "rewind below seed accepted without manifest"
+        );
+        ensure!(fs::read(&checkpoint)? == seed, "rewind replaced seed");
+        fs::write(manifest, saved)?;
+
         for f in [
             walshadow::desc_log::CKPT_FILE,
             walshadow::desc_log::TAIL_FILE,
