@@ -1006,9 +1006,8 @@ impl DdlApplicator {
     }
 
     /// Operator opt-out (`replicate=false`); nothing excluded without a
-    /// resolver. `&mut self` like siblings: `&self` across await would
-    /// demand `DdlApplicator: Sync`, blocked by chc client's raw pointer
-    async fn is_excluded(&mut self, desc: &RelDescriptor) -> bool {
+    /// resolver
+    async fn is_excluded(&self, desc: &RelDescriptor) -> bool {
         if let Some(r) = &self.resolver {
             r.is_excluded(desc).await
         } else {
@@ -1017,7 +1016,7 @@ impl DdlApplicator {
     }
 
     /// Route writes through resolver so derived mappings survive republish
-    async fn register_mapping(&mut self, desc: &RelDescriptor, mapping: TableMapping) {
+    async fn register_mapping(&self, desc: &RelDescriptor, mapping: TableMapping) {
         if let Some(r) = &self.resolver {
             r.register_derived_mapping(desc, mapping).await;
         } else {
@@ -1134,7 +1133,7 @@ impl DdlApplicator {
         }
     }
 
-    async fn forget_mapping(&mut self, rel: &RelName) {
+    async fn forget_mapping(&self, rel: &RelName) {
         if let Some(r) = &self.resolver {
             r.forget_derived_mapping(rel).await;
         } else {
