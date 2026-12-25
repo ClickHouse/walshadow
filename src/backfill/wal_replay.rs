@@ -1545,7 +1545,7 @@ mod tests {
                     })
                     .collect(),
             },
-            0x1000,
+            Pos::new(0x1000),
         )
         .await
         .unwrap();

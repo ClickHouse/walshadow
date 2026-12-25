@@ -104,7 +104,7 @@ async fn seeded_log(
                 })
                 .collect(),
         },
-        0x1000,
+        walshadow::pos::Pos::new(0x1000),
     )
     .await
     .unwrap();

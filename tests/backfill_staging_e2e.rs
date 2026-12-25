@@ -982,7 +982,7 @@ async fn pushed_backup(fx: &Fixture) -> (ArchiveRoot, u64) {
                     value: LogValue::Present(fx.desc.clone()),
                 })],
             },
-            0x1000,
+            walshadow::pos::Pos::new(0x1000),
         )
         .await
         .unwrap();

@@ -22,6 +22,10 @@ Restart may resend rows already inserted near checkpoint. Source row keys and
 LSN versions make normal replay converge. Losing required WAL or durable history
 is an error, not permission to skip ahead
 
+Descriptor history starts at the segment boundary used to seed each database.
+Garbage collection can advance that floor. Check replay start against it even
+without a manifest, since earlier rows would skip decoding
+
 ## Separate retention needs
 
 Decoder history and TOAST cleanup follow persisted restart floor. Filtered WAL

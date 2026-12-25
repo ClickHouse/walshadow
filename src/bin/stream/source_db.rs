@@ -306,25 +306,11 @@ pub(crate) async fn open_db_desc_log(
 ) -> anyhow::Result<Arc<DescriptorLog>> {
     let args = input.args;
     let dir = input.dir;
-    // A resumed manifest implies prior progress whose records the log must
-    // cover; an empty/missing log there means it was lost — decode would
-    // read uncovered intervals. `--ignore-cursor` discards both.
-    let log_files_present = dir.join(walshadow::desc_log::TAIL_FILE).exists()
-        || dir.join(walshadow::desc_log::CKPT_FILE).exists();
     let attaching = dir.join(ATTACH_MARKER).exists();
-    anyhow::ensure!(
-        !input.manifest_present || log_files_present || attaching || args.ignore_cursor,
-        "manifest present but descriptor log missing in {}; \
-         re-bootstrap or pass --ignore-cursor",
-        dir.display(),
-    );
     if args.ignore_cursor {
-        for f in [
-            walshadow::desc_log::CKPT_FILE,
-            walshadow::desc_log::TAIL_FILE,
-        ] {
-            let _ = tokio::fs::remove_file(dir.join(f)).await;
-        }
+        DescriptorLog::discard(dir)
+            .await
+            .context(format!("discard descriptor log in {}", dir.display()))?;
     }
     let types = if DescriptorLog::predates(dir, DOMAIN_ELEM_VERSION).await? {
         Some(input.catalog.lock().await.type_rows().await?)
@@ -348,10 +334,13 @@ pub(crate) async fn open_db_desc_log(
             .await
             .context(format!("open descriptor log for database {}", input.dbname))?,
     );
-    if let Some(lsn) = input.start_lsn_override {
-        check_start_lsn(lsn, desc_log.floor_at_write(), desc_log.head())?;
-    }
     if desc_log.is_empty() {
+        anyhow::ensure!(
+            !input.manifest_present || attaching || args.ignore_cursor,
+            "manifest present but descriptor log missing in {}; \
+             re-bootstrap or pass --ignore-cursor",
+            dir.display(),
+        );
         // Baseline snapshot: every eligible rel as of shadow's position,
         // valid from the aligned start so the prefix re-read decodes
         // (newest-shape reader of older tuples — the safe bias direction).
@@ -384,7 +373,7 @@ pub(crate) async fn open_db_desc_log(
                     ambiguities: Vec::new(),
                     entries,
                 },
-                covered_through,
+                input.aligned,
             )
             .await
             .context(format!("seed descriptor log for {}", input.dbname))?;
@@ -394,6 +383,9 @@ pub(crate) async fn open_db_desc_log(
             covered_through = format_pg_lsn(covered_through).to_string(),
             "descriptor log seeded",
         );
+    } else {
+        check_start_lsn(&desc_log, input.aligned, input.start_lsn_override)
+            .with_context(|| format!("descriptor log in {}", dir.display()))?;
     }
     if attaching {
         tokio::fs::remove_file(dir.join(ATTACH_MARKER))
@@ -403,18 +395,29 @@ pub(crate) async fn open_db_desc_log(
     Ok(desc_log)
 }
 
-/// `--start-lsn` must land where the descriptor log holds shape history
-fn check_start_lsn(lsn: Pos<RawStart>, floor: Pos<Floor>, head: u64) -> anyhow::Result<()> {
+fn check_start_lsn(
+    log: &DescriptorLog,
+    aligned: Pos<Floor>,
+    requested: Option<Pos<RawStart>>,
+) -> anyhow::Result<()> {
     anyhow::ensure!(
-        lsn.get() >= floor.get(),
-        "--start-lsn {lsn} below descriptor log floor {floor}; no shape history \
-         survives there — --ignore-cursor or re-bootstrap",
+        log.covered_through() != 0,
+        "descriptor log tail without seed checkpoint, re-bootstrap or pass --ignore-cursor",
     );
-    let head_lsn = format_pg_lsn(head);
+    let floor = log.floor_at_write();
+    anyhow::ensure!(
+        aligned >= floor,
+        "replay start {aligned} below descriptor log floor {floor}, \
+         restore matching history, re-bootstrap or pass --ignore-cursor",
+    );
+    let Some(lsn) = requested else {
+        return Ok(());
+    };
+    let head = log.head();
     anyhow::ensure!(
         head == 0 || lsn.get() <= head,
-        "--start-lsn {lsn} beyond descriptor log head {head_lsn}; boundaries in \
-         between were never captured — --ignore-cursor re-baselines",
+        "--start-lsn {lsn} beyond descriptor log head {}, re-bootstrap or pass --ignore-cursor",
+        format_pg_lsn(head),
     );
     Ok(())
 }
@@ -447,25 +450,56 @@ pub(crate) async fn open_source_sql_client(
 mod tests {
     use super::*;
 
-    #[test]
-    fn start_lsn_must_sit_inside_descriptor_history() {
-        let (floor, head) = (Pos::new(0x100), 0x300);
-        assert!(check_start_lsn(Pos::new(0x200), floor, head).is_ok());
-        assert!(
-            check_start_lsn(Pos::new(0x400), floor, 0).is_ok(),
-            "empty log has no head"
-        );
-        let below = check_start_lsn(Pos::new(0x80), floor, head).unwrap_err();
-        assert!(
-            below.to_string().contains("below descriptor log floor"),
-            "{below}"
-        );
-        let beyond = check_start_lsn(Pos::new(0x400), floor, head).unwrap_err();
+    #[tokio::test]
+    async fn start_lsn_must_sit_inside_descriptor_history() {
+        use walshadow::desc_log::{BatchRecord, CKPT_FILE, DescLogIdentity};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let identity = DescLogIdentity {
+            pg_major: 17,
+            system_id: "7".into(),
+            timeline: 1,
+            db_oid: 5,
+            wal_seg_size: walshadow::record::WAL_SEG_SIZE as u32,
+        };
+        let batch = |captured_at| BatchRecord {
+            captured_at,
+            commit_lsn: 0,
+            observations: Vec::new(),
+            ambiguities: Vec::new(),
+            entries: Vec::new(),
+        };
+        let log = DescriptorLog::open(dir, identity.clone()).await.unwrap();
+        let floor = Pos::new(0x5FA_6B00_0000);
+        log.seed(batch(floor.get() + 1), floor).await.unwrap();
+        log.append_batch(batch(floor.get() + 2)).await.unwrap();
+        drop(log);
+
+        let log = DescriptorLog::open(dir, identity.clone()).await.unwrap();
+        assert!(check_start_lsn(&log, floor, Some(Pos::new(floor.get() + 1))).is_ok());
+        assert!(check_start_lsn(&log, Pos::new(floor.get() + 3), None).is_ok());
+        for requested in [None, Some(Pos::new(0x5AA_FF00_0001))] {
+            let err = check_start_lsn(&log, Pos::new(0x5AA_FF00_0000), requested).unwrap_err();
+            let msg = err.to_string();
+            assert!(
+                msg.contains("5AA/FF000000 below descriptor log floor 5FA/6B000000"),
+                "{msg}"
+            );
+        }
+        let beyond = check_start_lsn(&log, floor, Some(Pos::new(floor.get() + 3))).unwrap_err();
         assert!(
             beyond
                 .to_string()
-                .contains("beyond descriptor log head 0/300"),
+                .contains("beyond descriptor log head 5FA/6B000002"),
             "{beyond}"
         );
+        drop(log);
+
+        std::fs::remove_file(dir.join(CKPT_FILE)).unwrap();
+        let log = DescriptorLog::open(dir, identity).await.unwrap();
+        assert!(!log.is_empty());
+        let err = check_start_lsn(&log, floor, None).unwrap_err();
+        assert!(err.to_string().contains("without seed checkpoint"), "{err}");
     }
 }

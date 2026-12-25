@@ -206,7 +206,7 @@ async fn log_from_catalog(cat: &Arc<Mutex<ShadowCatalog>>, dir: &std::path::Path
             ambiguities: Vec::new(),
             entries,
         },
-        1,
+        Pos::ZERO,
     )
     .await
     .expect("seed desc log");

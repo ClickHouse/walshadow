@@ -216,8 +216,13 @@ need them. Disabling configured retention leaves filtered segments on disk
 Do not reuse state against unrelated PostgreSQL cluster. Source system-ID
 mismatch fails startup
 
-`--ignore-cursor` and `--start-lsn` intentionally discard normal resume
-position. Reserve them for recovery drills or operator-directed rebuilds
+`--start-lsn` overrides normal resume position. Replay starts at the beginning
+of that WAL segment. Startup refuses to replay before retained descriptor
+history, even without a manifest
+
+Restore matching state or bootstrap again if history is missing.
+For an intentional rebuild, `--ignore-cursor` discards descriptor history and
+seeds from shadow's current catalog. This cannot recover earlier schema changes
 
 ## Retain source WAL
 

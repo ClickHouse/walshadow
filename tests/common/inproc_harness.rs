@@ -870,7 +870,7 @@ async fn build_pipeline_inner(
                     ambiguities: Vec::new(),
                     entries,
                 },
-                covered_through,
+                Pos::new(aligned),
             )
             .await
             .expect("seed descriptor log");
