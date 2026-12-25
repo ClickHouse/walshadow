@@ -1,4 +1,3 @@
-# walshadow image
 # Multi-stage on alpine/musl:
 #   1. rust:1-alpine        -> static-ish walshadow-stream binary. alpine 3.23
 #      ships gcc 15, so clickhouse-c-rs builds under -std=c23.
@@ -22,6 +21,8 @@ RUN apk add --no-cache \
         build-base \
         lz4-dev \
         zstd-dev
+# Docker Hub image lags Rust releases
+RUN rustup default stable
 ENV RUSTFLAGS="-C target-feature=-crt-static"
 # musl-dev ships its own <stddef.h> ahead of gcc's and omits C23
 # unreachable(), which clickhouse-c uses under C23. cc-rs appends CFLAGS
