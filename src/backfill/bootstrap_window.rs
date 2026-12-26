@@ -289,12 +289,9 @@ async fn seed_scratch_log(
     tokio::fs::create_dir_all(dir)
         .await
         .with_context(|| format!("create {}", dir.display()))?;
-    for f in [
-        crate::catalog::desc_log::CKPT_FILE,
-        crate::catalog::desc_log::TAIL_FILE,
-    ] {
-        let _ = tokio::fs::remove_file(dir.join(f)).await;
-    }
+    DescriptorLog::discard(dir)
+        .await
+        .context("bootstrap window leg: discard scratch descriptor log")?;
     let log = DescriptorLog::open(dir, identity)
         .await
         .context("bootstrap window leg: open scratch descriptor log")?;
@@ -317,7 +314,7 @@ async fn seed_scratch_log(
             ambiguities: Vec::new(),
             entries,
         },
-        read_start,
+        Pos::new(read_start),
     )
     .await
     .context("bootstrap window leg: seed scratch descriptor log")?;

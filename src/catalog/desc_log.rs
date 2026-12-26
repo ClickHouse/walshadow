@@ -446,13 +446,23 @@ impl DescriptorLog {
         let mut index = Index::default();
         let mut legacy = false;
         let ckpt_path = dir.join(CKPT_FILE);
-        if let Ok(bytes) = tokio::fs::read(&ckpt_path).await {
-            // write_atomic guarantees complete-or-absent: any parse failure
-            // here is corruption, never a torn write
-            let (_, version) = load_frames(
-                &bytes, CKPT_FILE, &identity, lineage, &mut index, false, types,
-            )?;
-            legacy |= version < VERSION;
+        match tokio::fs::read(&ckpt_path).await {
+            Ok(bytes) => {
+                let (_, version) = load_frames(
+                    &bytes, CKPT_FILE, &identity, lineage, &mut index, false, types,
+                )?;
+                legacy |= version < VERSION;
+                // Older seeds stored their start only on individual entries
+                if let Some(entry) = index
+                    .batches
+                    .get(&index.covered_through)
+                    .and_then(|seed| seed.entries.first())
+                {
+                    index.floor_at_write = index.floor_at_write.max(Pos::new(entry.valid_from));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
         }
 
         let tail_path = dir.join(TAIL_FILE);
@@ -515,6 +525,19 @@ impl DescriptorLog {
         })
     }
 
+    /// Remove checkpoint first: startup refuses a tail without its seed, but
+    /// cannot tell when a checkpoint lost its tail
+    pub async fn discard(dir: &Path) -> Result<()> {
+        for file in [CKPT_FILE, TAIL_FILE] {
+            if let Err(e) = tokio::fs::remove_file(dir.join(file)).await
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(e.into());
+            }
+        }
+        Ok(())
+    }
+
     /// Whether a log under `dir` is older than `version`. Open rewrites
     /// it without inventing partition ancestors
     pub async fn predates(dir: &Path, version: u16) -> Result<bool> {
@@ -554,8 +577,7 @@ impl DescriptorLog {
         self.index.read().unwrap().covered_through
     }
 
-    /// Floor recorded by the last GC ckpt write; `--start-lsn` below it has
-    /// no descriptor history
+    /// Earliest replay position covered by seed and subsequent GC
     pub fn floor_at_write(&self) -> Pos<Floor> {
         self.index.read().unwrap().floor_at_write
     }
@@ -855,7 +877,7 @@ impl DescriptorLog {
     /// seed batch) so `covered_through` is durable before any tail append.
     /// Boundaries at or below `covered_through` are baked into the seed —
     /// no capture, no event replay.
-    pub async fn seed(&self, batch: BatchRecord, covered_through: u64) -> Result<()> {
+    pub async fn seed(&self, batch: BatchRecord, floor: Pos<Floor>) -> Result<()> {
         let w = self.writer.lock().await;
         {
             let idx = self.index.read().unwrap();
@@ -867,13 +889,15 @@ impl DescriptorLog {
                 });
             }
         }
+        let covered_through = batch.captured_at;
         let batch = Arc::new(batch);
         let mut bytes = encode_header(&self.identity);
-        push_frame(&mut bytes, &encode_meta(covered_through, 0));
+        push_frame(&mut bytes, &encode_meta(covered_through, floor.get()));
         push_frame(&mut bytes, &encode_batch(&batch));
         crate::fs::write_atomic(&w.dir, CKPT_FILE, &bytes).await?;
         let mut idx = self.index.write().unwrap();
         idx.covered_through = covered_through;
+        idx.floor_at_write = floor;
         idx.insert_batch(batch);
         Ok(())
     }
@@ -2039,17 +2063,31 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn open_surfaces_an_unreadable_tail() {
+    async fn discard_removes_checkpoint_first_and_reports_failure() {
         let tmp = tempfile::tempdir().unwrap();
-        std::fs::create_dir(tmp.path().join(TAIL_FILE)).unwrap();
-        let err = DescriptorLog::open(tmp.path(), ident())
-            .await
-            .err()
-            .unwrap();
-        assert!(
-            matches!(&err, DescLogError::Io(io) if io.kind() == std::io::ErrorKind::IsADirectory),
-            "{err}"
-        );
+        let dir = tmp.path();
+        DescriptorLog::discard(dir).await.unwrap();
+        std::fs::write(dir.join(CKPT_FILE), []).unwrap();
+        std::fs::create_dir(dir.join(TAIL_FILE)).unwrap();
+        let err = DescriptorLog::discard(dir).await.unwrap_err();
+        assert!(matches!(err, DescLogError::Io(_)), "{err}");
+        assert!(!dir.join(CKPT_FILE).exists());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn open_surfaces_unreadable_log_files() {
+        for file in [CKPT_FILE, TAIL_FILE] {
+            let tmp = tempfile::tempdir().unwrap();
+            std::fs::create_dir(tmp.path().join(file)).unwrap();
+            let err = DescriptorLog::open(tmp.path(), ident())
+                .await
+                .err()
+                .unwrap();
+            assert!(
+                matches!(&err, DescLogError::Io(io) if io.kind() == std::io::ErrorKind::IsADirectory),
+                "{err}"
+            );
+        }
     }
 
     #[test]
@@ -2107,7 +2145,7 @@ mod tests {
         {
             let log = open(tmp.path()).await;
             assert!(log.is_empty());
-            log.seed(batch(100, vec![present(90, &d1)]), 100)
+            log.seed(batch(100, vec![present(90, &d1)]), Pos::new(90))
                 .await
                 .unwrap();
             log.append_batch(batch(200, vec![present(180, &d2)]))
@@ -2145,7 +2183,7 @@ mod tests {
         new_inner.rfn = rfn(7001);
         let new = Arc::new(new_inner);
         let log = open(tmp.path()).await;
-        log.seed(batch(100, vec![present(90, &old)]), 100)
+        log.seed(batch(100, vec![present(90, &old)]), Pos::new(90))
             .await
             .unwrap();
         log.append_batch(batch(
@@ -2181,7 +2219,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let d = desc(55, 8000, false);
         let log = open(tmp.path()).await;
-        log.seed(batch(100, vec![present(90, &d)]), 100)
+        log.seed(batch(100, vec![present(90, &d)]), Pos::new(90))
             .await
             .unwrap();
         log.append_batch(batch(
@@ -2236,7 +2274,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let d = desc(101, 6001, false);
         let log = open(tmp.path()).await;
-        log.seed(batch(100, vec![present(90, &d)]), 100)
+        log.seed(batch(100, vec![present(90, &d)]), Pos::new(90))
             .await
             .unwrap();
         let stats = log.stats_handle();
@@ -2637,11 +2675,24 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn recover_seed_floor_from_old_checkpoint() {
+        let tmp = tempfile::tempdir().unwrap();
+        let seed = batch(100, vec![present(90, &desc(101, 6001, false))]);
+        let bytes = encode_ckpt(&ident(), 100, Pos::ZERO, std::iter::once(&Arc::new(seed)));
+        std::fs::write(tmp.path().join(CKPT_FILE), bytes).unwrap();
+        let log = open(tmp.path()).await;
+        assert_eq!(log.floor_at_write(), 90);
+        log.force_gc(Pos::new(150)).await.unwrap();
+        drop(log);
+        assert_eq!(open(tmp.path()).await.floor_at_write(), 150);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn seed_rules() {
         let tmp = tempfile::tempdir().unwrap();
         let d = desc(86, 8900, false);
         let log = open(tmp.path()).await;
-        log.seed(batch(500, vec![present(400, &d)]), 500)
+        log.seed(batch(500, vec![present(400, &d)]), Pos::new(400))
             .await
             .unwrap();
         assert_eq!(log.covered_through(), 500);
@@ -2650,7 +2701,10 @@ mod tests {
             log.descriptor_at(rfn(8900), 400),
             LookupResult::Present(_)
         ));
-        let err = log.seed(batch(600, vec![]), 600).await.unwrap_err();
+        let err = log
+            .seed(batch(600, vec![]), Pos::new(600))
+            .await
+            .unwrap_err();
         assert!(matches!(err, DescLogError::Corrupt { .. }));
         drop(log);
         let log = open(tmp.path()).await;
