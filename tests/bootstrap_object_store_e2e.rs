@@ -228,12 +228,21 @@ async fn object_store_source_self_hosted_via_wal_rs_push() {
 
     let shadow_data = tmp.path().join("shadow-data");
     let cfg = BootstrapConfig::new(shadow_data.clone());
-    let object_source = ObjectStoreSource::new(
+    let system_id = source
+        .psql_one("SELECT system_identifier FROM pg_control_system()")
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let object_source = ObjectStoreSource::open(
         settings,
         storage,
-        backup_name,
+        &backup_name,
+        system_id,
         tmp.path().join("part-spool"),
     )
+    .await
+    .unwrap()
     .with_parallelism(2);
     let (outcome, tuples) =
         run_greenfield_bootstrap(cfg, Box::new(object_source), catalog_map.clone(), false)

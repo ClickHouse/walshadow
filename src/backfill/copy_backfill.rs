@@ -835,6 +835,7 @@ pub struct CopyBackfiller {
     oracle: Option<Arc<Oracle>>,
     /// Source PG major: picks the backup's pg_multixact offsets width
     source_major: u32,
+    system_id: u64,
     /// A cluster backup walks the pages of the database `[source] dbname`
     /// names, so only that database can load from one
     backup_loads: bool,
@@ -910,6 +911,7 @@ impl CopyBackfiller {
             budget,
             oracle,
             source_major,
+            system_id,
             backup_loads: true,
             backup_pass_lock: Mutex::new(()),
             inner: Mutex::new(Inner {
@@ -1370,6 +1372,7 @@ impl CopyBackfiller {
             budget: self.budget.clone(),
             oracle: self.oracle.clone(),
             source_major: self.source_major,
+            system_id: self.system_id,
             checkpoint,
             checkpoint_period: crate::backfill::walk_barrier::WALK_CHECKPOINT_PERIOD,
         };

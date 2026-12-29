@@ -51,7 +51,9 @@ use crate::backfill::backup_source::{
 pub struct ObjectStoreSource {
     pub settings: Settings,
     pub storage: DynStorage,
-    pub backup_name: String,
+    backup_name: String,
+    pub(super) start: StartInfo,
+    pub(super) end: EndInfo,
     pub parallelism: usize,
     /// Caller's existing scratch root (`--spill-dir` for bootstrap, the
     /// backfill's `scratch_dir`), not a directory of its own. Holds up to
@@ -61,20 +63,35 @@ pub struct ObjectStoreSource {
 }
 
 impl ObjectStoreSource {
-    pub fn new(
+    pub async fn open(
         settings: Settings,
         storage: DynStorage,
-        backup_name: String,
+        backup_name: &str,
+        system_id: u64,
         part_spool_dir: PathBuf,
-    ) -> Self {
-        let parallelism = std::cmp::min(4, num_cpus_or(4));
-        Self {
+    ) -> Result<Self> {
+        if !backup_name.starts_with(walrus::pg::backup::BACKUP_NAME_PREFIX) {
+            bail!("resolved backup name {backup_name:?} not wal-g shaped");
+        }
+        let sentinel = fetch_sentinel(&storage, backup_name).await?;
+        if let Some(id) = sentinel.sentinel.system_identifier
+            && id != system_id
+        {
+            bail!("backup {backup_name} belongs to system {id}, live source is {system_id}");
+        }
+        if let Some(parent) = &sentinel.sentinel.increment_from {
+            bail!("{backup_name} is a delta backup (parent {parent}), use a full backup");
+        }
+        let (start, end) = build_lsn_pair(backup_name, &sentinel)?;
+        Ok(Self {
             settings,
             storage,
-            backup_name,
-            parallelism,
+            backup_name: backup_name.to_owned(),
+            start,
+            end,
+            parallelism: std::cmp::min(4, num_cpus_or(4)),
             part_spool_dir,
-        }
+        })
     }
 
     pub fn with_parallelism(mut self, n: usize) -> Self {
@@ -94,7 +111,9 @@ impl BackupSource for ObjectStoreSource {
         let ObjectStoreSource {
             settings,
             storage,
-            backup_name,
+            backup_name: resolved,
+            start,
+            end,
             parallelism,
             part_spool_dir,
         } = *self;
@@ -104,25 +123,12 @@ impl BackupSource for ObjectStoreSource {
             .await
             .with_context(|| format!("part spool dir {}", part_spool_dir.display()))?;
 
-        let resolved = walrus::pg::backup::fetch::resolve_name(&storage, &backup_name)
-            .await
-            .with_context(|| format!("ObjectStoreSource: resolve {backup_name}"))?;
         tracing::info!(
             target = "walshadow::backup_source_object_store",
             backup = %resolved,
             "fetching"
         );
 
-        let sentinel = fetch_sentinel(&storage, &resolved).await?;
-        if sentinel.sentinel.increment_from.is_some() {
-            bail!(
-                "ObjectStoreSource: delta chain not supported in V1; \
-                 pass the full base backup (parent: {:?})",
-                sentinel.sentinel.increment_from
-            );
-        }
-
-        let (start, end) = build_lsn_pair(&resolved, &sentinel)?;
         sink.start(&start).await?;
 
         let parts = list_tar_parts(&storage, &resolved).await?;
@@ -284,28 +290,16 @@ mod tests {
     use walrus::pg::backup::{BackupSentinelDto, BackupSentinelDtoV2, TablespaceSpec};
 
     #[tokio::test]
-    async fn run_names_the_spool_dir_and_backup_it_could_not_use() {
+    async fn open_requires_a_pinned_backup() {
         let tmp = tempfile::tempdir().unwrap();
         let storage: DynStorage =
             Arc::new(walrus::storage::fs::FsStorage::new(tmp.path()).unwrap());
-        let file = tmp.path().join("file");
-        tokio::fs::write(&file, b"").await.unwrap();
-        let run = |spool: PathBuf| {
-            let source = ObjectStoreSource::new(
-                Settings::default(),
-                storage.clone(),
-                "LATEST".into(),
-                spool,
-            );
-            let sink = crate::backfill::backup_page_walk::PageWalkSink::new_capturing(
-                crate::backfill::backup_page_walk::CatalogMap::new(),
-            );
-            Box::new(source).run(tmp.path().join("void"), Arc::new(sink), Arc::default())
-        };
-        let err = run(file.join("spool")).await.unwrap_err();
-        assert!(err.to_string().starts_with("part spool dir "), "{err}");
-        let err = run(tmp.path().join("spool")).await.unwrap_err();
-        assert!(err.to_string().contains("resolve LATEST"), "{err}");
+        let err =
+            ObjectStoreSource::open(Settings::default(), storage, "LATEST", 7, tmp.path().into())
+                .await
+                .err()
+                .unwrap();
+        assert!(err.to_string().contains("not wal-g shaped"), "{err}");
     }
 
     #[derive(Debug)]
@@ -361,14 +355,21 @@ mod tests {
         std::fs::write(&part, b"").unwrap();
         let storage: DynStorage = Arc::new(walrus::storage::fs::FsStorage::new(&root).unwrap());
         let spool = tmp.path().join("spool");
-        let run = |settings: Settings| {
+        let run = async |settings: Settings| {
             let source =
-                ObjectStoreSource::new(settings, storage.clone(), name.clone(), spool.clone());
+                ObjectStoreSource::open(settings, storage.clone(), &name, 7, spool.clone()).await?;
             let sink = crate::backfill::backup_page_walk::PageWalkSink::new_capturing(
                 crate::backfill::backup_page_walk::CatalogMap::new(),
             );
-            Box::new(source).run(tmp.path().join("data"), Arc::new(sink), Arc::default())
+            Box::new(source)
+                .run(tmp.path().join("data"), Arc::new(sink), Arc::default())
+                .await
         };
+
+        std::fs::write(&spool, b"").unwrap();
+        let err = run(Settings::default()).await.unwrap_err();
+        assert!(err.to_string().starts_with("part spool dir "), "{err}");
+        std::fs::remove_file(&spool).unwrap();
 
         let crypter = Arc::new(RejectingCrypter);
         let mut sealed = walrus::crypto::Crypter::encrypt_reader(&*crypter, Box::pin(&b""[..]));

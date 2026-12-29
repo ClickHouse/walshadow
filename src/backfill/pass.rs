@@ -40,6 +40,7 @@ pub struct PassContext {
     pub oracle: Option<Arc<Oracle>>,
     /// Source PG major: picks the backup's pg_multixact offsets width
     pub source_major: u32,
+    pub system_id: u64,
     pub checkpoint: crate::backfill::backup_checkpoint::BackupCheckpoint,
     /// Interval between walk and gap replay checkpoints
     pub checkpoint_period: std::time::Duration,

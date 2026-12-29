@@ -301,6 +301,7 @@ struct Passes {
     log: Arc<DescriptorLog>,
     scratch: PathBuf,
     source_major: u32,
+    system_id: u64,
     reqs: Vec<BackupRequest>,
 }
 
@@ -322,6 +323,7 @@ impl Passes {
             budget: None,
             oracle: None,
             source_major: self.source_major,
+            system_id: self.system_id,
             checkpoint,
             checkpoint_period: Duration::from_millis(1),
         }
@@ -487,6 +489,7 @@ async fn object_store_pass_resumes_from_its_checkpoint() {
         log,
         scratch: spill.path().join("backup_backfill"),
         source_major,
+        system_id: system_id(&source),
         reqs,
     };
     let assert_ch = || {
@@ -640,6 +643,14 @@ async fn object_store_pass_resumes_from_its_checkpoint() {
     skewed.catalog ^= 1;
     let err = passes.run(skewed).await.unwrap_err();
     assert!(err.to_string().contains("catalog changed"), "{err}");
+    passes.system_id ^= 1;
+    let err = passes.run(passes.saved().await).await.unwrap_err();
+    assert!(
+        matches!(err, PassError::Preflight(_)) && err.to_string().contains("belongs to system"),
+        "{err}"
+    );
+    passes.system_id ^= 1;
+
     let mut bogus = fresh.clone();
     bogus.backup = "bogus".into();
     let err = passes.run(bogus).await.unwrap_err();
