@@ -2877,7 +2877,7 @@ dependencies = [
 
 [[package]]
 name = "walshadow"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -2928,7 +2928,7 @@ dependencies = [
 
 [[package]]
 name = "walshadow-bench"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "ab_glyph",
  "anyhow",
