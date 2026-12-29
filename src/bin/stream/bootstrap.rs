@@ -151,6 +151,7 @@ fn refuse_unowned_cluster(previous: Option<&BootstrapMarker>, dir: &Path) -> Res
 /// `None`: rows drain counted only.
 pub(crate) async fn run_bootstrap(
     src_cfg: &PgConfig,
+    system_id: u64,
     feed: &mut SourceFeed,
     args: &Args,
     plan: &BootstrapPlan,
@@ -201,7 +202,18 @@ pub(crate) async fn run_bootstrap(
 
     type WalHydrate = (walrus::config::Settings, walrus::storage::DynStorage);
     let mut pinned_backup: Option<String> = None;
-    let (source, wal_hydrate): (Box<dyn BackupSource>, Option<WalHydrate>) = match &attempt {
+    let resume = match attempt.previous() {
+        Some(marker) => {
+            bootstrap_marker::resumable_extraction(&shadow_data_dir, marker.backup_name.as_deref())?
+        }
+        None => None,
+    };
+    if let Some(done) = &resume {
+        done.check_source(system_id)?;
+    }
+    // Retention may delete backup once extracted, so resume leaves it unopened
+    let (source, wal_hydrate): (Option<Box<dyn BackupSource>>, Option<WalHydrate>) = match &attempt
+    {
         BootstrapAttempt::Direct => {
             let hydrate = if args.bootstrap_wal_from_archive {
                 let settings = ch_config.as_ref().and_then(|c| c.backup.clone()).context(
@@ -225,7 +237,10 @@ pub(crate) async fn run_bootstrap(
                 wal: hydrate.is_none(),
                 no_wait: false,
             };
-            (Box::new(DirectSource::new(src_cfg.clone(), opts)), hydrate)
+            (
+                Some(Box::new(DirectSource::new(src_cfg.clone(), opts))),
+                hydrate,
+            )
         }
         BootstrapAttempt::ObjectStore(previous) => {
             let settings = ch_config
@@ -238,17 +253,24 @@ pub(crate) async fn run_bootstrap(
             let resolved =
                 bootstrap_marker::resolve_backup(&storage, &plan.backup_name, previous.as_ref())
                     .await?;
-            pinned_backup = Some(resolved.clone());
-            let mut src = ObjectStoreSource::new(
-                settings.clone(),
-                storage.clone(),
-                resolved,
-                args.spill_dir.clone(),
-            );
-            if let Some(n) = plan.parallelism {
-                src = src.with_parallelism(n);
-            }
-            (Box::new(src), Some((settings, storage)))
+            let source: Option<Box<dyn BackupSource>> = if resume.is_none() {
+                let mut src = ObjectStoreSource::open(
+                    settings.clone(),
+                    storage.clone(),
+                    &resolved,
+                    system_id,
+                    args.spill_dir.clone(),
+                )
+                .await?;
+                if let Some(n) = plan.parallelism {
+                    src = src.with_parallelism(n);
+                }
+                Some(Box::new(src))
+            } else {
+                None
+            };
+            pinned_backup = Some(resolved);
+            (source, Some((settings, storage)))
         }
     };
 
@@ -387,8 +409,6 @@ pub(crate) async fn run_bootstrap(
     )
     .await
     .context("prepare shadow data dir for bootstrap")?;
-    let resume =
-        bootstrap_marker::resumable_extraction(&shadow_data_dir, marker.backup_name.as_deref())?;
     // On resume, mirrors hold the only copy of chunks saved during extraction.
     match (&toastdb, &resume) {
         (Some(db), Some(done)) => {
@@ -498,7 +518,10 @@ pub(crate) async fn run_bootstrap(
             };
             (rx, task_scope::spawn(async move { Ok(outcome) }))
         }
-        None => spawn_greenfield_bootstrap(cfg, source, catalog_map, store_toast),
+        None => {
+            let source = source.context("bootstrap: no backup source to extract")?;
+            spawn_greenfield_bootstrap(cfg, source, catalog_map, store_toast)
+        }
     };
 
     // Overlay window transaction outcomes on backup pg_xact
@@ -814,6 +837,7 @@ pub(crate) async fn run_bootstrap(
             };
             bootstrap_marker::ExtractedCheckpoint {
                 backup_name,
+                system_id: Some(system_id),
                 start_lsn: outcome.start.start_lsn,
                 end_lsn: outcome.end.end_lsn,
                 timeline: outcome.start.timeline,

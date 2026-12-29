@@ -46,7 +46,6 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, bail};
 use tokio::sync::{Mutex, mpsc, oneshot};
-use walrus::pg::backup::BACKUP_NAME_PREFIX;
 use walrus::pg::replication::base_backup::BaseBackupOpts;
 use walrus::pg::wal::segment::SegmentName;
 use walrus::pg::walparser::{Oid, RelFileNode, RmId};
@@ -56,7 +55,6 @@ use crate::backfill::backup_checkpoint::{self, BackupCheckpoint, WalkState};
 use crate::backfill::backup_page_walk::{
     BOOTSTRAP_TUPLE_CHANNEL_CAP, CatalogMap, CompleteAccums, GateAccums, PageWalkSink,
 };
-use crate::backfill::backup_sentinel::build_lsn_pair;
 use crate::backfill::backup_source::{BackupSink, BackupSource, EndInfo, StartInfo};
 use crate::backfill::backup_source_direct::DirectSource;
 use crate::backfill::backup_source_object_store::ObjectStoreSource;
@@ -225,23 +223,20 @@ async fn prepare_object_store_pass(
     } else {
         ctx.checkpoint.backup.clone()
     };
-    if !resolved.starts_with(BACKUP_NAME_PREFIX) {
-        bail!("backup_backfill: resolved backup name {resolved:?} not wal-g shaped");
-    }
-    let sentinel = walrus::pg::backup::fetch::fetch_sentinel(&storage, &resolved).await?;
-    if sentinel.sentinel.increment_from.is_some() {
-        bail!(
-            "backup_backfill: {resolved} is a delta backup (parent: {:?}); the streaming \
-             page walk needs a full base — take a full backup, or use initial_load='copy'",
-            sentinel.sentinel.increment_from
-        );
-    }
-    let (start, end) = build_lsn_pair(&resolved, &sentinel)?;
+    let source = ObjectStoreSource::open(
+        settings.clone(),
+        storage.clone(),
+        &resolved,
+        ctx.system_id,
+        ctx.scratch_dir.clone(),
+    )
+    .await?;
+    let start = &source.start;
     let b_redo = start.start_lsn;
     let s_max = reqs.iter().map(|r| r.s_lsn).max().unwrap_or(0);
     let seg_dir = ctx.scratch_dir.join("gap_wal");
     let history = ctx.history_rx.borrow().clone();
-    validate_backup_lineage(&history, &start, &end)?;
+    validate_backup_lineage(&history, start, &source.end)?;
 
     let mut outcome = PassOutcome {
         b_redo,
@@ -279,13 +274,7 @@ async fn prepare_object_store_pass(
     outcome.pg_xact_patch_len = patch.len();
 
     let source = Box::new(
-        ObjectStoreSource::new(
-            settings.clone(),
-            storage,
-            resolved.clone(),
-            ctx.scratch_dir.clone(),
-        )
-        .with_parallelism(
+        source.with_parallelism(
             ctx.dest
                 .current()
                 .bootstrap

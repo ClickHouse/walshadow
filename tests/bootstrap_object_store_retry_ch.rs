@@ -398,6 +398,25 @@ impl Drop for Drill {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn foreign_backup_fails_before_extraction() -> Result<()> {
+    if !fx::tools::requirements_available() {
+        return Ok(());
+    }
+    let tmp = tempfile::tempdir()?;
+    let drill = Drill::new(&tmp).await;
+    let path = drill
+        .storage_root
+        .join(walrus::pg::backup::sentinel_key(&drill.backup_name));
+    let mut sentinel: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+    sentinel["SystemIdentifier"] = 42.into();
+    fs::write(path, serde_json::to_vec(&sentinel)?)?;
+    let log = drill.failed_run()?;
+    anyhow::ensure!(log.contains("belongs to system 42"), "{log}");
+    anyhow::ensure!(BootstrapMarker::read(&drill.daemon.shadow_data_dir)?.is_none());
+    Ok(())
+}
+
 /// Torn tar part fails extraction before anything licenses a resume
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn torn_backup_part_fails_extraction() {
@@ -439,7 +458,8 @@ async fn torn_backup_part_fails_extraction() {
 
 /// Window replay failing after extraction checkpointed licenses a resume;
 /// a torn gate spool fails the resumed gate, and once restored the next
-/// attempt resumes past extraction with the spools it inherited
+/// attempt resumes past extraction with the spools it inherited, even
+/// though the backup's sentinel is gone
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn object_store_bootstrap_resumes_past_extraction() {
     if !fx::tools::requirements_available() {
@@ -458,6 +478,11 @@ async fn object_store_bootstrap_resumes_past_extraction() {
         let extracted = drill
             .extracted()?
             .context("replay failure lost the extraction checkpoint")?;
+        fs::remove_file(
+            drill
+                .storage_root
+                .join(walrus::pg::backup::sentinel_key(&drill.backup_name)),
+        )?;
         let spool = &extracted
             .deferred_spools
             .first()

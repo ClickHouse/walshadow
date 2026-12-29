@@ -41,6 +41,8 @@ impl Handoff {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ExtractedCheckpoint {
     pub backup_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_id: Option<u64>,
     pub start_lsn: u64,
     pub end_lsn: u64,
     pub timeline: u32,
@@ -108,6 +110,16 @@ impl ExtractedCheckpoint {
 
     pub fn matches(&self, backup_name: &str) -> bool {
         self.backup_name == backup_name
+    }
+
+    pub fn check_source(&self, system_id: u64) -> Result<()> {
+        let extracted = self.system_id.unwrap_or(system_id);
+        anyhow::ensure!(
+            extracted == system_id,
+            "extracted backup {} belongs to system {extracted}, live source is {system_id}",
+            self.backup_name,
+        );
+        Ok(())
     }
 }
 
@@ -378,6 +390,7 @@ mod tests {
         pinned(2).write(dir).await.unwrap();
         ExtractedCheckpoint {
             backup_name: "base_original".into(),
+            system_id: Some(7),
             start_lsn: 0x100,
             end_lsn: 0x200,
             timeline: 1,
@@ -616,6 +629,7 @@ mod tests {
     fn extracted(spools: Vec<SpooledRecords>) -> ExtractedCheckpoint {
         ExtractedCheckpoint {
             backup_name: "base_original".into(),
+            system_id: Some(7),
             start_lsn: 0x100,
             end_lsn: 0x200,
             timeline: 1,
@@ -659,6 +673,16 @@ mod tests {
         std::fs::create_dir(dir.join(EXTRACTED_FILENAME)).unwrap();
         let err = format!("{:#}", ExtractedCheckpoint::read(dir).unwrap_err());
         assert!(err.starts_with("read "), "{err}");
+    }
+
+    #[test]
+    fn extraction_resumes_only_against_its_source() {
+        let mut done = extracted(Vec::new());
+        done.check_source(7).unwrap();
+        let err = done.check_source(8).unwrap_err().to_string();
+        assert!(err.contains("belongs to system 7"), "{err}");
+        done.system_id = None;
+        done.check_source(8).unwrap();
     }
 
     #[tokio::test]

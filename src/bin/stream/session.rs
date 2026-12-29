@@ -447,6 +447,7 @@ async fn session_body(
             shutdown,
             run_bootstrap(
                 &cfg,
+                ident.system_id,
                 &mut feed,
                 args,
                 &bootstrap_plan,
