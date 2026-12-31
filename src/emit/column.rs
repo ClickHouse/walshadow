@@ -119,7 +119,7 @@ pub(crate) struct NonFinite {
 #[derive(Clone, Debug, PartialEq)]
 enum Fill {
     Null,
-    Le(SmallVec<[u8; 32]>),
+    Le(SmallVec<u8, 32>),
 }
 
 impl NonFinite {
@@ -168,7 +168,7 @@ impl NonFinite {
             }
             let scaled = decimal_text_to_scaled_le(&text, decimal.scale, decimal.width)
                 .map_err(|e| format!("{key} = {text:?}: {e}"))?;
-            Ok(Some(Fill::Le(SmallVec::from_slice(
+            Ok(Some(Fill::Le(SmallVec::from(
                 &scaled[..decimal.width.bytes()],
             ))))
         };
@@ -2813,7 +2813,7 @@ pub(crate) mod tests {
         let ast = TypeAst::parse(ty, Allocator::global(&mimalloc::MiMalloc)).unwrap();
         let wire = decimal_wire_of(&ast).unwrap();
         let le = decimal_text_to_scaled_le(text, wire.scale, wire.width).unwrap();
-        Some(Fill::Le(SmallVec::from_slice(&le[..wire.width.bytes()])))
+        Some(Fill::Le(SmallVec::from(&le[..wire.width.bytes()])))
     }
 
     #[test]

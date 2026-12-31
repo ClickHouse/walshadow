@@ -45,7 +45,7 @@ pub enum DatumRef<'a> {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Datum {
     Null,
-    Fixed(SmallVec<[u8; 16]>),
+    Fixed(SmallVec<u8, 16>),
     Varlena(Vec<u8>),
     External(ToastPointer),
     Cstring(Vec<u8>),
@@ -83,7 +83,7 @@ impl Datum {
     }
 
     pub fn fixed(le: &[u8]) -> Self {
-        Self::Fixed(SmallVec::from_slice(le))
+        Self::Fixed(SmallVec::from(le))
     }
 }
 

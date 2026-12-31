@@ -63,7 +63,7 @@
 //! downstream by design. Every output stamped with `xid` so xact buffer
 //! can key on it.
 
-use smallvec::{SmallVec, smallvec};
+use smallvec::SmallVec;
 
 use crate::decode::datum::{Datum, DatumRef};
 use thiserror::Error;
@@ -80,7 +80,7 @@ use crate::schema::{
 
 /// SmallVec sized at 1: single-row INSERT/UPDATE/DELETE stays stack-allocated,
 /// only MULTI_INSERT with ntuples > 1 spills.
-pub type DecodedHeaps = SmallVec<[DecodedHeap; 1]>;
+pub type DecodedHeaps = SmallVec<DecodedHeap, 1>;
 
 /// PG `SizeOfHeapHeader`.
 pub const SIZE_OF_HEAP_HEADER: usize = 5;
@@ -418,7 +418,7 @@ pub fn decode_heap_record(
 pub fn view_heap_record<'a>(
     record: impl Into<HeapRecordBytes<'a>>,
     rel: &RelDescriptor,
-) -> Result<SmallVec<[HeapImages<TupleView<'a>>; 1]>, DecodeError> {
+) -> Result<SmallVec<HeapImages<TupleView<'a>>, 1>, DecodeError> {
     parse_heap_record(record.into(), rel)
 }
 
@@ -502,7 +502,7 @@ pub fn record_shape<'a>(
 fn parse_heap_record<'a, T: TupleBuild<'a>>(
     record: HeapRecordBytes<'a>,
     rel: &RelDescriptor,
-) -> Result<SmallVec<[HeapImages<T>; 1]>, DecodeError> {
+) -> Result<SmallVec<HeapImages<T>, 1>, DecodeError> {
     let rm = record.rm;
     let info_op = record.info & XLOG_HEAP_OPMASK;
     if rm == RmId::Heap2 as u8 && info_op == XLOG_HEAP2_MULTI_INSERT {
@@ -518,7 +518,7 @@ fn parse_heap_record<'a, T: TupleBuild<'a>>(
         XLOG_HEAP_DELETE => decode_delete(record, rel)?,
         _ => return Ok(SmallVec::new()),
     };
-    Ok(smallvec![op])
+    Ok(SmallVec::from([op]))
 }
 
 /// PG `SizeOfHeapMultiInsert = offsetof(xl_heap_multi_insert, offsets)`:
@@ -535,7 +535,7 @@ pub const XLOG_HEAP_INIT_PAGE: u8 = 0x80;
 fn decode_multi_insert<'a, T: TupleBuild<'a>>(
     record: HeapRecordBytes<'a>,
     rel: &RelDescriptor,
-) -> Result<SmallVec<[HeapImages<T>; 1]>, DecodeError> {
+) -> Result<SmallVec<HeapImages<T>, 1>, DecodeError> {
     let md = record.main_data;
     if md.len() < SIZE_OF_HEAP_MULTI_INSERT {
         return Err(DecodeError::Truncated {

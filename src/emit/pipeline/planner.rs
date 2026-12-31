@@ -373,7 +373,7 @@ fn images(input: &DescribedInput) -> Result<ImageViews<'_>, PlanError> {
     Ok(images)
 }
 
-type ImageViews<'a> = smallvec::SmallVec<[HeapImages<TupleView<'a>>; 1]>;
+type ImageViews<'a> = smallvec::SmallVec<HeapImages<TupleView<'a>>, 1>;
 
 #[cfg(test)]
 mod tests {
