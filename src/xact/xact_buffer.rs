@@ -172,9 +172,9 @@ pub enum DrainHeap {
 impl DrainHeap {
     #[cfg(any(test, feature = "test-support"))]
     /// Owned cells per tuple, through the owned decoder
-    pub fn into_cells(self) -> std::result::Result<SmallVec<[DescribedHeap; 1]>, XactBufferError> {
+    pub fn into_cells(self) -> std::result::Result<SmallVec<DescribedHeap, 1>, XactBufferError> {
         match self {
-            Self::Truncate(t) => Ok(SmallVec::from_buf([DescribedHeap {
+            Self::Truncate(t) => Ok(SmallVec::from([DescribedHeap {
                 decoded: DecodedHeap {
                     rfn: t.descriptor.rfn,
                     xid: t.xid,
@@ -196,7 +196,7 @@ impl DrainHeap {
 /// Record-time scan validated the bytes, so failure means corrupt storage
 fn input_heaps(
     i: &DescribedInput,
-) -> std::result::Result<SmallVec<[DescribedHeap; 1]>, XactBufferError> {
+) -> std::result::Result<SmallVec<DescribedHeap, 1>, XactBufferError> {
     let decoded = i
         .decode()
         .map_err(|e| XactBufferError::OrdinaryFailClosed {

@@ -456,7 +456,7 @@ impl ShadowStreamState {
         self.switches.push(switch);
         self.histories.push((next_tli, history));
         self.timeline = next_tli;
-        let mut caught_up = SmallVec::<[u64; 4]>::new();
+        let mut caught_up = SmallVec::<u64, 4>::new();
         for (id, c) in self.connections.iter_mut() {
             let Phase::Streaming(cut @ None) = &mut c.phase else {
                 continue;
@@ -512,7 +512,7 @@ impl ShadowStreamState {
         self.retain_wire(start_lsn, bytes);
         let server_wal_end = self.server_wal_end.get();
         // Snapshot: enqueue below takes `&mut self`, so the map can't stay borrowed
-        let targets: SmallVec<[(u64, u64, Option<TimelineSwitch>); 4]> = self
+        let targets: SmallVec<(u64, u64, Option<TimelineSwitch>), 4> = self
             .connections
             .iter()
             // A connection already at its switchpoint is done: descendant bytes

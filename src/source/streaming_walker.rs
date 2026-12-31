@@ -9,7 +9,7 @@
 //! full 16 MiB segment byte-for-byte at segment end, including in-place
 //! noop rewrites applied via [`rewrite_record`](StreamingWalker::rewrite_record).
 
-use smallvec::{SmallVec, smallvec};
+use smallvec::SmallVec;
 use walrus::pg::walparser::{X_LOG_RECORD_ALIGNMENT, X_LOG_RECORD_HEADER_SIZE};
 
 pub use crate::source::wal_page::WalkError;
@@ -18,7 +18,7 @@ use crate::source::wal_page::{PAGE_SIZE, PageHeaderParse, align_up, parse_page_h
 /// Inline-1: a record almost always lives on one page, multi-range only when
 /// it straddles a page boundary. Millions per segment, so inline case skips a
 /// heap alloc on the hot path.
-pub type ByteRanges = SmallVec<[(usize, usize); 1]>;
+pub type ByteRanges = SmallVec<(usize, usize), 1>;
 
 /// One completed record's physical footprint within the current segment.
 ///
@@ -458,7 +458,7 @@ impl StreamingWalker {
             self.pending = Some(Pending {
                 start_offset: self.page_cursor,
                 total_len: None,
-                byte_ranges: smallvec![(self.page_cursor, chunk_len)],
+                byte_ranges: SmallVec::from([(self.page_cursor, chunk_len)]),
                 accumulated_len: chunk_len,
                 page_magic: self.page_magic,
             });
@@ -509,7 +509,7 @@ impl StreamingWalker {
             self.page_cursor += take_this_page;
             return Ok(Some(CompletedRecord {
                 stitched_bytes: None,
-                byte_ranges: smallvec![range],
+                byte_ranges: SmallVec::from([range]),
                 start_offset: range.0,
                 page_magic: self.page_magic,
             }));
@@ -518,7 +518,7 @@ impl StreamingWalker {
         self.pending = Some(Pending {
             start_offset: self.page_cursor,
             total_len: Some(xl_tot_len),
-            byte_ranges: smallvec![range],
+            byte_ranges: SmallVec::from([range]),
             accumulated_len: take_this_page,
             page_magic: self.page_magic,
         });

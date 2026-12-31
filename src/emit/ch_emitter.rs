@@ -240,7 +240,7 @@ pub(crate) enum Append {
 
 /// One row's mapped datums, inline up to wide tables so encoding a row
 /// does not allocate
-type RowCells<'a> = SmallVec<[DatumRef<'a>; 64]>;
+type RowCells<'a> = SmallVec<DatumRef<'a>, 64>;
 
 /// Per-table per-xact accumulator, one block buffer per CH column.
 pub(crate) struct TableEncoder {
